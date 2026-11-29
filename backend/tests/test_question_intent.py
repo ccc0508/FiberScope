@@ -139,6 +139,8 @@ def test_sql_result_unlocks_literature_only_on_next_model_decision():
     ]
     sql_call, early, paper = state["tool_calls"][1:]
     assert sql_call["status"] == "completed" and early["status"] == "blocked"
+    assert sql_call["executor_dispatched"] and paper["executor_dispatched"] and not early["executor_dispatched"]
+    assert early["dispatch_context"]["missing_inputs"] == {"sample": ["beating_revolutions"]}
     assert not any(t["function"]["name"] == "search_literature" for t in prompts[1]["tools"])
     assert '"value": 8000' in str(prompts[2]["messages"])
     assert paper["workflow_inputs"] == {"sample": {

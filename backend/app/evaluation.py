@@ -22,6 +22,8 @@ from .agent_answer import run_agent_answer
 from .evaluation_catalog import (
     GROUPS, ROOT, Suite, cases, database_snapshot, fingerprint, holdout_cases, read_json, runtime_manifest, runtime_matches,
 )
+from .evaluation_intent import intent_cases
+from .evaluation_telemetry import breakdown, observations
 from .literature import LiteratureSettings
 from literature_rag.application.tools import encode
 
@@ -113,6 +115,10 @@ class EvaluationQueue:
             if "suite" not in {row["name"] for row in db.execute("PRAGMA table_info(batches)")}:
                 db.execute("ALTER TABLE batches ADD COLUMN suite TEXT NOT NULL DEFAULT 'regression'")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(evaluations)")}
+            if "telemetry" not in columns:
+                db.execute("ALTER TABLE evaluations ADD COLUMN telemetry TEXT")
+            if "grading_duration_ms" not in columns:
+                db.execute("ALTER TABLE evaluations ADD COLUMN grading_duration_ms INTEGER")
             if "deepseek_tokens" not in columns:
                 db.execute("ALTER TABLE evaluations ADD COLUMN deepseek_tokens INTEGER NOT NULL DEFAULT 0")
                 db.execute("ALTER TABLE evaluations ADD COLUMN deepseek_usage_incomplete INTEGER NOT NULL DEFAULT 0")
@@ -146,9 +152,10 @@ class EvaluationQueue:
             db.execute("INSERT INTO batches(id,created_at,parent,manifest,snapshot,suite) VALUES(?,?,?,?,?,?)",
                        (batch, now(), parent, encode(manifest), snapshot, suite))
             db.executemany(
-                "INSERT INTO evaluations(batch,id,position,spec,status,run_id,duration_ms,answer) VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO evaluations(batch,id,position,spec,status,run_id,duration_ms,answer,telemetry) VALUES(?,?,?,?,?,?,?,?,?)",
                 ((batch, case["id"], i, encode(case), "queued", previous["run_id"] if previous else None,
-                  previous["duration_ms"] if previous else None, previous["answer"] if previous else None)
+                  previous["duration_ms"] if previous else None, previous["answer"] if previous else None,
+                  previous["telemetry"] if previous else None)
                  for i, case in enumerate(selected) for previous in [(copied or {}).get(case["id"])]),
             )
         self.wake.set()
@@ -156,6 +163,7 @@ class EvaluationQueue:
 
     def case_rows(self, db, batch, *, full=False, key=None):
         fields = "e.*" if full else """e.id, e.status, e.error, e.run_id, e.duration_ms,
+            COALESCE(e.grading_duration_ms, json_extract(e.grade, '$.duration_ms')) AS grading_duration_ms,
             json_extract(e.spec, '$.group') AS group_name, json_extract(e.spec, '$.category') AS category,
             json_extract(e.grade, '$.score') AS original_score, json_extract(e.grade, '$.metrics') AS metrics_json"""
         return db.execute(f"""SELECT {fields}, c.score AS calibrated_score FROM evaluations e
@@ -178,12 +186,33 @@ class EvaluationQueue:
             grade = dict(score=row["original_score"], metrics=json.loads(row["metrics_json"] or "{}"))
         return dict(id=row["id"], group=spec["group"], category=spec["category"],
                     status=row["status"], error=row["error"], duration_ms=row["duration_ms"], run_id=row["run_id"],
+                    grading_duration_ms=row["grading_duration_ms"] if row["grading_duration_ms"] is not None else grade.get("duration_ms"),
                     score=grade.get("score"), calibrated_score=row["calibrated_score"], metrics=grade.get("metrics", {}))
 
-    def detail(self, batch):
+    def telemetry(self, db, batch, key=None):
+        missing = db.execute("""SELECT id, spec, answer FROM evaluations WHERE batch=? AND answer IS NOT NULL
+            AND telemetry IS NULL AND (? IS NULL OR id=?)""", (batch, key, key)).fetchall()
+        references = {item["id"]: item for item in intent_cases()} if missing else {}
+        for row in missing:
+            spec = json.loads(row["spec"])
+            reference = spec.get("reference", {})
+            if spec["group"] == "intent" and "intent_requirements" not in reference:
+                current = references.get(row["id"])
+                if current is not None and current["question"] == spec.get("question"):
+                    reference = current["reference"]
+            data = observations(json.loads(row["answer"]), reference)
+            db.execute("UPDATE evaluations SET telemetry=? WHERE batch=? AND id=? AND telemetry IS NULL",
+                       (encode(data), batch, row["id"]))
+        return {row["id"]: json.loads(row["telemetry"]) for row in db.execute(
+            "SELECT id, telemetry FROM evaluations WHERE batch=? AND telemetry IS NOT NULL AND (? IS NULL OR id=?)",
+            (batch, key, key),
+        )}
+
+    def detail(self, batch, *, include_metrics=True):
         with self.db() as db:
             run = self.batch(db, batch)
             rows = self.case_rows(db, batch)
+            telemetry = self.telemetry(db, batch) if include_metrics else {}
             usage = db.execute("""SELECT COALESCE(SUM(deepseek_tokens), 0) AS total_tokens,
                 MAX(deepseek_usage_incomplete OR
                     (status IN ('answer_failed','interrupted') AND run_id IS NOT NULL AND answer IS NULL)
@@ -200,11 +229,12 @@ class EvaluationQueue:
         manifest = json.loads(origin["manifest"])
         scoring_manifest = json.loads(run["manifest"])
         manifest["cases_hash"] = scoring_manifest.get("cases_hash")
+        cases = [self.summary(row) for row in rows]
         return dict(id=run["id"], created_at=run["created_at"], parent=run["parent"], suite=run["suite"],
                     manifest=manifest, scoring_manifest=scoring_manifest,
                     database_fingerprint=snapshot.get("fingerprint"),
                     deepseek_usage=dict(total_tokens=usage["total_tokens"], incomplete=bool(usage["incomplete"])),
-                    cases=[self.summary(row) for row in rows])
+                    cases=cases, telemetry=breakdown(cases, telemetry) if include_metrics else None)
 
     def detail_case(self, batch, key):
         with self.db() as db:
@@ -214,13 +244,15 @@ class EvaluationQueue:
                 raise HTTPException(404, "本轮未运行该题。")
             reviews = db.execute("SELECT timestamp,score,reason FROM calibrations WHERE batch=? AND id=? ORDER BY rowid",
                                  (batch, key)).fetchall()
+            telemetry = self.telemetry(db, batch, key).get(key)
         spec = json.loads(row["spec"])
         snapshot = json.loads(run["snapshot"]) if run["snapshot"] else {}
         private = run["suite"] == "holdout"
         return dict(**self.summary(row), question=spec["question"], reference={} if private else spec["reference"],
                     reference_results=[] if private else snapshot.get("references", {}).get(key, []),
                     answer=json.loads(row["answer"]) if row["answer"] else None,
-                    grade=json.loads(row["grade"]) if row["grade"] else None, calibrations=[dict(x) for x in reviews])
+                    grade=json.loads(row["grade"]) if row["grade"] else None, calibrations=[dict(x) for x in reviews],
+                    telemetry=telemetry)
 
     def rerun(self, batch, mode, ids=None):
         with self.db() as db:
@@ -349,6 +381,7 @@ class EvaluationQueue:
                 complete = result["status"] == "completed" and bool(result["answer"].strip())
                 tokens, incomplete = deepseek_usage(result)
                 self.update(row, answer=encode(result), duration_ms=result["end_to_end_ms"],
+                            telemetry=encode(observations(result, spec.get("reference", {}))),
                             deepseek_tokens=tokens, deepseek_usage_incomplete=incomplete,
                             status="scoring" if complete else "answer_failed",
                             error=None if complete else (result.get("stop_reason") or "Agent 未完成"))
@@ -359,7 +392,7 @@ class EvaluationQueue:
                             duration_ms=round((perf_counter() - start) * 1000))
                 return
         self.update(row, status="scoring")
-        grading_started = perf_counter()
+        grading_started = None
         try:
             if result.get("database_verified") is False:
                 if self.snapshot([])["fingerprint"] != snapshot["fingerprint"]:
@@ -369,14 +402,17 @@ class EvaluationQueue:
                 result["database_verified"] = True
                 self.update(row, answer=encode(result))
             references = (snapshot or {}).get("references", {}).get(spec["id"], [])
+            grading_started = perf_counter()
             scored = self.grade(spec, result, references)
+            grading_duration = round((perf_counter() - grading_started) * 1000)
             if "error" in scored:
-                self.update(row, status="score_failed", error=scored["error"])
+                self.update(row, status="score_failed", error=scored["error"], grading_duration_ms=grading_duration)
             else:
-                scored["duration_ms"] = round((perf_counter() - grading_started) * 1000)
-                self.update(row, status="scored", grade=encode(scored), error=None)
+                scored["duration_ms"] = grading_duration
+                self.update(row, status="scored", grade=encode(scored), error=None, grading_duration_ms=grading_duration)
         except Exception as error:
-            self.update(row, status="score_failed", error=type(error).__name__)
+            self.update(row, status="score_failed", error=type(error).__name__,
+                        grading_duration_ms=round((perf_counter() - grading_started) * 1000) if grading_started is not None else None)
 
     @staticmethod
     @contextmanager
@@ -460,7 +496,7 @@ def router(config=None, admin_token=None):
             ids = [row["id"] for row in db.execute(
                 "SELECT id FROM batches WHERE suite=? ORDER BY created_at DESC LIMIT 100", (suite,),
             )]
-        return {"runs": [queue.detail(key) for key in ids]}
+        return {"runs": [queue.detail(key, include_metrics=False) for key in ids]}
 
     @routes.get("/runs/{batch}")
     def get_run(batch: str):

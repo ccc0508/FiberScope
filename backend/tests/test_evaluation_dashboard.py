@@ -67,6 +67,10 @@ def test_private_evaluation_flow_can_rescore_without_regenerating(monkeypatch, t
         run = result.json()["id"]
         saved = wait_for(client, run)
         assert saved["deepseek_usage"] == {"total_tokens": 200, "incomplete": False}
+        metrics = saved["telemetry"]["non_paper"]
+        assert metrics["answer"]["samples"] == metrics["grade"]["samples"] == 1
+        assert metrics["answer"]["failures"] == metrics["grade"]["failures"] == 0
+        assert metrics["tokens"]["execution"]["missing_input"] == 3
         case_url = f"/api/v1/evaluation/runs/{run}/cases/FS8-025"
         detail = client.get(case_url).json()
         assert detail["answer"]["answer"] == "saved candidate"
@@ -78,6 +82,7 @@ def test_private_evaluation_flow_can_rescore_without_regenerating(monkeypatch, t
         new_result = wait_for(client, rescore.json()["id"])
         assert new_result["parent"] == run
         assert new_result["cases"][0]["run_id"] == saved["cases"][0]["run_id"]
+        assert new_result["telemetry"]["non_paper"]["tokens"] == metrics["tokens"]
         assert new_result["deepseek_usage"] == {"total_tokens": 0, "incomplete": False}
         history = client.get("/api/v1/evaluation/runs").json()["runs"]
         assert {entry["id"]: entry["deepseek_usage"]["total_tokens"] for entry in history} == {

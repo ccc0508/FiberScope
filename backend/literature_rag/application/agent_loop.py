@@ -1023,6 +1023,18 @@ class AgentLoop:
                     # Accept calls recorded before the scheduling declaration was removed.
                     request.pop('independent_in_turn', None)
                     event = dict(provider_call_id=c.id, request=request, status='started')
+                    bound_id = request.get('task_id')
+                    bound_task = workflow.tasks.get(bound_id) if workflow and isinstance(bound_id, str) else None
+                    tool_offered = c.name in self.allowed_tools and (not self.first_turn_intent or c.name in schemas)
+                    event['executor_dispatched'] = False
+                    event['dispatch_context'] = dict(
+                        model_call=len(state['model_calls']), tool_offered=tool_offered,
+                        missing_inputs=waiting_workflow_inputs.get(bound_task.id, {}) if bound_task else {},
+                        task_allowed=(bool(bound_task and c.name in EVIDENCE_LOOKUP_TOOLS.get(bound_task.kind, ()))
+                                      if workflow else None),
+                        catalog_ready=bound_id in directory_ready_ids if workflow and c.name == 'query_experiment_data'
+                                      and isinstance(bound_id, str) else None,
+                    )
                     state['tool_calls'].append(event)
                     if dispatched:
                         event['dispatch'] = 'approved_evidence_plan'
@@ -1036,7 +1048,7 @@ class AgentLoop:
                             return request, None, event, None, failure('tool_budget', 'The tool budget is exhausted.')
                         tool_count += 1
                         return request, None, event, None, workflow.publish(c.arguments, earlier_workflow_sources)
-                    if c.name not in self.allowed_tools or self.first_turn_intent and c.name not in schemas:
+                    if not tool_offered:
                         available = sorted(names & schemas.keys())
                         return request, None, event, None, dict(
                             status='blocked', error_code='tool_not_allowed', available_tools=available,
@@ -1214,6 +1226,7 @@ class AgentLoop:
                                 round_started = True
                         if c.name == 'read_section':
                             state['section_read_calls'] += 1
+                        event['executor_dispatched'] = True
                         executions.append((request, len(state['tool_calls']) - 1))
                     if executions:
                         save()

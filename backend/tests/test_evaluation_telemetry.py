@@ -1,0 +1,72 @@
+from app.evaluation_intent import intent_cases
+from app.evaluation_telemetry import breakdown, dispatch_counts, plan_counts, token_usage
+
+
+def test_plan_counts_deduplicates_tasks_but_keeps_partially_covered_requirements():
+    case = next(case for case in intent_cases() if case["id"] == "FLOW03")
+    task = {"kind": "literature", "source_quote": "粗度的单位"}
+    initial = {"stage": "decide", "status": "completed", "calls": [
+        {"name": "declare_question_tasks", "arguments": {"type": "workflow", "tasks": [task, task]}},
+    ]}
+    repaired = {"stage": "initial_format_repair", "status": "completed", "calls": [
+        {"name": "declare_question_tasks", "arguments": {"type": "workflow", "tasks": [
+            {"kind": "literature", "source_quote": "粗度的单位，并引用原表"},
+            {"kind": "direct", "source_quote": "今天星期几"},
+        ]}},
+    ]}
+    result = {"model_calls": [initial, repaired], "question_intent": {
+        "status": "locked", "tasks": repaired["calls"][0]["arguments"]["tasks"],
+    }}
+    assert plan_counts(result, case["reference"]) == dict(
+        matched_tasks=1, proposed_tasks=2, expected_tasks=2, covered_intents=1, expected_intents=3,
+    )
+    assert plan_counts(result, case["reference"], accepted=True) == dict(
+        matched_tasks=2, proposed_tasks=2, expected_tasks=2, covered_intents=3, expected_intents=3,
+    )
+
+
+def event(tool, turn, dispatched, **fields):
+    return dict(request={"tool": tool}, executor_dispatched=dispatched, dispatch_context={"model_call": turn}, **fields)
+
+
+def test_dispatch_statistics_use_real_dispatch_and_gold_dependencies():
+    case = next(case for case in intent_cases() if case["id"] == "FLOW07")
+    upstream = event("query_experiment_data", 2, True, status="completed", model_delivery={"status": "delivered"},
+                     result={"result": {"rows": [["针叶木浆"]]}})
+    result = {"tool_calls": [
+        event("search_literature", 1, False),
+        upstream,
+        event("search_literature", 2, True),  # The prior upstream result was not visible to this model decision.
+        event("search_literature", 3, True),
+        {"request": {"tool": "read_table"}, "status": "completed"},  # Legacy trace has no dispatch marker.
+    ]}
+    assert dispatch_counts(result, case["reference"]) == dict(
+        dispatched=3, invalid=1, dependency_invalid=2, dependency_blocked=1, unrecorded=1,
+    )
+
+
+def test_tokens_count_zero_and_missing_independently_and_separate_final_answers():
+    calls = [
+        dict(stage="decide", usage={"prompt_tokens": 10, "completion_tokens": 0}),
+        dict(stage="initial_format_repair", usage={"prompt_tokens": 20}),
+        dict(stage="decide", usage={"input_tokens": 40, "output_tokens": 6}, text='{"actions": []}'),
+        dict(stage="decide", usage={"total_tokens": 900}, text='{"answer": "result", "coverage": []}'),
+        dict(stage="citation_repair", usage={"input_tokens": 80, "output_tokens": 9}),
+    ]
+    assert token_usage(calls) == {
+        "planning": dict(calls=2, input=30, output=0, missing_input=0, missing_output=1),
+        "execution": dict(calls=1, input=40, output=6, missing_input=0, missing_output=0),
+        "answer": dict(calls=2, input=80, output=9, missing_input=1, missing_output=1),
+    }
+
+
+def test_p95_uses_measured_samples_and_counts_failed_attempts_separately():
+    rows = [dict(id=str(i), group="sql", duration_ms=i * 100, grading_duration_ms=i * 10, status="scored")
+            for i in range(1, 20)]
+    rows.extend([dict(id="20", group="sql", duration_ms=3000, grading_duration_ms=None, status="answer_failed"),
+                 dict(id="21", group="literature", duration_ms=100, grading_duration_ms=56, status="score_failed")])
+    report = breakdown(rows, {})
+    assert report["sql"]["answer"] == dict(p95_ms=1900, samples=20, failures=1)
+    assert report["sql"]["grade"] == dict(p95_ms=190, samples=19, failures=0)
+    assert report["literature"]["grade"] == dict(p95_ms=56, samples=1, failures=1)
+    assert report["all"]["answer"]["samples"] == 21
