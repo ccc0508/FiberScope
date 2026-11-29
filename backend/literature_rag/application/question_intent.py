@@ -1,7 +1,6 @@
 """Validate and schedule the single agent's local task workflow."""
 
 from collections import defaultdict
-import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -14,13 +13,6 @@ PLAN_TOOL = "declare_question_tasks"
 PUBLISH_TOOL = "publish_task_output"
 LOCAL_ROLES = frozenset(EVIDENCE_LOOKUP_TOOLS)
 TaskID = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")]
-CONFIRM = re.compile(r"先(?:问我|(?:向|和|跟)我确认)|等我(?:确认|提供|指定|回复)|"
-                     r"(?:需要|必须)先明确[^，。；！？\n]{0,24}(?:门槛|阈值)|"
-                     r"\b(?:ask me first|wait for my (?:confirmation|reply))\b", re.I)
-EXPLICIT_PAPER_LOOKUP = re.compile(
-    r"(?:(?:去|在|从)(?:本地)?文献库(?:里|中)?\s*(?:检索|查|找|搜)|(?:检索|搜索|查阅)(?:本地)?文献库)"
-)
-NEGATED_PAPER_LOOKUP = re.compile(r"(?:不必|不用|不需要|不要|禁止|不允许|别)\s*(?:再|去|在|从)?(?:本地)?文献库")
 
 
 class InitialDecisionFormatError(ValueError):
@@ -132,9 +124,6 @@ def validate_workflow(workflow, question):
         raise ValueError("Use a unique id for each task.")
     if not any(task.kind != "direct" for task in tasks.values()):
         raise ValueError("Use type=answer for a wholly direct request.")
-    if (EXPLICIT_PAPER_LOOKUP.search(question) and not NEGATED_PAPER_LOOKUP.search(question)
-            and not any(task.kind == "literature" for task in tasks.values())):
-        raise ValueError("The user explicitly requested a literature lookup. Register that task even if it must wait for SQL.")
     ancestors = {}
 
     def visit(task_id, seen):
@@ -156,13 +145,6 @@ def validate_workflow(workflow, question):
         if task.kind == "direct" and any(tasks[parent].kind in LOCAL_ROLES for parent in parents):
             raise ValueError(f"{task.id} is direct and cannot consume research results. Put prerequisites on the "
                              "actual research lookup that needs them; summarize results in the final answer.")
-        if task.kind in LOCAL_ROLES:
-            end = start + len(task.source_quote)
-            tail = re.split(r"[。；;！？!?\n]", question[end:], maxsplit=1)[0]
-            if CONFIRM.search(task.source_quote + tail) and not any(
-                tasks[ancestor].kind == "clarify" for ancestor in ancestors[task.id]
-            ):
-                raise ValueError(f"{task.id} requires a clarify prerequisite before any lookup.")
 
 
 class WorkflowSchedule:

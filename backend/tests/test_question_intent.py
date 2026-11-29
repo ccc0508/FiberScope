@@ -256,6 +256,31 @@ def test_invalid_first_actions_do_not_discard_the_plan_or_valid_actions():
     assert "Unknown or missing task_id" in feedback
 
 
+def test_threshold_from_literature_does_not_require_user_clarification():
+    question = "需要先明确文献库中关于打浆度的阈值"
+    state, _, executed = run(
+        question,
+        decision(task("paper", "literature", question), actions=[propose("paper", table())]),
+        finish("已查阅原表 [1]。"),
+    )
+    assert state["status"] == "completed"
+    assert "first_decision_recovery" not in state
+    assert [req["tool"] for req in executed] == ["read_table"]
+
+
+def test_sql_plan_can_follow_a_request_not_to_search_literature():
+    sql = "查本地样本打浆转数"
+    state, _, executed = run(
+        f"{sql}；不要检索文献库。",
+        decision(task("sample", "sql", sql), actions=[propose("sample", directory())]),
+        [action("query_experiment_data", task_id="sample", reason="Get the requested value", sql=SQL)],
+        finish("打浆转数为 8000 转 [1]。"),
+    )
+    assert state["status"] == "completed"
+    assert "first_decision_recovery" not in state
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
 def test_clarification_blocks_only_its_dependents():
     stats, threshold, paper = "统计高转数样本", "高转数门槛先问我", "另外查论文表"
     state, _, executed = run(
