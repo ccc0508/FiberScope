@@ -11,7 +11,7 @@ NEEDS = [
     dict(role='literature', source_quote='查A论文的方法条件', paper_quote='A'),
     dict(role='sql', source_quote='核对本地样本有哪些所需字段'),
 ]
-PAPER_TOOL = tool('read_section', dict(document_id='A', section_id='methods', reason='方法'))
+PAPER_TOOL = tool('search_literature', dict(document_id='A', query='方法需要哪些字段', reason='方法'))
 SQL_TOOL = tool('query_experiment_data', dict(sql='SELECT density', reason='核对字段'))
 
 
@@ -25,8 +25,8 @@ def dispatch(role, ids, **kw):
 
 
 def fake_executor(req, rid, timeout):
-    if req['tool'] == 'read_section':
-        return dict(status='completed', result=dict(sources=[
+    if req['tool'] == 'search_literature':
+        return dict(status='completed', result=dict(evidence=[
             dict(ref='[1]', document_id='A', text='方法需要真密度。仅供测试的无关段落。'),
             dict(ref='[2]', document_id='A', text='不相关图注'),
         ]))

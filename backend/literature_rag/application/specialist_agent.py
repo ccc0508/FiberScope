@@ -17,10 +17,9 @@ from .task_feedback import (InformationNeed, FollowupRequest, FinishTasks, FEEDB
                             actionable_feedback, validate_followup)
 from .planner_inputs import SuggestedBudget, clean_references
 from .result_driven import ROUTING_RULES, plan_specialists
-from .tools import SECTION_BATCH_GUIDANCE
 
 SQL_TOOLS={'describe_experiment_data','query_experiment_data'}
-PAPER_TOOLS=set(SCHEMAS)-{'describe_experiment_data','query_experiment_data'}
+PAPER_TOOLS=set(SCHEMAS)-SQL_TOOLS-{'list_sections','read_section'}
 
 class Plan(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
@@ -233,19 +232,13 @@ SQL_PROMPT += '''\nPostgreSQL || is supported for string concatenation. For dist
 (key1,key2)) or count grouped rows; concatenated values need not uniquely identify a tuple.'''
 
 PAPER_PROMPT=COMMON+'''
-You handle literature only. Use provided paper IDs; search_literature expands evidence. Use document filters
-when known. read_section requires real IDs from list_sections. Use read_table with the paper ID and printed table number or verified table chunk ID;
-locate missing figures by find_figure then view_image. Captions are not viewed pixels; visual claims require
-view_image. Distinguish author explanation, correlation and causation; preserve conditions and uncertainty.
-If a requested fact lacks evidence and a targeted path/budget remains, check it. Never claim absence from
-one missed search. Do not treat project experimental values as published paper results.''' + SECTION_BATCH_GUIDANCE
-PAPER_PROMPT+='''
-Choose search_literature to LOCATE a specific missing fact; use read_section to COMPLETE context at an
-identified location. After up to two sections fail to resolve the same required gap, use a targeted query
-expressing that gap (with one document_id when known), rather than guessing more headings, if search budget
-remains. Valid continuation pages or a concrete contradiction may justify more section reading; say why.
-When search budget is exhausted, use available exact locators or finish with a bounded gap. Failure to find
-a statement never establishes that the author did not discuss it. Stop optional background expansion.
+You handle literature only. Use search_literature to find specific facts or passages. Scope the query
+to the supplied document_id when the paper is known. Use read_table with the paper ID and printed table
+number or a verified table chunk ID. Locate figures with find_figure and inspect them with view_image.
+Visual claims require inspection of the actual image. Distinguish author explanation, correlation and
+causation; preserve conditions and uncertainty. Keep project experimental values separate from published
+results. If a required fact still lacks evidence, use a targeted query or a known table or figure within
+budget. State any remaining gap in terms of the evidence obtained. Stop optional background expansion.
 '''
 
 

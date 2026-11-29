@@ -53,6 +53,25 @@ def test_unauthorized_child_tool_never_executes():
     assert r['children'][0]['trace']['tool_calls'][0]['result']['error_code']=='tool_not_allowed'
 
 
+def test_literature_child_does_not_offer_or_execute_section_tools():
+    removed = {
+        'list_sections': dict(document_id='A', reason='目录'),
+        'read_section': dict(document_id='A', section_id='methods', reason='方法'),
+    }
+    for name, args in removed.items():
+        adapter = Fake([route('literature', literature_task='查A论文的方法'),
+                        tool(name, args), result('insufficient_evidence', '无结果'), answer('无法确认')])
+        calls = []
+        run = SpecialistCoordinator(adapter, lambda *args: calls.append(args), lambda state: None).run('查A论文', 'root')
+
+        prompt = adapter.requests[1][0][0]['content']
+        schemas = adapter.requests[1][1]
+        assert {'search_literature', 'read_table', 'find_figure', 'view_image'} <= schemas.keys()
+        assert all(name not in schemas and name not in prompt for name in removed)
+        assert not calls
+        assert run['children'][0]['trace']['tool_calls'][0]['result']['error_code'] == 'tool_not_allowed'
+
+
 def test_clarification_stops_remaining_child():
     a=Fake([route('both',sql_task='ambiguous',literature_task='paper'),
         result('needs_clarification','', ['哪项指标？']),answer('请确认指标。')])
