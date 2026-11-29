@@ -9,7 +9,7 @@ type Suite = "regression" | "holdout";
 type Latency = { p95_ms: number | null; samples: number; failures: number };
 type TokenPhase = "planning" | "execution" | "answer";
 type TokenUsage = Partial<Record<"calls" | "input" | "output" | "missing_input" | "missing_output", number>>;
-type Counts = Partial<Record<"cases" | "matched_tasks" | "proposed_tasks" | "expected_tasks" | "covered_intents" |
+type Counts = Partial<Record<"cases" | "matched_tasks" | "recalled_tasks" | "proposed_tasks" | "expected_tasks" | "covered_intents" |
   "expected_intents" | "dispatched" | "invalid" | "dependency_invalid" | "dependency_blocked" | "unrecorded", number>>;
 type CaseTelemetry = {
   tokens: Record<TokenPhase, TokenUsage>; dispatch: Counts; first_plan: Counts | null; accepted_plan: Counts | null;
@@ -473,7 +473,7 @@ onUnmounted(() => window.clearInterval(timer));
                     <td>{{ group.values.first_plan?.cases ?? 0 }} / {{ group.values.cases }}</td>
                     <td>{{ rate(group.values.first_plan?.covered_intents, group.values.first_plan?.expected_intents) }}</td>
                     <td>{{ rate(group.values.first_plan?.matched_tasks, group.values.first_plan?.proposed_tasks) }}</td>
-                    <td>{{ rate(group.values.first_plan?.matched_tasks, group.values.first_plan?.expected_tasks) }}</td>
+                    <td>{{ rate(group.values.first_plan?.recalled_tasks, group.values.first_plan?.expected_tasks) }}</td>
                     <td>{{ rate(group.values.dispatch.dependency_blocked, group.values.dispatch.dependency_invalid) }}</td>
                     <td>{{ rate(group.values.dispatch.invalid, group.values.dispatch.dispatched) }}</td>
                     <td>{{ group.values.dispatch.unrecorded ?? 0 }}</td>
@@ -549,7 +549,7 @@ onUnmounted(() => window.clearInterval(timer));
                       <th scope="row">{{ index === 0 ? '首轮' : '接受计划' }}</th>
                       <td>{{ rate(plan?.covered_intents, plan?.expected_intents) }}</td>
                       <td>{{ rate(plan?.matched_tasks, plan?.proposed_tasks) }}</td>
-                      <td>{{ rate(plan?.matched_tasks, plan?.expected_tasks) }}</td>
+                      <td>{{ rate(plan?.recalled_tasks, plan?.expected_tasks) }}</td>
                     </tr></tbody>
                   </table></div>
                 </details>

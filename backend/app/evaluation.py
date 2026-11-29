@@ -22,8 +22,7 @@ from .agent_answer import run_agent_answer
 from .evaluation_catalog import (
     GROUPS, ROOT, Suite, cases, database_snapshot, fingerprint, holdout_cases, read_json, runtime_manifest, runtime_matches,
 )
-from .evaluation_intent import intent_cases
-from .evaluation_telemetry import breakdown, observations
+from .evaluation_telemetry import TELEMETRY_VERSION, breakdown, observations
 from .literature import LiteratureSettings
 from literature_rag.application.tools import encode
 
@@ -34,6 +33,14 @@ logger = logging.getLogger(__name__)
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def planning_reference(spec, candidate):
+    reference = spec.get("reference", {})
+    if ("intent_requirements" not in reference and "holdout" not in spec and candidate
+            and candidate["question"] == spec.get("question") and candidate["group"] == spec.get("group")):
+        return dict(reference, intent_requirements=candidate["reference"]["intent_requirements"])
+    return reference
 
 
 def deepseek_usage(answer):
@@ -191,18 +198,15 @@ class EvaluationQueue:
 
     def telemetry(self, db, batch, key=None):
         missing = db.execute("""SELECT id, spec, answer FROM evaluations WHERE batch=? AND answer IS NOT NULL
-            AND telemetry IS NULL AND (? IS NULL OR id=?)""", (batch, key, key)).fetchall()
-        references = {item["id"]: item for item in intent_cases()} if missing else {}
+            AND json_extract(telemetry, '$.version') IS NOT ? AND (? IS NULL OR id=?)""",
+                             (batch, TELEMETRY_VERSION, key, key)).fetchall()
+        references = {item["id"]: item for item in cases()} if missing else {}
         for row in missing:
             spec = json.loads(row["spec"])
-            reference = spec.get("reference", {})
-            if spec["group"] == "intent" and "intent_requirements" not in reference:
-                current = references.get(row["id"])
-                if current is not None and current["question"] == spec.get("question"):
-                    reference = current["reference"]
+            reference = planning_reference(spec, references.get(row["id"]))
             data = observations(json.loads(row["answer"]), reference)
-            db.execute("UPDATE evaluations SET telemetry=? WHERE batch=? AND id=? AND telemetry IS NULL",
-                       (encode(data), batch, row["id"]))
+            db.execute("""UPDATE evaluations SET telemetry=? WHERE batch=? AND id=?
+                AND json_extract(telemetry, '$.version') IS NOT ?""", (encode(data), batch, row["id"], TELEMETRY_VERSION))
         return {row["id"]: json.loads(row["telemetry"]) for row in db.execute(
             "SELECT id, telemetry FROM evaluations WHERE batch=? AND telemetry IS NOT NULL AND (? IS NULL OR id=?)",
             (batch, key, key),
@@ -248,7 +252,9 @@ class EvaluationQueue:
         spec = json.loads(row["spec"])
         snapshot = json.loads(run["snapshot"]) if run["snapshot"] else {}
         private = run["suite"] == "holdout"
-        return dict(**self.summary(row), question=spec["question"], reference={} if private else spec["reference"],
+        candidate = None if private or spec["reference"].get("intent_requirements") else next(
+            (case for case in cases() if case["id"] == key), None)
+        return dict(**self.summary(row), question=spec["question"], reference={} if private else planning_reference(spec, candidate),
                     reference_results=[] if private else snapshot.get("references", {}).get(key, []),
                     answer=json.loads(row["answer"]) if row["answer"] else None,
                     grade=json.loads(row["grade"]) if row["grade"] else None, calibrations=[dict(x) for x in reviews],

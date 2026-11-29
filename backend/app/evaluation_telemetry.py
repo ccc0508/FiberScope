@@ -8,6 +8,7 @@ from literature_rag.application.evidence_acceptance import EVIDENCE_LOOKUP_TOOLS
 from literature_rag.application.question_intent import PLAN_TOOL, PUBLISH_TOOL, usable
 
 PHASES = ("planning", "execution", "answer")
+TELEMETRY_VERSION = 2
 FINAL_STAGES = {"finalize", "review", "citation_repair", "result_repair", "research_format_repair", "synthesis_review",
                 "synthesis_review_format_repair", "synthesis"}
 TOOL_ROLES = {tool: role for role, tools in EVIDENCE_LOOKUP_TOOLS.items() for tool in tools}
@@ -57,19 +58,43 @@ def plan_counts(result, reference, *, accepted=False):
     selected = next((item for item in calls if item.get("stage") == "initial_format_repair"), calls[0]) if accepted else calls[0]
     if selected.get("stage") not in {"decide", "initial_format_repair"}:
         return None
-    plan = next((item.get("arguments", {}) for item in selected.get("calls", []) if item.get("name") == PLAN_TOOL), None)
-    if plan and plan.get("type") == "workflow":
+    actions = selected.get("calls") or []
+    plan = next((item.get("arguments", {}) for item in actions if item.get("name") == PLAN_TOOL), None)
+    if plan and isinstance(plan.get("tasks"), list):
         context = result.get("question_intent") or {}
         tasks = context.get("tasks", []) if accepted else plan["tasks"]
-    elif not selected.get("calls") and selected.get("text") and selected.get("status") == "completed":
+    elif actions and plan is None:
+        # Before first-round workflows, the model declared research requirements inside tool parameters.
+        declared = {}
+        for action in actions:
+            requirements = (action.get("arguments") or {}).get("requirements") or []
+            if isinstance(requirements, list):
+                for item in requirements:
+                    if isinstance(item, dict) and item.get("role") and item.get("source_quote"):
+                        key = (item["role"], item["source_quote"], item.get("paper_quote") or "", item.get("deliverable") or "")
+                        declared[key] = item
+        if not declared:
+            return None
+        if accepted:
+            registered = (result.get("task_contract") or {}).get("requirements")
+            if registered is None:
+                return None
+            declared = {key: item for key, item in declared.items() if any(
+                item["role"] == kept.get("role") and item["source_quote"] == kept.get("source_quote")
+                and (item.get("paper_quote") or "") == (kept.get("paper_quote") or "") for kept in registered
+            )}
+        tasks = [dict(item, kind=item["role"]) for item in declared.values()]
+    elif not actions and selected.get("text") and selected.get("status") == "completed":
         direct_only = all(need["kind"] == "direct" for need in expected)
         tasks = [{"kind": "direct", "source_quote": result.get("question", "") if direct_only else ""}]
     elif selected.get("raw_message") is not None:
         tasks = []
     else:
         return None
+
     def covers(task, need):
-        return task.get("kind") == need["kind"] and all(anchor in task.get("source_quote", "") for anchor in need["anchors"])
+        scope = (task.get("source_quote") or "") + "\n" + (task.get("paper_quote") or "")
+        return task.get("kind") == need["kind"] and all(anchor in scope for anchor in need["anchors"])
 
     def match(need_id, visited):
         for index, task in enumerate(tasks):
@@ -82,11 +107,18 @@ def plan_counts(result, reference, *, accepted=False):
         return False
 
     assigned = {}
-    for need_id in primary_requirements:
+    required = [need_id for need_id, need in primary_requirements.items() if not need.get("optional")]
+    for need_id in required:
         match(need_id, set())
-    return dict(matched_tasks=len(assigned), proposed_tasks=len(tasks), expected_tasks=len(primary_requirements),
-                covered_intents=sum(any(covers(task, need) for task in tasks) for need in expected),
-                expected_intents=len(expected))
+    matched_required = len(assigned)
+    for need_id, need in primary_requirements.items():
+        if not need.get("optional"):
+            continue
+        match(need_id, set())
+    required_intents = [need for need in expected if not need.get("optional")]
+    return dict(matched_tasks=len(assigned), recalled_tasks=matched_required, proposed_tasks=len(tasks), expected_tasks=len(required),
+                covered_intents=sum(any(covers(task, need) for task in tasks) for need in required_intents),
+                expected_intents=len(required_intents))
 
 
 def delivered_lookup(event):
@@ -130,7 +162,7 @@ def dispatch_counts(result, reference):
 
 
 def observations(result, reference):
-    return dict(tokens=token_usage(result.get("model_calls") or []), dispatch=dispatch_counts(result, reference),
+    return dict(version=TELEMETRY_VERSION, tokens=token_usage(result.get("model_calls") or []), dispatch=dispatch_counts(result, reference),
                 first_plan=plan_counts(result, reference), accepted_plan=plan_counts(result, reference, accepted=True))
 
 

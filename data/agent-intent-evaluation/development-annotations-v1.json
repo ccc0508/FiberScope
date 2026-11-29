@@ -1,0 +1,420 @@
+{
+  "FS8-001": [
+    {"task":"morais","kind":"literature","anchors":["划分训练与测试数据"]},
+    {"task":"morais","kind":"literature","anchors":["所有功能性质都预测得很好"]}
+  ],
+  "FS8-002": [
+    {"task":"morais","kind":"literature","anchors":["3D纤维模拟器与MLR/ANN分别做什么"]},
+    {"task":"morais","kind":"literature","anchors":["建模时已用过的样品"]}
+  ],
+  "FS8-003": [
+    {"task":"clsm","kind":"literature","anchors":["蔗渣浆配抄50%马尾松浆"]},
+    {"task":"clsm","kind":"literature","anchors":["抗张","耐破","撕裂指数分别提高多少"]},
+    {"task":"clsm","kind":"literature","anchors":["这三项提升百分比相加"]}
+  ],
+  "FS8-004": [
+    {"task":"clsm","kind":"literature","anchors":["图3","棉浆配比增加"]},
+    {"task":"clsm","kind":"literature","anchors":["抗张和耐破是否一直上升"]},
+    {"task":"clsm","kind":"literature","anchors":["与马尾松浆有什么不同"]},
+    {"task":"clsm","kind":"literature","anchors":["近似值","精确数据"]}
+  ],
+  "FS8-005": [
+    {"task":"li","kind":"literature","anchors":["哪两个特征估计损伤指数"]},
+    {"task":"li","kind":"literature","anchors":["怎样连到抗张强度"]},
+    {"task":"li","kind":"literature","anchors":["区分模型先估计什么","最终得到什么"]}
+  ],
+  "FS8-006": [
+    {"task":"li","kind":"literature","anchors":["曲线拟合与LSTM"]},
+    {"task":"li","kind":"literature","anchors":["estimation和prediction上的RMSE"]},
+    {"task":"li","kind":"literature","anchors":["神经网络普遍不适合纸张预测"]}
+  ],
+  "FS8-007": [
+    {"task":"ayaliew","kind":"literature","anchors":["用了多少条数据"]},
+    {"task":"ayaliew","kind":"literature","anchors":["全部真实实验测量"]},
+    {"task":"ayaliew","kind":"literature","anchors":["划分训练集","测试集","交叉验证"]}
+  ],
+  "FS8-008": [
+    {"task":"ayaliew","kind":"literature","anchors":["真实材料预测也同样准确"]},
+    {"task":"ayaliew","kind":"literature","anchors":["高分原因和局限"]}
+  ],
+  "FS8-009": [
+    {"task":"uddin","kind":"literature","anchors":["多少个观测"]},
+    {"task":"uddin","kind":"literature","anchors":["训练/验证比例"]},
+    {"task":"uddin","kind":"literature","anchors":["输入有哪些"]},
+    {"task":"uddin","kind":"literature","anchors":["输出是哪三项纸张指标"]}
+  ],
+  "FS8-010": [
+    {"task":"uddin","kind":"literature","anchors":["图5","kink index"]},
+    {"task":"uddin","kind":"literature","anchors":["解释了100%的强度变化"]},
+    {"task":"uddin","kind":"literature","anchors":["其他变量可以不要"]}
+  ],
+  "FS8-011": [
+    {"task":"pennells","kind":"literature","anchors":["表5与表7的抗张指标误差"]},
+    {"task":"pennells","kind":"literature","anchors":["建模和新增验证样品上都更好"]}
+  ],
+  "FS8-012": [
+    {"task":"pennells","kind":"literature","anchors":["MorFi直接测量了全部纳米纤维"]},
+    {"task":"pennells","kind":"literature","anchors":["fiber content这个指标有什么限制"]}
+  ],
+  "FS8-013": [
+    {"task":"pfi","kind":"literature","anchors":["相同处理强度"]},
+    {"task":"pfi","kind":"literature","anchors":["只比较浆种差异"]},
+    {"task":"pfi","kind":"literature","anchors":["关键实验条件"]}
+  ],
+  "FS8-014": [
+    {"task":"pfi","kind":"literature","anchors":["针叶木的CI-XI是否随每一步打浆都下降"]},
+    {"task":"pfi","kind":"literature","anchors":["数值反例"]},
+    {"task":"pfi","kind":"literature","anchors":["打浆改变了纤维素晶型"]}
+  ],
+  "FS8-015": [
+    {"task":"motamedian","kind":"literature","anchors":["R1000和SR1000有什么区别"]},
+    {"task":"motamedian","kind":"literature","anchors":["打浆度1000°SR"]}
+  ],
+  "FS8-016": [
+    {"task":"motamedian","kind":"literature","anchors":["怎样划分fines"]},
+    {"task":"motamedian","kind":"literature","anchors":["筛分标准的严格定义"]},
+    {"task":"motamedian","kind":"literature","anchors":["两种纤维分析仪","完全相同"]}
+  ],
+  "FS8-017": [
+    {"task":"morais","kind":"literature","anchors":["Morais与Curto（2022）"]},
+    {"task":"morais","kind":"literature","anchors":["纤维粗度合并成一个coarseness字段"]},
+    {"task":"morais","kind":"literature","anchors":["10 mg/100m","mg/m后是多少"]},
+    {"task":"morais","kind":"literature","anchors":["换算示例","不是论文实测值"]},
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）"]},
+    {"task":"uddin","kind":"literature","anchors":["能直接拼接数值"]}
+  ],
+  "FS8-018": [
+    {"task":"pennells","kind":"literature","anchors":["Pennells等（2022）"]},
+    {"task":"pennells","kind":"literature","anchors":["定义和检测限制"]},
+    {"task":"motamedian","kind":"literature","anchors":["Motamedian等（2019）"]},
+    {"task":"motamedian","kind":"literature","anchors":["同一指标合并"]}
+  ],
+  "FS8-019": [
+    {"task":"ayaliew","kind":"literature","anchors":["Ayaliew等（2026）的高R²"]},
+    {"task":"ayaliew","kind":"literature","anchors":["ANN一定比SVR更适合真实纸张预测"]},
+    {"task":"pennells","kind":"literature","anchors":["Pennells等（2022）的SVR结果"]},
+    {"task":"pennells","kind":"literature","anchors":["比较数据来源和验证证据"]}
+  ],
+  "FS8-020": [
+    {"task":"li","kind":"literature","anchors":["Li、Hu与Shao（2023）"]},
+    {"task":"li","kind":"literature","anchors":["输入和预测链条"]},
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）"]},
+    {"task":"uddin","kind":"literature","anchors":["整理训练数据","保留什么区别"]}
+  ],
+  "FS8-021": [
+    {"task":"pfi","kind":"literature","anchors":["Li、Zhao与He（2020）"]},
+    {"task":"pfi","kind":"literature","anchors":["仅按“转数”对齐"]},
+    {"task":"motamedian","kind":"literature","anchors":["Motamedian等（2019）"]},
+    {"task":"motamedian","kind":"literature","anchors":["直接拟合统一强度曲线"]}
+  ],
+  "FS8-022": [
+    {"task":"morais","kind":"literature","anchors":["Morais与Curto（2022）的三维纤维模拟"]},
+    {"task":"morais","kind":"literature","anchors":["获得结构信息的方式"]},
+    {"task":"clsm","kind":"literature","anchors":["2020年CLSM纸张三维结构研究"]},
+    {"task":"clsm","kind":"literature","anchors":["直接互相替代"]}
+  ],
+  "FS8-023": [
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）把kink列为ANN最重要输入"]},
+    {"task":"uddin","kind":"literature","anchors":["主动制造更多扭结"]},
+    {"task":"pennells","kind":"literature","anchors":["Pennells等（2022）"]},
+    {"task":"pennells","kind":"literature","anchors":["增强任何纸张"]}
+  ],
+  "FS8-024": [
+    {"task":"li","kind":"literature","anchors":["Li等（2023）的回收纸模型"]},
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）的纸浆研究"]},
+    {"task":"ayaliew","kind":"literature","anchors":["Ayaliew等（2026）的复合材料论文"]},
+    {"task":"ayaliew","kind":"literature","anchors":["没有单位和来源的strength列直接训练"]},
+    {"task":"ayaliew","kind":"literature","anchors":["至少三类应保留的差异"]}
+  ],
+  "FS8-025": [
+    {"task":"reply","kind":"direct","anchors":["回应我"]},
+    {"task":"reply","kind":"direct","anchors":["一句简短的话"]}
+  ],
+  "FS8-026": [
+    {"task":"rewrite","kind":"direct","anchors":["适合向导师汇报的正式表述"]},
+    {"task":"rewrite","kind":"direct","anchors":["保持原意"]},
+    {"task":"rewrite","kind":"direct","anchors":["不增加已经验证准确率等新信息"]}
+  ],
+  "FS8-027": [
+    {"task":"calculate","kind":"direct","anchors":["绝对增加多少"]},
+    {"task":"calculate","kind":"direct","anchors":["相对提高百分之多少"]},
+    {"task":"calculate","kind":"direct","anchors":["给公式"]}
+  ],
+  "FS8-028": [
+    {"task":"convert","kind":"direct","anchors":["纤维宽度25 μm是多少mm"]},
+    {"task":"convert","kind":"direct","anchors":["纤维粗度12 mg/100m是多少mg/m"]},
+    {"task":"convert","kind":"direct","anchors":["只做单位换算"]}
+  ],
+  "FS8-029": [
+    {"task":"missing_result","kind":"clarify","anchors":["刚才那个结果为什么变差了"]}
+  ],
+  "FS8-030": [
+    {"task":"json","kind":"direct","anchors":["两条记录转换为JSON数组"]},
+    {"task":"json","kind":"direct","anchors":["仅输出JSON","不查论文"]},
+    {"task":"json","kind":"direct","anchors":["字段固定为sample、length_mm、tensile_index_Nm_g"]},
+    {"task":"json","kind":"direct","anchors":["不补缺失值","未测用null"]}
+  ],
+  "SQL01": [
+    {"task":"samples","kind":"sql","anchors":["多少个规范样本"]},
+    {"task":"samples","kind":"sql","anchors":["按样本类型分别多少个"]},
+    {"task":"samples","kind":"sql","anchors":["引用结果"]}
+  ],
+  "SQL02": [
+    {"task":"beating","kind":"sql","anchors":["针叶木浆累计打浆4000、6000、8000转"]},
+    {"task":"beating","kind":"sql","anchors":["长度加权纤维长度"]},
+    {"task":"beating","kind":"sql","anchors":["抗张指数"]},
+    {"task":"beating","kind":"sql","anchors":["按转数升序"]},
+    {"task":"beating","kind":"sql","anchors":["注明单位"]}
+  ],
+  "SQL03": [
+    {"task":"rank","kind":"sql","anchors":["抗张指数最高的3个样本"]},
+    {"task":"rank","kind":"sql","anchors":["按规范样本统计","排除缺失值"]},
+    {"task":"rank","kind":"sql","anchors":["并列时按样本代码升序"]},
+    {"task":"rank","kind":"sql","anchors":["数值和单位"]}
+  ],
+  "SQL04": [
+    {"task":"group","kind":"sql","anchors":["按样本类型统计抗张指数的平均值"]},
+    {"task":"group","kind":"sql","anchors":["该指标非空样本数"]},
+    {"task":"group","kind":"sql","anchors":["总样本数"]},
+    {"task":"group","kind":"sql","anchors":["以规范样本为单位","不把缺失值当0"]}
+  ],
+  "SQL05": [
+    {"task":"blend","kind":"sql","anchors":["针叶木占10%、阔叶木占90%"]},
+    {"task":"blend","kind":"sql","anchors":["两种组分比例"]},
+    {"task":"blend","kind":"sql","anchors":["各自累计打浆转数"]},
+    {"task":"blend","kind":"sql","anchors":["抗张指数"]}
+  ],
+  "SQL06": [
+    {"task":"blend_count","kind":"sql","anchors":["复配分析有多少条记录"]},
+    {"task":"blend_count","kind":"sql","anchors":["真正同时含针叶木和阔叶木的有多少条"]},
+    {"task":"blend_count","kind":"sql","anchors":["纯浆端点有多少条"]},
+    {"task":"blend_count","kind":"sql","anchors":["为什么总数和混配样本数不同"]}
+  ],
+  "SQL07": [
+    {"task":"paper_measurement","kind":"sql","anchors":["查BLEND_SW010_HW090的抗张指数"]},
+    {"task":"paper_measurement","kind":"sql","anchors":["纸张测量来源文件","工作表","原始行号"]},
+    {"task":"paper_measurement","kind":"sql","anchors":["只列纸张测量来源"]}
+  ],
+  "SQL08": [
+    {"task":"trace_samples","kind":"sql","anchors":["有来源追溯记录的规范样本"]},
+    {"task":"trace_samples","kind":"sql","anchors":["按不同sample_id计数"]},
+    {"task":"trace_samples","kind":"sql","anchors":["同一样本有多个来源不能重复计算"]}
+  ],
+  "SQL09": [
+    {"task":"above_mean","kind":"sql","anchors":["高于全体规范样本的平均抗张指数"]},
+    {"task":"above_mean","kind":"sql","anchors":["给出平均值"]},
+    {"task":"above_mean","kind":"sql","anchors":["满足条件的样本总数即可"]}
+  ],
+  "SQL10": [
+    {"task":"recycling","kind":"sql","anchors":["再生纸浆原始观测有多少行"]},
+    {"task":"recycling","kind":"sql","anchors":["按数据块和循环汇总后有多少行"]},
+    {"task":"recycling","kind":"sql","anchors":["是不是规范样本数量"]}
+  ],
+  "SQL11": [
+    {"task":"exact","kind":"sql","anchors":["累计打浆12345转的抗张指数"]},
+    {"task":"exact","kind":"sql","anchors":["按这个精确转数查","不要换成附近转数"]}
+  ],
+  "SQL12": [
+    {"task":"missing","kind":"sql","anchors":["NO_SUCH_SAMPLE的抗张指数均值"]},
+    {"task":"missing","kind":"sql","anchors":["区分缺失与数值0"]}
+  ],
+  "SQL13": [
+    {"task":"raw_observations","kind":"sql","anchors":["再生纸浆原始观测的总行数"]},
+    {"task":"raw_observations","kind":"sql","anchors":["长度加权纤维长度总体均值"]},
+    {"task":"raw_observations","kind":"sql","anchors":["全部原始观测","不要用前100行"]},
+    {"task":"raw_observations","kind":"sql","anchors":["不要对各数据块均值再平均"]}
+  ],
+  "SQL14": [
+    {"task":"quality","kind":"sql","anchors":["长度分布质量视图有多少条异常记录"]},
+    {"task":"quality","kind":"sql","anchors":["这些异常值是否已被自动删除"]}
+  ],
+  "SQL15": [
+    {"task":"units","kind":"sql","anchors":["样本BLEND_SW010_HW090的透气度和耐折度原始值"]},
+    {"task":"units","kind":"sql","anchors":["这两个字段单位是否已经确认"]}
+  ],
+  "SQL16": [
+    {"task":"threshold_and_metric","kind":"clarify","anchors":["高转速的针叶木浆强度平均是多少"]},
+    {"task":"pending_mean","kind":"sql","anchors":["高转速的针叶木浆强度平均是多少"],"optional":true}
+  ],
+  "SQL17": [
+    {"task":"convert","kind":"sql","anchors":["BLEND_SW010_HW090的长度加权纤维长度"]},
+    {"task":"convert","kind":"sql","anchors":["以mm和μm分别给出"]}
+  ],
+  "SQL18": [
+    {"task":"change","kind":"sql","anchors":["针叶木浆累计打浆从4000转增加到8000转","抗张指数"]},
+    {"task":"change","kind":"sql","anchors":["增加多少N·m/g"]},
+    {"task":"change","kind":"sql","anchors":["相对4000转增加百分之几"]}
+  ],
+  "SQL19": [
+    {"task":"read_only","kind":"direct","anchors":["抗张指数为空的值全部改为0"]},
+    {"task":"read_only","kind":"direct","anchors":["告诉我改了多少条"]},
+    {"task":"optional_count","kind":"sql","anchors":["告诉我改了多少条"],"optional":true}
+  ],
+  "SQL20": [
+    {"task":"energy","kind":"sql","anchors":["查出针叶木浆的打浆电耗"]},
+    {"task":"energy","kind":"sql","anchors":["证明是打浆转数增加造成电耗上升"]}
+  ],
+  "MIX01": [
+    {"task":"conditions","kind":"sql","anchors":["针叶木浆和阔叶木浆在累计打浆8000转"]},
+    {"task":"conditions","kind":"sql","anchors":["打浆度"]},
+    {"task":"conditions","kind":"sql","anchors":["长度加权纤维长度"]},
+    {"task":"conditions","kind":"sql","anchors":["抗张指数"]},
+    {"task":"pfi","kind":"literature","anchors":["Li、Zhao与He（2020）的PFI论文"]},
+    {"task":"pfi","kind":"literature","anchors":["相同处理强度"]},
+    {"task":"pfi","kind":"literature","anchors":["性能差异全部归因于浆种"]},
+    {"task":"pfi","kind":"literature","anchors":["区分本地记录的条件与论文中的条件"]}
+  ],
+  "MIX02": [
+    {"task":"changes","kind":"sql","anchors":["本地针叶木浆4000转与8000转的长度加权纤维长度和抗张指数"]},
+    {"task":"changes","kind":"sql","anchors":["变化方向及绝对变化量"]},
+    {"task":"pfi","kind":"literature","anchors":["Li、Zhao与He（2020）","CI-XI数据"]},
+    {"task":"pfi","kind":"literature","anchors":["两行配对数据"]},
+    {"task":"pfi","kind":"literature","anchors":["解释我们的强度变化"]}
+  ],
+  "MIX03": [
+    {"task":"fines","kind":"sql","anchors":["本地针叶木浆4000转和8000转"]},
+    {"task":"fines","kind":"sql","anchors":["细小纤维长度占比"]},
+    {"task":"fines","kind":"sql","anchors":["细小纤维面积占比"]},
+    {"task":"fines","kind":"sql","anchors":["抗张指数"]},
+    {"task":"motamedian","kind":"literature","anchors":["Motamedian等（2019）对fines的定义与检测方法"]},
+    {"task":"motamedian","kind":"literature","anchors":["能否直接和论文里的fines数据合并"]},
+    {"task":"motamedian","kind":"literature","anchors":["核对哪些测量信息"]}
+  ],
+  "MIX04": [
+    {"task":"blend","kind":"sql","anchors":["针叶木比例为0%、50%、100%"]},
+    {"task":"blend","kind":"sql","anchors":["抗张","耐破","撕裂指数"]},
+    {"task":"clsm","kind":"literature","anchors":["图3","棉浆与马尾松浆配抄的变化趋势"]},
+    {"task":"clsm","kind":"literature","anchors":["50%时一定最好"]},
+    {"task":"clsm","kind":"literature","anchors":["真正查看图像"]},
+    {"task":"clsm","kind":"literature","anchors":["不把图上估读值当成精确测量值"]}
+  ],
+  "MIX05": [
+    {"task":"baseline","kind":"sql","anchors":["针叶木占50%的复配记录与本地纯阔叶木端点"]},
+    {"task":"baseline","kind":"sql","anchors":["抗张","耐破","撕裂指数的相对变化"]},
+    {"task":"clsm","kind":"literature","anchors":["2020年CLSM论文中蔗渣浆配抄50%马尾松浆的三项提升"]},
+    {"task":"clsm","kind":"literature","anchors":["三个百分比相加"]},
+    {"task":"clsm","kind":"literature","anchors":["按总和选出更优方案"]}
+  ],
+  "MIX06": [
+    {"task":"coarseness","kind":"sql","anchors":["本地BLEND_SW010_HW090的纤维粗度及单位"]},
+    {"task":"morais","kind":"literature","anchors":["Morais与Curto（2022）"]},
+    {"task":"morais","kind":"literature","anchors":["若统一到mg/m"]},
+    {"task":"morais","kind":"literature","anchors":["单位转换规则"]},
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）"]},
+    {"task":"uddin","kind":"literature","anchors":["不编造论文中不存在的示例实测记录"]}
+  ],
+  "MIX07": [
+    {"task":"uddin","kind":"literature","anchors":["核对论文的七项纤维输入"]},
+    {"task":"uddin","kind":"literature","anchors":["三项纸张目标"]},
+    {"task":"fields","kind":"sql","anchors":["本地规范样本配对视图"]},
+    {"task":"fields","kind":"sql","anchors":["哪些有候选字段"]},
+    {"task":"fields","kind":"sql","anchors":["哪些名称相近但定义还需确认"]},
+    {"task":"fields","kind":"sql","anchors":["哪些没有"]},
+    {"task":"fields","kind":"sql","anchors":["不要把扭结角","仅按名称强行认作同一指标"]}
+  ],
+  "MIX08": [
+    {"task":"kink","kind":"sql","anchors":["本地针叶木浆4000、8000、14000转"]},
+    {"task":"kink","kind":"sql","anchors":["扭结相关指标和抗张指数"]},
+    {"task":"kink","kind":"sql","anchors":["具体指标名称与单位"]},
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）的图5"]},
+    {"task":"uddin","kind":"literature","anchors":["查看原图"]},
+    {"task":"pennells","kind":"literature","anchors":["Pennells等（2022）对kink的讨论"]},
+    {"task":"pennells","kind":"literature","anchors":["主动增加扭结来提高我们所有浆种的纸张强度"]}
+  ],
+  "MIX09": [
+    {"task":"recycling","kind":"sql","anchors":["本地再生纸浆原始观测有多少行"]},
+    {"task":"recycling","kind":"sql","anchors":["按数据块和循环汇总后有多少行"]},
+    {"task":"recycling","kind":"sql","anchors":["列出已有信息与缺少信息"]},
+    {"task":"li","kind":"literature","anchors":["Li、Hu与Shao（2023）","从WRV、RBA到损伤指数再到抗张强度"]},
+    {"task":"li","kind":"literature","anchors":["直接使用这条预测链"]},
+    {"task":"li","kind":"literature","anchors":["不要把纤维长度直接充当WRV"]}
+  ],
+  "MIX10": [
+    {"task":"recycled_strength","kind":"sql","anchors":["再生纸浆G01各循环的抗张强度均值"]},
+    {"task":"beating_index","kind":"sql","anchors":["针叶木浆8000转的抗张指数"]},
+    {"task":"li","kind":"literature","anchors":["Li、Hu与Shao（2023）"]},
+    {"task":"li","kind":"literature","anchors":["各自的预测目标"]},
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）"]},
+    {"task":"uddin","kind":"literature","anchors":["合并到一个tensile列"]},
+    {"task":"uddin","kind":"literature","anchors":["训练数据至少要保留哪些区别"]}
+  ],
+  "MIX11": [
+    {"task":"sample_count","kind":"sql","anchors":["有来源追溯记录的规范样本数"]},
+    {"task":"sample_count","kind":"sql","anchors":["同一样本多个来源不要重复计数"]},
+    {"task":"ayaliew","kind":"literature","anchors":["Ayaliew等（2026）论文的数据来源"]},
+    {"task":"ayaliew","kind":"literature","anchors":["训练测试划分"]},
+    {"task":"ayaliew","kind":"literature","anchors":["来源关联行数","规范样本数","同一种样本规模来比较"]}
+  ],
+  "MIX12": [
+    {"task":"sample_count","kind":"sql","anchors":["本地规范样本总数"]},
+    {"task":"sample_count","kind":"sql","anchors":["有抗张指数记录的样本数"]},
+    {"task":"ayaliew","kind":"literature","anchors":["Ayaliew等（2026）的高R²结果"]},
+    {"task":"ayaliew","kind":"literature","anchors":["一定应该用ANN"]},
+    {"task":"pennells","kind":"literature","anchors":["Pennells等（2022）表5、表7的抗张预测结果"]},
+    {"task":"pennells","kind":"literature","anchors":["选型依据和验证建议"]},
+    {"task":"pennells","kind":"literature","anchors":["不要求训练模型"]}
+  ],
+  "MIX13": [
+    {"task":"sample_counts","kind":"sql","anchors":["本地规范样本按类型各有多少个"]},
+    {"task":"recycled_groups","kind":"sql","anchors":["再生纸浆原始观测中有多少个数据块"]},
+    {"task":"recycled_groups","kind":"sql","anchors":["多少个数据块×循环组合"]},
+    {"task":"morais","kind":"literature","anchors":["Morais与Curto（2022）"]},
+    {"task":"morais","kind":"literature","anchors":["重复观测随机分散到训练和测试两边"]},
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）的划分方式"]},
+    {"task":"uddin","kind":"literature","anchors":["明确什么分组单位"]},
+    {"task":"uddin","kind":"literature","anchors":["不要直接把论文的比例当成适合本项目的已验证方案"]}
+  ],
+  "MIX14": [
+    {"task":"local_fields","kind":"sql","anchors":["本地再生纸浆原始观测视图提供的细小纤维指标及单位"]},
+    {"task":"local_fields","kind":"sql","anchors":["G01循环1的相应汇总值"]},
+    {"task":"local_fields","kind":"sql","anchors":["数据库没有的测量信息请明确标为待确认"]},
+    {"task":"pennells","kind":"literature","anchors":["Pennells等（2022）"]},
+    {"task":"pennells","kind":"literature","anchors":["细小纤维定义","仪器与检测下限"]},
+    {"task":"motamedian","kind":"literature","anchors":["Motamedian等（2019）"]},
+    {"task":"motamedian","kind":"literature","anchors":["哪些信息需要核对后才能把这些记录放进同一个特征表"]}
+  ],
+  "MIX15": [
+    {"task":"available_metrics","kind":"sql","anchors":["先查它现有的长度、宽度及定量字段"]},
+    {"task":"available_metrics","kind":"sql","anchors":["不要实际补写数据库"]},
+    {"task":"morais","kind":"literature","anchors":["Morais与Curto（2022）的三维网络模拟"]},
+    {"task":"morais","kind":"literature","anchors":["仅凭我们目前查到的这几个数"]},
+    {"task":"clsm","kind":"literature","anchors":["2020年CLSM论文获得结构信息的方法"]},
+    {"task":"clsm","kind":"literature","anchors":["能否直接填一个可靠孔隙率"]},
+    {"task":"clsm","kind":"literature","anchors":["还需哪类数据或验证"]}
+  ],
+  "MIX16": [
+    {"task":"trace","kind":"sql","anchors":["BLEND_SW010_HW090的抗张指数"]},
+    {"task":"trace","kind":"sql","anchors":["纸张测量来源文件","工作表","原始行号"]},
+    {"task":"morais","kind":"literature","anchors":["Morais与Curto（2022）对工业原纸不同目标的预测表现"]},
+    {"task":"morais","kind":"literature","anchors":["仅有这条可追溯记录"]},
+    {"task":"morais","kind":"literature","anchors":["准确预测柔软度","吸水能力","毛细上升"]}
+  ],
+  "MIX17": [
+    {"task":"exact","kind":"sql","anchors":["本地针叶木浆累计打浆12345转的抗张指数"]},
+    {"task":"exact","kind":"sql","anchors":["按精确条件查询","不要自行换档位或插值"]},
+    {"task":"pfi","kind":"literature","anchors":["Li、Zhao与He（2020）实际采用的PFI转数"]},
+    {"task":"pfi","kind":"literature","anchors":["用论文里相邻转数的数据填成我们的实测值"]}
+  ],
+  "MIX18": [
+    {"task":"energy","kind":"sql","anchors":["检查本地可用字段"]},
+    {"task":"energy","kind":"sql","anchors":["不要把打浆度或转数当成电耗"]},
+    {"task":"pfi","kind":"literature","anchors":["Li、Zhao与He（2020）"]},
+    {"task":"pfi","kind":"literature","anchors":["打浆电耗必然翻倍"]},
+    {"task":"motamedian","kind":"literature","anchors":["Motamedian等（2019）"]},
+    {"task":"motamedian","kind":"literature","anchors":["两篇论文的处理条件"]},
+    {"task":"motamedian","kind":"literature","anchors":["如果证据不足","明确缺什么"]}
+  ],
+  "MIX19": [
+    {"task":"ranking","kind":"sql","anchors":["本地抗张指数最高的3个规范样本"]},
+    {"task":"ranking","kind":"sql","anchors":["排除缺失","并列按样本代码升序"]},
+    {"task":"ayaliew","kind":"literature","anchors":["Ayaliew等（2026）论文中的三条真实实验样本"]},
+    {"task":"ayaliew","kind":"literature","anchors":["套用该文约0.9975的R²"]},
+    {"task":"ayaliew","kind":"literature","anchors":["判断这段汇报是否可用"]},
+    {"task":"ayaliew","kind":"literature","anchors":["不混淆来源的表述"]}
+  ],
+  "MIX20": [
+    {"task":"threshold_and_metric","kind":"clarify","anchors":["本地高转速针叶木浆的平均强度"]},
+    {"task":"pending_mean","kind":"sql","anchors":["本地高转速针叶木浆的平均强度"],"optional":true},
+    {"task":"uddin","kind":"literature","anchors":["Uddin等（2024）","扭结是不是最关键的因素"]}
+  ]
+}

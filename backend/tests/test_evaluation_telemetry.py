@@ -1,3 +1,6 @@
+from collections import Counter
+
+from app.evaluation_catalog import cases
 from app.evaluation_intent import intent_cases
 from app.evaluation_telemetry import breakdown, dispatch_counts, plan_counts, token_usage
 
@@ -18,11 +21,31 @@ def test_plan_counts_deduplicates_tasks_but_keeps_partially_covered_requirements
         "status": "locked", "tasks": repaired["calls"][0]["arguments"]["tasks"],
     }}
     assert plan_counts(result, case["reference"]) == dict(
-        matched_tasks=1, proposed_tasks=2, expected_tasks=2, covered_intents=1, expected_intents=3,
+        matched_tasks=1, recalled_tasks=1, proposed_tasks=2, expected_tasks=2, covered_intents=1, expected_intents=3,
     )
     assert plan_counts(result, case["reference"], accepted=True) == dict(
-        matched_tasks=2, proposed_tasks=2, expected_tasks=2, covered_intents=3, expected_intents=3,
+        matched_tasks=2, recalled_tasks=2, proposed_tasks=2, expected_tasks=2, covered_intents=3, expected_intents=3,
     )
+
+
+def test_all_development_cases_have_grounded_intent_annotations():
+    catalog = list(cases())
+    assert Counter(item["group"] for item in catalog if item["reference"].get("intent_requirements")) == {
+        "literature": 24, "non_paper": 6, "sql": 20, "mixed": 20, "intent": 10,
+    }
+    for item in catalog:
+        for need in item["reference"]["intent_requirements"]:
+            assert need["anchors"] and all(anchor in item["question"] for anchor in need["anchors"]), (item["id"], need)
+
+
+def test_legacy_requirements_are_read_from_first_round_and_optional_tasks_do_not_reduce_recall():
+    case = next(case for case in cases() if case["id"] == "SQL16")
+    sql = dict(role="sql", source_quote=case["question"], deliverable="inspect schema")
+    result = dict(model_calls=[dict(stage="decide", calls=[dict(name="describe_experiment_data", arguments={"requirements": [sql]})])],
+                  task_contract={"requirements": [sql]})
+    expected = dict(matched_tasks=1, recalled_tasks=0, proposed_tasks=1, expected_tasks=1, covered_intents=0, expected_intents=1)
+    assert plan_counts(result, case["reference"]) == expected
+    assert plan_counts(result, case["reference"], accepted=True) == expected
 
 
 def event(tool, turn, dispatched, **fields):
