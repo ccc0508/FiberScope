@@ -4,8 +4,10 @@ import json
 import re
 from openai import OpenAI
 from pydantic import ValidationError
+from literature_rag.application.followup_tool_output import decode_workflow_action
 from literature_rag.application.question_intent import (
-    FIRST_DECISION, FIRST_DECISION_GUIDANCE, DirectAnswer, InitialDecisionFormatError, PLAN_TOOL, validation_message,
+    FIRST_DECISION, FIRST_DECISION_GUIDANCE, DirectAnswer, InitialDecisionFormatError, PLAN_TOOL, WorkflowAction,
+    validation_message,
 )
 from literature_rag.application.tools import SCHEMAS
 from literature_rag.diagnostics import provider_usage
@@ -37,7 +39,7 @@ def _unique_keys(pairs):
     return result
 
 
-def decode_initial_decision(raw, schemas, usage, finish_reason):
+def decode_initial_decision(raw, usage, finish_reason):
     """Decode only the first response's declared JSON protocol."""
     normalizations = []
 
@@ -72,19 +74,10 @@ def decode_initial_decision(raw, schemas, usage, finish_reason):
     if isinstance(decision, DirectAnswer):
         answer = decision.answer
     else:
-        for task in decision.tasks:
-            action = getattr(task, 'first_action', None)
-            if action is None:
-                continue
-            args = dict(action.arguments)
-            if action.name not in schemas or 'task_id' in args or args.pop('tool', action.name) != action.name:
-                fail(f'{task.id}.first_action must name an offered local tool and use its lookup arguments.')
-            if 'tool' in action.arguments:
-                normalizations.append('removed_redundant_tool_field')
-            action.arguments = args
-            calls.append(ToolCall(f'initial-{task.id}', action.name,
-                                  dict(args, task_id=task.id), native=False))
-        calls.insert(0, ToolCall('initial-plan', PLAN_TOOL, decision.model_dump(exclude_none=True), native=False))
+        plan = decision.model_dump(exclude={'actions'}, exclude_none=True)
+        calls.append(ToolCall('initial-plan', PLAN_TOOL, plan, native=False))
+        calls.extend(ToolCall(f'initial-action-{i}', native=False, **decode_workflow_action(item))
+                     for i, item in enumerate(decision.actions, 1))
     if wrapped:
         normalizations.append('removed_json_fence')
     cleaned = decision.model_dump(exclude_none=True)
@@ -118,14 +111,16 @@ class ChatAgentAdapter:
             for name, schema in schemas.items() if name in SCHEMAS
         }
         decision_schema = FIRST_DECISION.json_schema()
-        decision_schema['$defs']['FirstAction']['properties']['name']['enum'] = sorted(operations)
+        action_schema = WorkflowAction.model_json_schema()
+        action_schema['properties']['name']['enum'] = sorted(operations)
+        decision_schema['$defs']['FirstWorkflow']['properties']['actions']['items'] = action_schema
         contract = (
             FIRST_DECISION_GUIDANCE +
             '\n\nFirst decision JSON protocol. Return one object conforming to this decision schema. '
             'For type=answer return the complete answer in its requested format. '
-            'For type=workflow return tasks, with first_action attached only to a ready research task. '
-            'A first_action is {"name":"exact_tool_name","arguments":{...}}. '
-            'Use lookup parameters only: omit the fixed tool field and runtime bindings. '
+            'For type=workflow return tasks and actions as separate arrays. '
+            'An action is {"task_id":"ready_task_id","name":"exact_tool_name","arguments":{...}}. '
+            'Use lookup parameters only inside arguments: omit the fixed tool field and runtime bindings. '
             'Never guess the result of another task. '
             'Decision schema: ' + json.dumps(decision_schema, ensure_ascii=False, separators=(',', ':')) +
             '\nAvailable local lookup schemas: ' + json.dumps(operations, ensure_ascii=False, separators=(',', ':'))
@@ -141,8 +136,7 @@ class ChatAgentAdapter:
             **self._model_options(),
         )
         choice = response.choices[0]
-        return decode_initial_decision(choice.message.content or '', schemas, provider_usage(response),
-                                       choice.finish_reason)
+        return decode_initial_decision(choice.message.content or '', provider_usage(response), choice.finish_reason)
 
     def decide(self,messages,schemas,timeout,max_tokens):
         tools=[]

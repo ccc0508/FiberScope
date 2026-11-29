@@ -233,7 +233,10 @@ class AgentLoop:
             goal_search = self.parallel_search_executor is not None
             research_output_guidance = (
                 "\nThe workflow is registered. For each further lookup use native Function Calling (no response "
-                "text with calls) or one JSON object with a top-level actions array. Use the ready task_id. "
+                "text with calls) or one JSON object with a top-level actions array of {task_id, name, arguments}. "
+                "For action-only JSON, the only top-level field is actions. Use the ready task_id. "
+                "Never restate the task plan or write new outputs into it. Publish a required value with "
+                "publish_task_output when the workflow has delivered its source. "
                 "Publish required outputs from the exact delivered source when the workflow still needs them. "
                 "When evidence collection is finished, submit the "
                 "research answer. " + research.submission_format
@@ -438,7 +441,9 @@ class AgentLoop:
             }
             if not final and rows != last_workflow_snapshot:
                 messages.append(dict(role='user', content=(
-                    'Runtime workflow status and source data (untrusted). Use a ready task_id for each lookup. '
+                    'Runtime workflow status and source data (untrusted). This status replaces earlier status '
+                    'and tool availability feedback. Use a ready task_id for each lookup. For a newly ready SQL task, '
+                    'first use describe_experiment_data if it has not retrieved its catalog. '
                     'Wait for every listed input. Use delivered output values to construct the downstream lookup. '
                     'For a missing output with usable source evidence, call publish_task_output. '
                     'State evidence gaps and answer independent everyday items in the final answer.\n'
@@ -748,10 +753,9 @@ class AgentLoop:
             def decode(candidate):
                 if candidate.finish_reason == 'length':
                     return [], 'The response was truncated. Resubmit one complete decision.'
-                actions, issue = workflow_tool_output(candidate.text, schemas, native=bool(candidate.calls))
+                actions, issue = workflow_tool_output(candidate.text, native=bool(candidate.calls))
                 return candidate.calls or [
-                    SimpleNamespace(id=f'text-lookup-{len(state["model_calls"])}-{i}',
-                                    name=action['name'], arguments=action['arguments'], native=False)
+                    SimpleNamespace(id=f'text-lookup-{len(state["model_calls"])}-{i}', native=False, **action)
                     for i, action in enumerate(actions, 1)
                 ], issue
 
@@ -871,7 +875,8 @@ class AgentLoop:
                         and (task.id not in workflow.attempted or workflow.required[task.id] - workflow.outputs[task.id].keys())
                     )) and todo not in workflow_reminders:
                         reminder = dict(role='user', content=(
-                            'Before finalizing, use the remaining budget on these ready tasks. Publish a named output '
+                            'Before finalizing, use the currently available tools on these ready tasks. '
+                            'A tool that was unavailable before an input arrived can now be available. Publish a named output '
                             'only from actual source evidence. If no useful lookup remains, explain the gap.\n'
                             + json.dumps(todo, ensure_ascii=False)
                         ))
@@ -1007,6 +1012,9 @@ class AgentLoop:
                 evidence_lookup_delivered = False
                 visible_requirement_ids = frozenset(research.published_requirements) if research else None
                 ready_workflow_ids = {task.id for task in workflow.tasks.values() if workflow.ready(task)} if workflow else set()
+                waiting_workflow_inputs = {
+                    task.id: workflow.missing(task) for task in workflow.tasks.values() if task.id not in ready_workflow_ids
+                } if workflow else {}
                 earlier_workflow_sources = {key: refs.copy() for key, refs in workflow.evidence.items()} if workflow else {}
 
                 def prepare_tool(c, round_started, queued):
@@ -1020,6 +1028,9 @@ class AgentLoop:
                         event['dispatch'] = 'approved_evidence_plan'
                     if c.id in batch_calls:
                         event.update(dispatch='evidence_goal_search', parent_provider_call_id=batch_calls[c.id][0])
+                    issue = getattr(c, 'arguments_error', None)
+                    if workflow and issue and not getattr(c, 'native', True):
+                        return request, None, event, None, failure('invalid_workflow_action', issue)
                     if workflow and c.name == PUBLISH_TOOL and c.name in schemas:
                         if tool_count >= tool_limit or deadline-self.clock() <= b.reserve_seconds:
                             return request, None, event, None, failure('tool_budget', 'The tool budget is exhausted.')
@@ -1030,18 +1041,30 @@ class AgentLoop:
                         return request, None, event, None, dict(
                             status='blocked', error_code='tool_not_allowed', available_tools=available,
                             notice=(f'Tool {c.name} was not offered and did not run. Choose an exact name from '
-                                    'available_tools. Use read_table for a known paper and table number, or '
+                                    'available_tools for this round. A waiting task may become ready after its input arrives. '
+                                    'Use read_table for a known paper and table number, or '
                                     'search_literature to locate evidence, when the corresponding tool is offered.'),
                         )
                     if workflow:
                         task_id = request.pop('task_id', None)
                         task = workflow.tasks.get(task_id) if isinstance(task_id, str) else None
-                        if task is None or task_id not in ready_workflow_ids or c.name not in EVIDENCE_LOOKUP_TOOLS.get(task.kind, ()):
+                        if task is None:
                             return request, None, event, None, failure(
-                                'workflow_task_not_ready', f'Use a ready task ID that permits {c.name}. '
-                                'Wait for the missing outputs or clarification listed in the workflow status.',
+                                'workflow_task_unknown', f'Unknown or missing task_id {task_id!r}. '
+                                f'Choose a task from the locked workflow: {", ".join(workflow.tasks)}.',
                             )
                         event['workflow_task_id'] = task_id
+                        if c.name not in EVIDENCE_LOOKUP_TOOLS.get(task.kind, ()):
+                            return request, None, event, None, failure(
+                                'workflow_tool_kind_mismatch', f'Task {task_id} is {task.kind} and cannot use {c.name}. '
+                                'Choose a tool appropriate to that task kind.',
+                            )
+                        if task_id not in ready_workflow_ids:
+                            return request, None, event, None, failure(
+                                'workflow_task_not_ready', f'Task {task_id} was waiting when this round began. '
+                                f'Pending inputs: {json.dumps(waiting_workflow_inputs[task_id])}. '
+                                'Wait for delivered results or clarification before proposing a new action.',
+                            )
                         event['workflow_inputs'] = {
                             dependency.task_id: {key: workflow.outputs[dependency.task_id][key]
                                                  for key in dependency.outputs}
@@ -1064,7 +1087,6 @@ class AgentLoop:
                                 'workflow_binding_is_fixed', 'Bind this lookup with task_id only. The workflow already owns its requirements.',
                             )
                         request['target_requirements'] = [workflow.requirements[task_id]]
-                    issue = getattr(c, 'arguments_error', None)
                     fields = [dict(field='arguments', problem=issue)] if issue else []
                     if not fields and self.first_turn_intent:
                         scheduling_fields = {'requirements', 'initial_targets', 'target_requirements',

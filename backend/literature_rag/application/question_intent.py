@@ -38,8 +38,9 @@ class Dependency(StrictModel):
     outputs: list[TaskID] = Field(min_length=1, max_length=8)
 
 
-class FirstAction(StrictModel):
-    name: str
+class WorkflowAction(StrictModel):
+    task_id: TaskID
+    name: str = Field(min_length=1)
     arguments: dict
 
 
@@ -53,7 +54,6 @@ class Task(StrictModel):
 class ResearchTask(Task):
     kind: Literal["sql", "literature"]
     paper_quote: str = Field(default="", max_length=200)
-    first_action: FirstAction | None = None
 
 
 class DirectTask(Task):
@@ -72,6 +72,11 @@ class Workflow(StrictModel):
     )
 
 
+class FirstWorkflow(Workflow):
+    # Validate action items individually so an invalid request cannot discard the plan.
+    actions: list[object] = Field(max_length=16)
+
+
 class DirectAnswer(StrictModel):
     type: Literal["answer"]
     answer: str = Field(min_length=1)
@@ -88,7 +93,7 @@ class PublishOutput(StrictModel):
     row_index: int | None = Field(default=None, ge=0, description="Zero-based result row, for SQL output.")
 
 
-FIRST_DECISION = TypeAdapter(Annotated[DirectAnswer | Workflow, Field(discriminator="type")])
+FIRST_DECISION = TypeAdapter(Annotated[DirectAnswer | FirstWorkflow, Field(discriminator="type")])
 PUBLISH_SCHEMA = PublishOutput.model_json_schema()
 FIRST_DECISION_GUIDANCE = """
 Use the runtime Asia/Shanghai clock for date, weekday and time. Public web lookup is unavailable.
@@ -103,11 +108,20 @@ Include EVERY requested step in tasks, including a lookup that will run only lat
 depending on the sql task's output (e.g. display_name). If a paper determines the metric to query,
 register literature then sql with the paper definition as a required output. Do not stop the plan
 at the first lookup or put the downstream lookup into the upstream goal.
+Put dependencies on the actual task that consumes the results. If the user asks to look up the local
+metric corresponding to a paper result, that SQL task itself must depend on the literature task.
+Keep independent research tasks separate. Final reporting, comparison, citations and formatting are part
+of the answer; do not register those as direct tasks. Use direct only for an independent everyday item.
 Name SQL outputs after SELECT aliases when possible. For literature use meaningful short output keys.
-Register later stages without first_action. Add first_action only to research tasks without dependencies,
-using an offered local lookup and its exact parameters. Include one first_action per independent ready
-research task when its parameters are known. Do not include internal requirement IDs in first_action.
-For SQL, first get the view's fields. For a named paper use a verified document ID; use read_table only
+Register all tasks, including tasks waiting for evidence or clarification. In the top-level actions list,
+propose only lookups whose tasks and parameters are ready now. Use [] if nothing can run yet.
+Do not draft an action for a waiting task. Identify the task with task_id and use exact tool parameters.
+A task may have multiple independent actions. Actions cannot use results from this same response.
+Do not include internal requirement IDs in an action.
+Tasks are user deliverables. Do not create a separate task or dependency for inspecting SQL fields.
+For SQL, get the view's fields as an action of the same SQL task. If SQL depends on a paper result,
+keep its catalog and value lookups under that SQL task and wait for the paper result first.
+For a named paper use a verified document ID; use read_table only
 with a known table number or chunk ID. Keep result formatting requests for the final answer.
 """
 
@@ -138,7 +152,10 @@ def validate_workflow(workflow, question):
         start = question.find(task.source_quote)
         if start < 0 or question.find(task.source_quote, start + 1) >= 0:
             raise ValueError(f"{task.id}.source_quote must be one exact, uniquely occurring span of the user question.")
-        visit(task.id, set())
+        parents = visit(task.id, set())
+        if task.kind == "direct" and any(tasks[parent].kind in LOCAL_ROLES for parent in parents):
+            raise ValueError(f"{task.id} is direct and cannot consume research results. Put prerequisites on the "
+                             "actual research lookup that needs them; summarize results in the final answer.")
         if task.kind in LOCAL_ROLES:
             end = start + len(task.source_quote)
             tail = re.split(r"[。；;！？!?\n]", question[end:], maxsplit=1)[0]
@@ -175,7 +192,7 @@ class WorkflowSchedule:
         for task in self.tasks.values():
             missing = self.missing(task)
             outputs = self.outputs[task.id]
-            row = task.model_dump(exclude={"first_action"}, exclude_none=True)
+            row = task.model_dump(exclude_none=True)
             if missing:
                 status = "unresolved" if final else "waiting"
             elif task.kind == "clarify":

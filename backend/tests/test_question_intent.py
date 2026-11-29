@@ -29,10 +29,8 @@ def table():
     return action("read_table", reason="Read the paper table", document_id=PAPER, table_number="1")
 
 
-def task(id, kind, quote, *, start=None, parent=None, keys=(), clarification=None):
+def task(id, kind, quote, *, parent=None, keys=(), clarification=None):
     result = dict(id=id, kind=kind, source_quote=quote, goal=quote)
-    if start is not None:
-        result["first_action"] = start
     if parent is not None:
         result["depends_on"] = [dict(task_id=parent, outputs=list(keys))]
     if clarification is not None:
@@ -40,8 +38,12 @@ def task(id, kind, quote, *, start=None, parent=None, keys=(), clarification=Non
     return result
 
 
-def decision(*tasks):
-    return dict(type="workflow", tasks=list(tasks))
+def propose(task_id, lookup):
+    return dict(task_id=task_id, **lookup)
+
+
+def decision(*tasks, actions=()):
+    return dict(type="workflow", tasks=list(tasks), actions=list(actions))
 
 
 def finish(text, coverage=()):
@@ -123,8 +125,9 @@ def test_sql_result_unlocks_literature_only_on_next_model_decision():
     sql, literature = "查本地最高样本打浆转数", "按实际转数查论文"
     state, prompts, executed = run(
         f"{sql}；{literature}",
-        decision(task("sample", "sql", sql, start=directory()),
-                 task("paper", "literature", literature, parent="sample", keys=["beating_revolutions"])),
+        decision(task("sample", "sql", sql),
+                 task("paper", "literature", literature, parent="sample", keys=["beating_revolutions"]),
+                 actions=[propose("sample", directory())]),
         [action("query_experiment_data", task_id="sample", reason="Read actual result", sql=SQL),
          action("search_literature", task_id="paper", reason="Too early", query="generic")],
         [action("search_literature", task_id="paper", reason="Use actual value", query="8000 revolutions PFI")],
@@ -147,8 +150,9 @@ def test_literature_quote_unlocks_sql_and_rejects_invented_and_same_turn_outputs
     paper, local = "查表里的宽度单位", "根据实际文献口径查本地"
     state, prompts, executed = run(
         f"{paper}；{local}",
-        decision(task("paper", "literature", paper, start=table()),
-                 task("local", "sql", local, parent="paper", keys=["width_unit"], start=directory())),
+        decision(task("paper", "literature", paper),
+                 task("local", "sql", local, parent="paper", keys=["width_unit"]),
+                 actions=[propose("paper", table()), propose("local", directory())]),
         [action(PUBLISH_TOOL, task_id="paper", output="width_unit", ref="[1]", quote="invented")],
         [action(PUBLISH_TOOL, task_id="paper", output="width_unit", ref="[1]", quote="Width (μm)"),
          action("describe_experiment_data", task_id="local", reason="Too early", views=[VIEW])],
@@ -180,8 +184,9 @@ def test_empty_or_null_sql_result_never_unlocks_literature(rows):
 
     state, _, executed = run(
         f"{date}？{sql}；{paper}",
-        decision(task("date", "direct", date), task("sample", "sql", sql, start=directory()),
-                 task("paper", "literature", paper, parent="sample", keys=["beating_revolutions"])),
+        decision(task("date", "direct", date), task("sample", "sql", sql),
+                 task("paper", "literature", paper, parent="sample", keys=["beating_revolutions"]),
+                 actions=[propose("sample", directory())]),
         [action("query_experiment_data", task_id="sample", reason="Fetch value", sql=SQL)],
         finish("今天星期六。未查到可用转数。"),
         finish("今天星期六。未查到可用转数。"),
@@ -196,7 +201,8 @@ def test_daily_and_research_share_the_normal_final_answer():
     date, paper = "今天星期几", "查本地论文表的宽度单位"
     state, prompts, executed = run(
         f"{date}？{paper}。",
-        decision(task("date", "direct", date), task("paper", "literature", paper, start=table())),
+        decision(task("date", "direct", date), task("paper", "literature", paper),
+                 actions=[propose("paper", table())]),
         finish("今天星期六。论文中的宽度单位为 μm [1]。"),
     )
     assert len(prompts) == 2 and len(executed) == 1
@@ -204,13 +210,60 @@ def test_daily_and_research_share_the_normal_final_answer():
     assert state["citation_validation"]["status"] == "passed"
 
 
+def test_first_actions_allow_multiple_lookups_for_one_task():
+    quote = "查论文的表1和表2"
+
+    def execute(request):
+        number = request["table_number"]
+        return dict(status="completed", result=dict(table=dict(ref=f"[{number}]", text=f"Table {number}")))
+
+    state, prompts, executed = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[
+            propose("paper", table()),
+            propose("paper", action("read_table", reason="Read second table", document_id=PAPER, table_number="2")),
+        ]),
+        finish("两张原表 [1][2]。"), executor=execute,
+    )
+    assert state["status"] == "completed" and len(prompts) == 2
+    assert [req["table_number"] for req in executed] == ["1", "2"]
+    assert [call["workflow_task_id"] for call in state["tool_calls"]] == ["paper", "paper"]
+    registered = state["model_calls"][0]["calls"][0]["arguments"]
+    assert set(registered) == {"type", "tasks"}
+    assert "first_action" not in registered["tasks"][0]
+
+
+def test_invalid_first_actions_do_not_discard_the_plan_or_valid_actions():
+    quote = "查论文表1"
+    state, prompts, executed = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[
+            dict(task_id="paper", name="read_table", arguments="not an object"),
+            propose("other", table()),
+            propose("paper", action("invented_tool")),
+            propose("paper", table()),
+        ]),
+        finish("原表 [1]。"),
+    )
+    assert state["status"] == "completed" and len(prompts) == 2
+    assert "first_decision_recovery" not in state
+    assert [req["tool"] for req in executed] == ["read_table"]
+    assert [ev["result"].get("error_code") for ev in state["tool_calls"]] == [
+        "invalid_workflow_action", "workflow_task_unknown", "tool_not_allowed", None,
+    ]
+    feedback = str(prompts[1]["messages"])
+    assert "Provide one {task_id, name, arguments} action" in feedback
+    assert "Unknown or missing task_id" in feedback
+
+
 def test_clarification_blocks_only_its_dependents():
     stats, threshold, paper = "统计高转数样本", "高转数门槛先问我", "另外查论文表"
     state, _, executed = run(
         f"{stats}，{threshold}；{paper}",
         decision(task("threshold", "clarify", threshold, clarification="门槛是多少转？"),
-                 task("stats", "sql", stats, parent="threshold", keys=["threshold"], start=directory()),
-                 task("paper", "literature", paper, start=table())),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"]),
+                 task("paper", "literature", paper),
+                 actions=[propose("stats", directory()), propose("paper", table())]),
         finish("表里为 μm [1]。"),
     )
     assert [x["tool"] for x in executed] == ["read_table"]
@@ -238,7 +291,7 @@ def test_cycle_is_repaired_once_before_tools_run():
         decision(task("sql", "sql", sql, parent="paper", keys=["source"]),
                  task("paper", "literature", paper, parent="sql", keys=["input"])),
         decision(task("paper", "literature", paper, parent="sql", keys=["input"]),
-                 task("sql", "sql", sql, start=directory())),
+                 task("sql", "sql", sql), actions=[propose("sql", directory())]),
         [action("query_experiment_data", task_id="sql", reason="Read value", sql=SQL)],
         finish("结果缺少命名字段。"), finish("结果缺少命名字段。"),
     )
@@ -247,13 +300,31 @@ def test_cycle_is_repaired_once_before_tools_run():
     assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
 
 
-@pytest.mark.parametrize("via_text", [False, True])
-def test_native_and_explicit_actions_use_same_execution_gate(via_text):
+def test_research_dependency_on_final_summary_is_returned_for_correction():
+    sql, summary = "查试验样本记录", "用一句话总结查询结果"
+    state, prompts, executed = run(
+        f"{sql}；{summary}",
+        decision(task("sample", "sql", sql), task("summary", "direct", summary, parent="sample", keys=["result"]),
+                 actions=[propose("sample", directory())]),
+        decision(task("sample", "sql", sql), actions=[propose("sample", directory())]),
+        [action("query_experiment_data", task_id="sample", reason="Read value", sql=SQL)],
+        finish("样本为 8000 转 [1]。"),
+    )
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "cannot consume research results" in prompts[1]["messages"][-1]["content"]
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+@pytest.mark.parametrize("channel", ["native", "json", "wrapped_json", "legacy_json"])
+def test_native_and_explicit_actions_use_same_execution_gate(channel):
     quote = "查试验样本记录"
     query = action("query_experiment_data", task_id="sample", reason="Fetch", sql=SQL)
-    response = dict(actions=[query]) if via_text else [query]
+    proposed = propose("sample", action("query_experiment_data", reason="Fetch", sql=SQL))
+    response = [query] if channel == "native" else dict(actions=[query if channel == "legacy_json" else proposed])
+    if channel == "wrapped_json":
+        response["type"] = "workflow"
     state, _, executed = run(
-        quote, decision(task("sample", "sql", quote, start=directory())), response,
+        quote, decision(task("sample", "sql", quote), actions=[propose("sample", directory())]), response,
         finish("结果在 [1]。示例 JSON 为 " + json.dumps(dict(actions=[query]))),
     )
     assert state["status"] == "completed"
@@ -263,7 +334,8 @@ def test_native_and_explicit_actions_use_same_execution_gate(via_text):
 def test_incomplete_action_protocol_is_repaired_without_executing_bare_sql():
     quote = "查试验样本记录"
     state, prompts, executed = run(
-        quote, decision(task("sample", "sql", quote, start=directory())), dict(sql=SQL, reason="Fetch"),
+        quote, decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        dict(sql=SQL, reason="Fetch"),
         [action("query_experiment_data", task_id="sample", reason="Fetch", sql=SQL)], finish("结果 [1]。"),
     )
     assert state["followup_tool_recoveries"][0]["status"] == "repaired"
@@ -280,7 +352,8 @@ def test_failed_independent_tool_preserves_later_valid_result():
 
     state, prompts, executed = run(
         f"{left}；{right}",
-        decision(task("sql", "sql", left, start=directory()), task("paper", "literature", right, start=table())),
+        decision(task("sql", "sql", left), task("paper", "literature", right),
+                 actions=[propose("sql", directory()), propose("paper", table())]),
         finish("论文结果 [1]，实验失败。"), finish("论文结果 [1]，实验失败。"), executor=execute,
     )
     assert [x["tool"] for x in executed] == ["describe_experiment_data", "read_table"]
