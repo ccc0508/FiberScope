@@ -59,7 +59,7 @@ class NativeCall:
         return dict(id=self.id, type="function", function=vars(self.function))
 
 
-def run(question, *responses, executor=None, budget=None):
+def run(question, *responses, executor=None, budget=None, first_round_only=False):
     pending = iter(responses)
     prompts = []
     executed = []
@@ -95,7 +95,7 @@ def run(question, *responses, executor=None, budget=None):
     loop = AgentLoop(adapter, execute, lambda _: None, budget=budget, unified_research=True, first_turn_intent=True,
                      evidence_supplement_enabled=False, paper_directory=[dict(document_id=PAPER, title="Morais")],
                      parallel_search_executor=lambda *_: pytest.fail("unexpected parallel executor"))
-    state = loop.run(question, "workflow-test")
+    state = loop.run(question, "workflow-test", first_round_only=first_round_only)
     return state, prompts, executed
 
 
@@ -108,6 +108,24 @@ def test_clock_is_direct_and_first_response_uses_json_mode():
     assert prompts[0]["response_format"] == {"type": "json_object"}
     assert "tools" not in prompts[0] and not executed and len(prompts) == 1
     assert state["answer"] == "星期六"
+
+
+def test_first_round_stops_after_validating_plan_and_preserves_raw_actions():
+    quote = "查论文宽度"
+    raw = json.dumps(decision(task("paper", "literature", quote), actions=[propose("paper", table())]), ensure_ascii=False)
+    state, prompts, executed = run(quote, raw, first_round_only=True)
+    assert len(prompts) == 1 and not executed and not state["tool_calls"]
+    assert state["status"] == "completed" and state["question_intent"]["status"] == "locked"
+    assert state["model_calls"][0]["raw_message"] == raw
+    assert state["model_calls"][0]["duration_ms"] >= 0
+
+
+@pytest.mark.parametrize("response", ["{broken", decision(task("paper", "literature", "查论文宽度", parent="paper", keys=["metric"]))])
+def test_first_round_keeps_invalid_output_without_retrying(response):
+    state, prompts, executed = run("查论文宽度", response, first_round_only=True)
+    assert len(prompts) == 1 and not executed
+    assert state["stop_reason"] == "initial_decision_format_failed"
+    assert "first_decision_recovery" not in state and state["model_calls"][0]["raw_message"]
 
 
 def test_public_lookup_is_rejected_during_first_decision():

@@ -225,8 +225,11 @@ def main():
     p.add_argument('--child',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--prompt-file',type=Path,help='Evaluation only: frozen PROMPT and REVIEW_PROMPT JSON; does not change website defaults')
     p.add_argument('--architecture',choices=['single','specialists'],default='single')
+    p.add_argument('--first-round-only',action='store_true',help='Record the first JSON decision and stop before dispatch.')
     p.add_argument('--no-task-feedback',action='store_true',help='Specialists only: limit each selected role to one invocation for comparison.')
     a=p.parse_args();run_id=a.run_id or str(uuid4())
+    if a.first_round_only and (a.architecture!='single' or a.prompt_file):
+        p.error('--first-round-only requires the single-agent workflow')
     if a.no_task_feedback and a.architecture!='specialists':p.error('--no-task-feedback requires --architecture specialists')
     if a.max_model_calls is None:a.max_model_calls=20 if a.architecture=='specialists' else 10
     if a.seconds is None:a.seconds=360 if a.architecture=='specialists' else 240
@@ -242,6 +245,7 @@ def main():
             '--library',str(a.library.resolve()),'--seconds',str(a.seconds),'--max-tools',str(a.max_tools),
             '--max-model-calls',str(a.max_model_calls)]
         args.extend(['--architecture',a.architecture])
+        if a.first_round_only:args.append('--first-round-only')
         if a.no_task_feedback:args.append('--no-task-feedback')
         if a.prompt_file:args.extend(['--prompt-file',str(a.prompt_file.resolve())])
         proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
@@ -285,7 +289,8 @@ def main():
         payload=dict(state,budget=asdict(b),model=settings.llm_model,prompt_override=prompt_identity,mode=a.architecture,
             task_feedback_enabled=a.architecture=='specialists' and not a.no_task_feedback,
             model_options=dict(thinking_enabled=settings.llm_thinking_enabled,reasoning_effort=settings.llm_reasoning_effort),
-            review_policy=('parent synthesis and evidence review' if a.architecture=='specialists'
+            review_policy=('first decision only' if a.first_round_only
+                           else 'parent synthesis and evidence review' if a.architecture=='specialists'
                            else 'same-context evidence review' if a.prompt_file
                            else 'no full-answer review; evidence check and citation validation still apply'))
         save_state(state_path,payload)
@@ -330,7 +335,8 @@ def main():
                            first_turn_intent=bool(unified),
                            evidence_supplement_enabled=False,
                            parallel_search_executor=parallel_search if unified else None))
-        result=loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,**options).run(a.question,run_id)
+        run_options = {'first_round_only': True} if a.first_round_only else {}
+        result=loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,**options).run(a.question,run_id,**run_options)
         checkpoint(result)
     finally:
         telemetry.close()

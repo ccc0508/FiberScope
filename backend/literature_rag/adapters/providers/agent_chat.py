@@ -30,6 +30,7 @@ class Decision:
     usage: dict | None
     finish_reason: str
     normalizations: tuple[str, ...] = ()
+    raw_message: str | None = None
 
 
 def _unique_keys(pairs):
@@ -82,7 +83,7 @@ def decode_initial_decision(raw, usage, finish_reason):
         normalizations.append('removed_json_fence')
     cleaned = decision.model_dump(exclude_none=True)
     return Decision(answer, calls, {'role': 'assistant', 'content': json.dumps(cleaned, ensure_ascii=False)},
-                    usage, finish_reason, tuple(dict.fromkeys(normalizations)))
+                    usage, finish_reason, tuple(dict.fromkeys(normalizations)), raw_message=raw)
 
 
 class ChatAgentAdapter:

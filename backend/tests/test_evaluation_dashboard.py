@@ -27,6 +27,51 @@ def wait_for(client, run):
     raise AssertionError(result)
 
 
+def test_first_round_batch_saves_existing_metrics_without_sql_snapshot_or_jev(monkeypatch, tmp_path):
+    prompts = []
+
+    def answer(config, question, *, run_id, first_round_only=False):
+        assert first_round_only
+        prompts.append(question)
+        task = dict(id="count", kind="sql", source_quote=question, goal="count samples")
+        plan = dict(type="workflow", tasks=[task])
+        call = dict(stage="decide", duration_ms=420, status="completed", usage={"prompt_tokens": 60, "completion_tokens": 15,
+                    "total_tokens": 75}, raw_message=dumps(dict(plan, actions=[])),
+                    calls=[dict(name="declare_question_tasks", arguments=plan)])
+        return dict(agent_run=dict(status="completed", answer="", model="deepseek-flash", model_calls=[call],
+                                  tool_calls=[], question_intent=dict(status="locked", tasks=[task])),
+                    agent_evidence=[], agent_tool_trace=[])
+
+    original = EvaluationQueue.__init__
+    monkeypatch.setattr(EvaluationQueue, "__init__", lambda self, config: original(self, config, answer=answer,
+                        snapshot=lambda *_: pytest.fail("unexpected database access")))
+    monkeypatch.setattr(EvaluationQueue, "grade", lambda *_: pytest.fail("unexpected scoring"))
+    monkeypatch.setenv("QA_JEV_API_KEY", "")
+    config = LiteratureSettings(enabled=True, data_dir=tmp_path)
+    app = FastAPI()
+    app.include_router(router(config, "test-eval-token"))
+    path = "/api/v1/evaluation/runs"
+    with TestClient(app, headers={"Authorization": "Bearer test-eval-token"}) as client:
+        response = client.post(path, json={"ids": ["SQL01"], "run_mode": "first_round"})
+        assert response.status_code == 202
+        url = path + "/" + response.json()["id"]
+        deadline = monotonic() + 6
+        while monotonic() < deadline:
+            result = client.get(url).json()
+            if result["cases"][0]["status"] == "planned":
+                break
+            sleep(.02)
+        assert result["cases"][0]["status"] == "planned", result
+        row = client.get(url + "/cases/SQL01").json()
+        assert result["run_mode"] == "first_round" and result["database_fingerprint"] is None
+        assert result["telemetry"]["sql"]["answer"]["p95_ms"] == 420
+        assert result["telemetry"]["sql"]["first_plan"]["covered_intents"] == 3
+        assert result["telemetry"]["sql"]["tokens"]["planning"]["output"] == 15
+        assert row["grade"] is None and row["answer"]["model_calls"][0]["raw_message"]
+        assert client.post(url + "/rescore", json={"ids": ["SQL01"]}).status_code == 422
+    assert len(prompts) == 1
+
+
 def test_private_evaluation_flow_can_rescore_without_regenerating(monkeypatch, tmp_path):
     prompts = []
     snapshots = []

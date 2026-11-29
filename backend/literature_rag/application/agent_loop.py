@@ -206,7 +206,9 @@ class AgentLoop:
         self.parallel_search_executor=parallel_search_executor
         self.first_turn_intent=first_turn_intent and unified_research
 
-    def run(self,question,run_id,*,inherited_tool_calls=None):
+    def run(self,question,run_id,*,inherited_tool_calls=None,first_round_only=False):
+        if first_round_only and not self.first_turn_intent:
+            raise ValueError('First-round evaluation requires the single-agent workflow.')
         b=self.budget;deadline=self.clock()+b.total_seconds
         state=dict(run_id=run_id,question=question,status='running',model_calls=[],tool_calls=[],
             answer='',draft='',stop_reason=None,review_status='not_started',review_version=REVIEW_VERSION)
@@ -370,6 +372,7 @@ class AgentLoop:
             entry=dict(stage=stage,status='started',usage=None,timeout_seconds=remaining,max_output_tokens=output_tokens,
                 input_messages=trace_messages(context),available_tools=list(schemas))
             state['model_calls'].append(entry);save()
+            started = self.clock() if first_round_only and initial else None
             try:
                 d=decide(context,schemas,remaining,output_tokens)
                 entry.update(status='completed',usage=d.usage,finish_reason=d.finish_reason,
@@ -379,6 +382,8 @@ class AgentLoop:
                         call_entry['arguments_error'] = issue
                 if getattr(d, 'normalizations', ()):
                     entry['format_normalizations'] = list(d.normalizations)
+                if first_round_only and initial:
+                    entry['raw_message'] = getattr(d, 'raw_message', None)
                 if self.clock()>=deadline:raise TimeoutError()
                 if d.finish_reason == 'length' and not (workflow and stage in {'decide', 'followup_tool_format_repair'}):
                     raise ValueError('Output truncated')
@@ -389,7 +394,10 @@ class AgentLoop:
                 raise
             except Exception as e:
                 entry.update(status='failed',error_type=type(e).__name__);raise
-            finally:save()
+            finally:
+                if started is not None:
+                    entry['duration_ms'] = round((self.clock() - started) * 1000)
+                save()
 
         def initial_decision(schemas):
             def validate(decision):
@@ -411,6 +419,8 @@ class AgentLoop:
                     entry['decision_validation'] = str(error)
                     error = InitialDecisionFormatError(str(error), decision.message.get('content', ''),
                                                        decision.usage, decision.finish_reason)
+                if first_round_only:
+                    raise error
                 recovery = state['first_decision_recovery'] = dict(initial_error=error.code, status='pending')
                 repair = dict(role='user', content=json.dumps({
                     'instruction': ('Correct the first decision. Keep the original user scope, dependencies, and '
@@ -862,6 +872,11 @@ class AgentLoop:
                         else:
                             accept_workflow(plan)
                             calls = [call for call in calls if call.name != PLAN_TOOL]
+                        if first_round_only:
+                            state.update(status='completed', answer=d.text, budget_usage=dict(model=1, tools=0, search=0))
+                            save()
+                            return state
+                        if plan is not None:
                             if not any(research.intent_scopes.values()) and not calls:
                                 research_submitted = not any(task.kind == 'direct' and not workflow.missing(task)
                                                              for task in plan.tasks)

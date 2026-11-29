@@ -68,7 +68,7 @@ def adapt_run(state, evidence, trace, elapsed_ms):
         agent_run=state,agent_tool_trace=trace,agent_evidence=evidence,**review_summary)
 
 
-def run_agent_answer(config, question, *, run_id=None):
+def run_agent_answer(config, question, *, run_id=None, first_round_only=False):
     rid=run_id or 'web-'+uuid4().hex
     specialists=getattr(config,'agent_architecture','single')=='specialists'
     seconds=min(360 if specialists else 240,config.timeout_seconds-10)
@@ -83,6 +83,7 @@ def run_agent_answer(config, question, *, run_id=None):
         '--question',question,'--library',str(config.library_root),'--run-id',rid,'--seconds',str(seconds),
         '--architecture',getattr(config,'agent_architecture','single'),
         '--max-model-calls','20' if specialists else '10']
+        if first_round_only:args.append('--first-round-only')
         result=subprocess.run(args,
         env=env,capture_output=True,text=True,encoding='utf-8',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     folder=ROOT/'.rag-data/agent-runs'/rid
@@ -90,6 +91,8 @@ def run_agent_answer(config, question, *, run_id=None):
         raise HTTPException(503,'文献问答服务暂不可用，请稍后重试。')
     with step('qa.read_agent_state', run_id=rid):
         state=json.loads((folder/'state.json').read_text('utf-8'))
+    if first_round_only:
+        return dict(agent_run=state, agent_tool_trace=[], agent_evidence=[])
     from literature_rag.application.tools import ToolTraceStore
     store=ToolTraceStore(ROOT/'.rag-data/tool-traces.sqlite3')
     with step('qa.adapt_answer', run_id=rid):
