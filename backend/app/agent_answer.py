@@ -75,8 +75,6 @@ def terminate_process_tree(proc):
         if isinstance(pid, int) and pid > 0:
             try:
                 os.killpg(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                return
             except OSError:
                 try:
                     proc.terminate()
@@ -95,8 +93,6 @@ def terminate_process_tree(proc):
         if isinstance(pid, int) and pid > 0:
             try:
                 os.killpg(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                return
             except OSError:
                 try:
                     proc.kill()

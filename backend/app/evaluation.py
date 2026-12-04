@@ -130,8 +130,6 @@ def _terminate_process_tree(proc):
     else:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
         except OSError:
             try:
                 proc.terminate()
@@ -140,12 +138,10 @@ def _terminate_process_tree(proc):
         try:
             proc.wait(timeout=2)
             return
-        except subprocess.TimeoutExpired:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
         except OSError:
             try:
                 proc.kill()

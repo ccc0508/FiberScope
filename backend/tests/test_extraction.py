@@ -502,6 +502,7 @@ def test_close_terminates_active_extraction_worker(configured, monkeypatch):
             stderr=subprocess.PIPE,
             text=True,
             encoding='utf-8',
+            start_new_session=kwargs.get('start_new_session', False),
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         spawned.append(proc)

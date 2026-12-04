@@ -335,6 +335,7 @@ def test_question_runner_close_terminates_active_agent_subprocess(configured, mo
             stderr=subprocess.PIPE,
             text=True,
             encoding='utf-8',
+            start_new_session=kwargs.get('start_new_session', False),
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         spawned.append(proc)

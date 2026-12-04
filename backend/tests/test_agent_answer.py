@@ -225,6 +225,32 @@ def test_terminate_process_tree_posix_sends_sigterm_then_escalates_sigkill(monke
     agent_answer.terminate_process_tree(StubbornProc())
     assert sent[:2] == [(5353, signal.SIGTERM), (5353, fake_sigkill)]
 
+    # Case 3: killpg raises ProcessLookupError (e.g. proc is not a pgrp leader) -> falls back to proc.terminate/kill.
+    actions = []
+
+    def missing_pgrp(pid, sig):
+        raise ProcessLookupError(pid, sig)
+
+    monkeypatch.setattr(agent_answer.os, 'killpg', missing_pgrp, raising=False)
+
+    class NonLeaderProc:
+        pid = 6464
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            actions.append(('terminate', self.pid))
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired('agent', timeout)
+
+        def kill(self):
+            actions.append(('kill', self.pid))
+
+    agent_answer.terminate_process_tree(NonLeaderProc())
+    assert actions == [('terminate', 6464), ('kill', 6464), ('kill', 6464)] or actions[:2] == [('terminate', 6464), ('kill', 6464)]
+
 
 def test_run_literature_agent_propagates_termination_signal_to_child_tree(monkeypatch, tmp_path):
     import io
