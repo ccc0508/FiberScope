@@ -10,6 +10,9 @@ import LiteratureLibrary, { type LibraryDocument } from "../components/literatur
 import { useAbortablePolling } from "../composables/useAbortablePolling";
 import {
   answerBlocks,
+  failureReasonMessage,
+  formatLiteratureError,
+  LiteratureRequestError,
   literatureRequest,
   secondsLabel,
   timeLabel,
@@ -17,6 +20,12 @@ import {
   type HistoryItem,
   type HistoryRecord,
 } from "../literature";
+import {
+  classifyPollingError,
+  computeBackoffDelay,
+  DEFAULT_POLL_MAX_RETRIES,
+  isAbortError,
+} from "../pollingBackoff";
 import { createUuid } from "../uuid";
 
 const documents = ref<LibraryDocument[]>([]);
@@ -87,49 +96,67 @@ function showRecord(record: HistoryRecord) {
   submitted.value = record.question;
   answer.value = record.status === "answered" || record.status === "refused" ? record.result : null;
   asking.value = record.status === "processing";
-  const failures: Record<string, string> = {
-    timeout: "本次问答超时，记录已保存，可以重新提问。",
-    provider_error: "模型服务暂不可用，本次失败记录已保存。",
-    retrieval_error: "文献检索失败，本次失败记录已保存。",
-    initial_decision_format_failed: "首轮任务计划无法读取，本次失败记录已保存。",
-    worker_error: "文献问答处理失败，本次失败记录已保存。",
-    service_restarted: "服务在处理期间中断，本次记录已保存，可以重新提问。",
-  };
   error.value =
     record.status === "failed" || record.status === "interrupted"
-      ? failures[record.reason_code ?? ""] ?? "本次处理失败，可以重新提问。"
+      ? failureReasonMessage(record.reason_code)
       : "";
 }
 
-async function openRecord(id: string, keepQuestion = false) {
+async function openRecord(id: string, keepQuestion = false, retryCount = 0) {
   polling.clearPoll();
   answerController?.abort();
   const version = polling.nextVersion();
   const req = polling.createAbortable(15000);
   answerController = req.controller;
+  const isProcessingPoll =
+    keepQuestion && (asking.value || selected.value?.status === "processing" || retryCount > 0);
   try {
     const record = await literatureRequest<HistoryRecord>(`history/${encodeURIComponent(id)}`, undefined, req.signal);
     if (!polling.isCurrent(version)) return;
     showRecord(record);
     if (!keepQuestion) question.value = record.question;
     if (record.status === "processing") {
-      polling.schedulePoll(() => openRecord(id, true), 1500);
+      polling.schedulePoll(() => void openRecord(id, true, 0), 1500);
     } else {
       pendingSubmission = undefined;
       historyPanel.value?.refresh();
     }
-  } catch {
+  } catch (e) {
     if (!polling.isCurrent(version)) return;
+    const classified = classifyPollingError(e, { timedOut: req.timedOut() });
+    if (classified.kind === "abort") return;
+    if (classified.kind === "http") {
+      polling.clearPoll();
+      asking.value = false;
+      pendingSubmission = undefined;
+      error.value = formatLiteratureError(e, "暂时无法读取回答，请点击历史记录重试。");
+      return;
+    }
+    if (isProcessingPoll && retryCount < DEFAULT_POLL_MAX_RETRIES) {
+      const nextRetry = retryCount + 1;
+      asking.value = true;
+      polling.schedulePoll(
+        () => void openRecord(id, true, nextRetry),
+        computeBackoffDelay(nextRetry, { baseMs: 1500, maxMs: 15000 }),
+      );
+      return;
+    }
+    polling.clearPoll();
     asking.value = false;
-    error.value = "暂时无法读取回答，请点击历史记录重试。已接收的问题会继续在后台处理。";
+    error.value = isProcessingPoll
+      ? "网络连接多次中断，暂时无法读取回答，请点击历史记录重试。已接收的问题会继续在后台处理。"
+      : req.timedOut()
+        ? "读取回答超时，请点击历史记录重试。"
+        : "暂时无法连接文献问答服务，请点击历史记录重试。";
   } finally {
     req.cleanup();
+    if (answerController === req.controller) answerController = undefined;
   }
 }
 
 function historyLoaded(latest?: HistoryItem) {
   historyReady.value = true;
-  if (!selected.value && !pendingSubmission && latest) openRecord(latest.id);
+  if (!selected.value && !pendingSubmission && latest) void openRecord(latest.id);
 }
 
 async function ask(fresh = false) {
@@ -152,20 +179,25 @@ async function ask(fresh = false) {
     if (!polling.isCurrent(version)) return;
     showRecord(record);
     historyPanel.value?.refresh();
-    if (record.status === "processing") polling.schedulePoll(() => openRecord(record.id, true), 1000);
+    if (record.status === "processing") polling.schedulePoll(() => void openRecord(record.id, true, 0), 1000);
     else pendingSubmission = undefined;
   } catch (e) {
     if (!polling.isCurrent(version)) return;
+    if (!req.timedOut() && isAbortError(e)) return;
     asking.value = false;
-    error.value = req.signal.aborted
-      ? "提交响应超时，请先刷新历史确认是否已接收，重试会沿用本次提交编号。"
-      : e instanceof TypeError || e instanceof SyntaxError
-        ? "暂时无法连接文献问答服务，请检查连接后重试。"
-        : e instanceof Error
-          ? e.message
-          : "文献问答暂不可用，请稍后重试。";
+    if (e instanceof LiteratureRequestError && typeof e.status === "number" && e.status >= 400) {
+      if (e.status === 409 || e.status === 503) pendingSubmission = undefined;
+      error.value = formatLiteratureError(e, "文献问答暂不可用，请稍后重试。");
+    } else {
+      error.value = req.timedOut()
+        ? "提交响应超时，请先刷新历史确认是否已接收，重试会沿用本次提交编号。"
+        : e instanceof TypeError || e instanceof SyntaxError
+          ? "暂时无法连接文献问答服务，请检查连接后重试。"
+          : formatLiteratureError(e, "文献问答暂不可用，请稍后重试。");
+    }
   } finally {
     req.cleanup();
+    if (answerController === req.controller) answerController = undefined;
   }
 }
 

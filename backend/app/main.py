@@ -1,8 +1,10 @@
 from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import logging
 from math import ceil
 from pathlib import Path
+import re
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -10,9 +12,9 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from psycopg import Error, sql
+from psycopg import DataError, Error, sql
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout
 from starlette.middleware.cors import CORSMiddleware
@@ -21,6 +23,72 @@ from .catalog import INDICATORS, NOTES, VIEWS
 from .literature import router as literature_router
 from .prediction import router as prediction_router
 from .evaluation import router as evaluation_router
+
+logger = logging.getLogger(__name__)
+_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+_VALIDATION_HINTS = {
+    'extra_forbidden': '不支持该参数',
+    'missing': '为必填项',
+    'json_invalid': '请求体 JSON 格式无效',
+    'int_parsing': '需要整数',
+    'int_type': '需要整数',
+    'float_parsing': '需要有效数值',
+    'float_type': '需要有效数值',
+    'finite_number': '需要有限数值',
+    'bool_parsing': '需要布尔值',
+    'bool_type': '需要布尔值',
+    'string_type': '需要字符串',
+    'string_too_short': '长度过短',
+    'string_too_long': '长度超出限制',
+    'greater_than': '数值超出允许范围',
+    'greater_than_equal': '数值超出允许范围',
+    'less_than': '数值超出允许范围',
+    'less_than_equal': '数值超出允许范围',
+    'literal_error': '不在允许的取值范围内',
+    'enum': '不在允许的取值范围内',
+    'too_short': '数量过少',
+    'too_long': '数量超出限制',
+}
+
+
+def _sanitize_text(text: str, limit: int = 120) -> str:
+    return _CONTROL_CHARS.sub('', str(text)).strip()[:limit]
+
+
+def _format_validation_errors(exc: RequestValidationError) -> tuple[str, list[dict[str, str]]]:
+    details: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in exc.errors():
+        err_type = str(item.get('type') or 'validation_error')
+        loc = tuple(item.get('loc') or ())
+        if err_type == 'json_invalid':
+            field = 'body'
+        else:
+            parts = list(loc)
+            if parts and parts[0] in ('query', 'body', 'path', 'header', 'cookie'):
+                parts = parts[1:]
+            field = '.'.join(_sanitize_text(p, 32) for p in parts if str(p) != '')[:64]
+        if err_type == 'value_error':
+            raw_msg = str(item.get('msg') or '')
+            if raw_msg.startswith('Value error, '):
+                raw_msg = raw_msg[len('Value error, '):]
+            hint = _sanitize_text(raw_msg, 120) or '取值无效'
+        else:
+            hint = _VALIDATION_HINTS.get(err_type, '格式或取值无效')
+        key = (field, hint)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = {'message': hint, 'type': err_type}
+        if field:
+            entry['field'] = field
+        details.append(entry)
+        if len(details) >= 5:
+            break
+    if not details:
+        return '请求参数无效，请检查输入内容、筛选条件或分页设置。', []
+    hints = [f"{item['field']} {item['message']}" if 'field' in item else item['message'] for item in details]
+    return '请求参数无效：' + '；'.join(hints) + '。', details
 
 
 class Settings(BaseSettings):
@@ -47,6 +115,13 @@ class Params(BaseModel):
     max_revolutions: int | None = Field(None, ge=0)
     usage_type: Literal['experiment_sample','sample_component','fiber_measurement','paper_measurement','source_only'] | None = None
     file_name: str | None = Field(None, max_length=255)
+
+    @field_validator('canonical_code', 'q', 'file_name')
+    @classmethod
+    def reject_nul_bytes(cls, value: str | None):
+        if value is not None and '\x00' in value:
+            raise ValueError('不能包含空字符')
+        return value
 
     @model_validator(mode='after')
     def validate_values(self):
@@ -115,27 +190,64 @@ def create_app(settings: Settings | None = None):
         response.headers['X-Request-ID'] = request.state.request_id
         return response
 
-    def failure(request, status, code, message):
-        trace_id = getattr(request.state,'request_id',uuid4().hex)
-        return JSONResponse(status_code=status, content={'error': {'code':code, 'message':message,
-            'request_id':trace_id}}, headers={'X-Request-ID':trace_id})
+    def failure(request, status, code, message, *, headers=None, details=None, trace_id=None):
+        trace_id = trace_id or getattr(request.state, 'request_id', None) or uuid4().hex
+        merged_headers = {k: v for k, v in (headers or {}).items() if k.lower() != 'x-request-id'}
+        merged_headers['X-Request-ID'] = trace_id
+        body = {'code': code, 'message': message, 'request_id': trace_id}
+        if details:
+            body['details'] = details
+        return JSONResponse(status_code=status, content={'error': body}, headers=merged_headers)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        return failure(request,422,'INVALID_QUERY','请求参数无效，请检查输入内容、筛选条件或分页设置。')
+        message, details = _format_validation_errors(exc)
+        return failure(request, 422, 'INVALID_QUERY', message, details=details)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request, exc):
-        return failure(request,exc.status_code,'INVALID_QUERY' if exc.status_code==422 else 'HTTP_ERROR',str(exc.detail))
+        return failure(
+            request,
+            exc.status_code,
+            'INVALID_QUERY' if exc.status_code == 422 else 'HTTP_ERROR',
+            str(exc.detail),
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(DataError)
+    async def data_error(request, exc):
+        trace_id = getattr(request.state, 'request_id', None) or uuid4().hex
+        logger.warning(
+            'Database data error request_id=%s method=%s path=%s error_type=%s',
+            trace_id, request.method, request.url.path, type(exc).__name__,
+            extra={'request_id': trace_id, 'method': request.method, 'path': request.url.path, 'error_type': type(exc).__name__},
+        )
+        return failure(request, 422, 'INVALID_QUERY', '请求参数无效，请检查输入内容、筛选条件或分页设置。', trace_id=trace_id)
 
     @app.exception_handler(PoolTimeout)
     @app.exception_handler(Error)
     async def database_error(request, exc):
-        return failure(request,503,'DATABASE_UNAVAILABLE','数据库暂时不可用，请稍后重试或联系管理员。')
+        if isinstance(exc, DataError):
+            return await data_error(request, exc)
+        trace_id = getattr(request.state, 'request_id', None) or uuid4().hex
+        logger.error(
+            'Database error request_id=%s method=%s path=%s error_type=%s',
+            trace_id, request.method, request.url.path, type(exc).__name__,
+            exc_info=exc,
+            extra={'request_id': trace_id, 'method': request.method, 'path': request.url.path, 'error_type': type(exc).__name__},
+        )
+        return failure(request, 503, 'DATABASE_UNAVAILABLE', '数据库暂时不可用，请稍后重试或联系管理员。', trace_id=trace_id)
 
     @app.exception_handler(Exception)
     async def unexpected_error(request, exc):
-        return failure(request,500,'INTERNAL_ERROR','服务暂时出现问题，请凭请求编号联系管理员。')
+        trace_id = getattr(request.state, 'request_id', None) or uuid4().hex
+        logger.error(
+            'Unexpected error request_id=%s method=%s path=%s error_type=%s',
+            trace_id, request.method, request.url.path, type(exc).__name__,
+            exc_info=exc,
+            extra={'request_id': trace_id, 'method': request.method, 'path': request.url.path, 'error_type': type(exc).__name__},
+        )
+        return failure(request, 500, 'INTERNAL_ERROR', '服务暂时出现问题，请凭请求编号联系管理员。', trace_id=trace_id)
 
     @app.get('/api/v1/health')
     def health():

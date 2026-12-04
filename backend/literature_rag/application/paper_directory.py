@@ -1,4 +1,5 @@
 """Read the active library's compact paper directory without a model/tool call."""
+from contextlib import closing
 import json
 import re
 import sqlite3
@@ -358,7 +359,7 @@ def paper_scope_conflict(directory, mention, document_id):
 def load_paper_directory(root):
     root = Path(root)
     identities = json.loads(Path(__file__).with_name('paper_identities.json').read_text('utf8'))
-    with sqlite3.connect((root/'metadata.sqlite3').resolve().as_uri()+'?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect((root/'metadata.sqlite3').resolve().as_uri()+'?mode=ro', uri=True)) as db:
         rows = db.execute('SELECT id, filename, file_hash FROM documents WHERE EXISTS '
             '(SELECT 1 FROM chunks WHERE chunks.document_id=documents.id) ORDER BY id').fetchall()
     documents = []

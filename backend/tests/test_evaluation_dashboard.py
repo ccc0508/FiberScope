@@ -527,3 +527,244 @@ def test_migration_counts_failed_deepseek_calls_and_skips_reused_history(tmp_pat
 
     assert queue.detail("original")["deepseek_usage"] == {"total_tokens": 100, "incomplete": True}
     assert queue.detail("rescore")["deepseek_usage"] == {"total_tokens": 0, "incomplete": False}
+
+
+def test_deepseek_usage_falls_back_to_prompt_and_completion_tokens():
+    from app.evaluation import deepseek_usage
+
+    answer = {
+        "model": "deepseek-chat",
+        "model_calls": [
+            {"usage": {"total_tokens": 100}},
+            {"usage": {"prompt_tokens": 40, "completion_tokens": 15}},
+            {"usage": {"input_tokens": 20, "output_tokens": 5}},
+            {"model": "typesafe/jev-1.14", "usage": {"prompt_tokens": 999}},
+        ],
+    }
+    assert deepseek_usage(answer) == (180, False)
+
+    partial = {
+        "model": "deepseek-chat",
+        "model_calls": [
+            {"usage": {"prompt_tokens": 40}},
+            {"usage": {"total_tokens": True, "prompt_tokens": 10, "completion_tokens": 5}},
+        ],
+    }
+    assert deepseek_usage(partial) == (0, True)
+
+
+def test_answer_complete_and_can_retry_can_rescore_state_machine(monkeypatch, tmp_path):
+    from app.evaluation import answer_complete
+
+    assert answer_complete({"status": "completed", "answer": "ok"}, first_round=False) is True
+    assert answer_complete({"status": "completed", "answer": "   "}, first_round=False) is False
+    assert answer_complete({"status": "completed", "answer": ""}, first_round=True) is True
+    assert answer_complete({"status": "failed", "answer": "saved"}, first_round=False) is False
+
+    monkeypatch.setattr("app.evaluation.runtime_manifest", lambda _: {})
+    monkeypatch.setenv("QA_JEV_API_KEY", "test-only-key")
+    queue = EvaluationQueue(LiteratureSettings(enabled=True, data_dir=tmp_path))
+    queue.initialize()
+    specs = [
+        dict(id="C1", group="non_paper", category="daily", question="q1", prompt="q1", reference={}),
+        dict(id="C2", group="non_paper", category="daily", question="q2", prompt="q2", reference={}),
+        dict(id="C3", group="non_paper", category="daily", question="q3", prompt="q3", reference={}),
+    ]
+    batch = queue.create(specs)
+    # While active (queued), neither retry nor rescore is allowed on batch or single case.
+    active_detail = queue.detail(batch)
+    assert active_detail["can_retry"] is False and active_detail["can_rescore"] is False
+    assert queue.detail_case(batch, "C1")["can_retry"] is False
+    assert queue.detail_case(batch, "C1")["can_rescore"] is False
+
+    # Set settled mixed states:
+    # C1: whitespace-only "completed" answer -> answer_failed -> can_retry=True, can_rescore=False
+    # C2: database_changed_during_run -> answer_failed with status='failed' -> can_retry=True, can_rescore=False
+    # C3: scoring interrupted with complete answer -> can_retry=False, can_rescore=True
+    with queue.db(immediate=True) as db:
+        db.execute("UPDATE evaluations SET status='answer_failed', answer=? WHERE batch=? AND id='C1'",
+                   (dumps({"status": "completed", "answer": "   "}), batch))
+        db.execute("UPDATE evaluations SET status='answer_failed', answer=? WHERE batch=? AND id='C2'",
+                   (dumps({"status": "failed", "answer": "saved", "stop_reason": "database_changed_during_run"}), batch))
+        db.execute("UPDATE evaluations SET status='interrupted', answer=? WHERE batch=? AND id='C3'",
+                   (dumps({"status": "completed", "answer": "valid answer"}), batch))
+
+    settled = queue.detail(batch)
+    assert settled["can_retry"] is True and settled["can_rescore"] is True
+    by_id = {row["id"]: row for row in settled["cases"]}
+    assert (by_id["C1"]["can_retry"], by_id["C1"]["can_rescore"]) == (True, False)
+    assert (by_id["C2"]["can_retry"], by_id["C2"]["can_rescore"]) == (True, False)
+    assert (by_id["C3"]["can_retry"], by_id["C3"]["can_rescore"]) == (False, True)
+    assert (queue.detail_case(batch, "C3")["can_retry"], queue.detail_case(batch, "C3")["can_rescore"]) == (False, True)
+
+    # Retry includes C1 and C2 (both incomplete), excludes C3 (complete answer already saved).
+    retried = queue.rerun(batch, "retry")
+    assert [row["id"] for row in queue.detail(retried)["cases"]] == ["C1", "C2"]
+
+    # Rescore accepts C3, rejects C1/C2/duplicates/unknown IDs.
+    rescored = queue.rerun(batch, "rescore", ["C3"])
+    assert [row["id"] for row in queue.detail(rescored)["cases"]] == ["C3"]
+
+
+def test_scoring_restart_marks_interrupted_and_route_checks_jev_arch_and_ids(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.evaluation.runtime_manifest", lambda _: {})
+    config = LiteratureSettings(enabled=True, data_dir=tmp_path)
+    queue = EvaluationQueue(config)
+    queue.initialize()
+    flow_spec = next(case for case in cases() if case["id"] == "FLOW01")
+    daily_spec = next(case for case in cases() if case["id"] == "FS8-025")
+    batch = queue.create([daily_spec, flow_spec])
+    with queue.db(immediate=True) as db:
+        db.execute("UPDATE evaluations SET status='scoring', run_id='r1', answer=? WHERE batch=? AND id=?",
+                   (dumps({"status": "completed", "answer": "saved"}), batch, daily_spec["id"]))
+        db.execute("UPDATE evaluations SET status='answering', run_id='r2' WHERE batch=? AND id=?",
+                   (batch, flow_spec["id"]))
+
+    # Start and stop worker to trigger startup recovery on scoring/answering rows.
+    worker = EvaluationQueue(config)
+    worker.start()
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        state = worker.detail(batch)
+        if all(row["status"] == "interrupted" for row in state["cases"]):
+            break
+        sleep(0.02)
+    worker.close()
+
+    recovered = worker.detail(batch)
+    by_id = {row["id"]: row for row in recovered["cases"]}
+    assert by_id[daily_spec["id"]]["status"] == "interrupted"
+    assert by_id[daily_spec["id"]]["can_retry"] is False
+    assert by_id[daily_spec["id"]]["can_rescore"] is True
+    assert "评分" in by_id[daily_spec["id"]]["error"]
+    assert by_id[flow_spec["id"]]["status"] == "interrupted"
+    assert by_id[flow_spec["id"]]["can_retry"] is True
+    assert by_id[flow_spec["id"]]["can_rescore"] is False
+
+    # HTTP route pre-checks: missing QA_JEV_API_KEY -> 503; invalid/duplicate/incomplete ids -> 422.
+    monkeypatch.setenv("QA_JEV_API_KEY", "")
+    app = FastAPI()
+    app.include_router(router(config, "test-token"))
+    with TestClient(app, headers={"Authorization": "Bearer test-token"}) as client:
+        assert client.post(f"/api/v1/evaluation/runs/{batch}/rescore", json={"ids": [daily_spec["id"], daily_spec["id"]]}).status_code == 422
+        assert client.post(f"/api/v1/evaluation/runs/{batch}/rescore", json={"ids": [daily_spec["id"], "NO_SUCH_ID"]}).status_code == 422
+        assert client.post(f"/api/v1/evaluation/runs/{batch}/rescore", json={"ids": [daily_spec["id"], flow_spec["id"]]}).status_code == 422
+        assert client.post(f"/api/v1/evaluation/runs/{batch}/rescore", json={"ids": [daily_spec["id"]]}).status_code == 503
+        assert client.post(f"/api/v1/evaluation/runs/{batch}/retry").status_code == 503
+
+    # Specialists architecture rejects intent cases on /retry and first_round on /retry.
+    monkeypatch.setenv("QA_JEV_API_KEY", "test-only-key")
+    spec_config = LiteratureSettings(enabled=True, data_dir=tmp_path, agent_architecture="specialists")
+    spec_app = FastAPI()
+    spec_app.include_router(router(spec_config, "test-token"))
+    first_round_batch = queue.create([daily_spec], run_mode="first_round")
+    with queue.db(immediate=True) as db:
+        db.execute("UPDATE evaluations SET status='answer_failed' WHERE batch=?", (first_round_batch,))
+    with TestClient(spec_app, headers={"Authorization": "Bearer test-token"}) as client:
+        # FLOW01 is retryable in `batch`, so specialists must reject retrying an intent case.
+        assert client.post(f"/api/v1/evaluation/runs/{batch}/retry").status_code == 422
+        assert client.post(f"/api/v1/evaluation/runs/{first_round_batch}/retry").status_code == 422
+
+    # Single architecture allows retrying first_round WITHOUT QA_JEV_API_KEY.
+    monkeypatch.setenv("QA_JEV_API_KEY", "")
+    single_app = FastAPI()
+    single_app.include_router(router(config, "test-token"))
+    with TestClient(single_app, headers={"Authorization": "Bearer test-token"}) as client:
+        assert client.post(f"/api/v1/evaluation/runs/{first_round_batch}/retry").status_code == 202
+
+
+def test_claim_cases_is_atomic_and_flushes_pending_interrupt_after_lock_error(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.evaluation.runtime_manifest", lambda _: {})
+    queue = EvaluationQueue(LiteratureSettings(enabled=True, data_dir=tmp_path))
+    queue.initialize()
+    batch = queue.create([dict(id="C1", group="non_paper", category="daily", question="q", prompt="q", reference={})])
+
+    claimed = queue.claim_cases(7)
+    assert len(claimed) == 1 and claimed[0]["status"] == "answering"
+    assert queue.claim_cases(7) == []
+    assert queue.detail(batch)["cases"][0]["status"] == "answering"
+
+    # Simulate transient SQLite OperationalError when marking interrupted after a worker crash.
+    real_update = queue.update
+    fail_budget = {"left": 6}
+
+    def flaky_update(row, **values):
+        if fail_budget["left"] > 0:
+            fail_budget["left"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return real_update(row, **values)
+
+    monkeypatch.setattr(queue, "update", flaky_update)
+    monkeypatch.setattr(queue, "run_case", lambda row: (_ for _ in ()).throw(RuntimeError("boom")))
+    done = Event()
+    queue.run_work_item(claimed[0], done)
+    assert done.is_set()
+    # Pending interrupt was recorded instead of losing state or re-queuing.
+    assert (batch, "C1") in queue._pending_interrupts
+    assert queue.claim_cases(7) == []
+    # Next flush settles the row cleanly once SQLite unlocks.
+    fail_budget["left"] = 0
+    queue._flush_pending_interrupts()
+    assert queue.detail(batch)["cases"][0]["status"] == "interrupted"
+    assert not queue._pending_interrupts
+
+
+def test_close_terminates_active_subprocess_tree(tmp_path):
+    import os
+    import sys
+    from threading import Thread
+
+    queue = EvaluationQueue(LiteratureSettings(enabled=True, data_dir=tmp_path))
+    pid_file = tmp_path / "pids.txt"
+    script = (
+        "import os, pathlib, subprocess, sys, time; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()},{child.pid}', encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    errors = []
+
+    def runner():
+        try:
+            queue.run_subprocess([sys.executable, "-c", script, str(pid_file)], timeout=60, check=True)
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = Thread(target=runner, daemon=True)
+    worker.start()
+    deadline = monotonic() + 5
+    while monotonic() < deadline and not pid_file.is_file():
+        sleep(0.05)
+    assert pid_file.is_file()
+    parent_pid, child_pid = map(int, pid_file.read_text(encoding="utf-8").split(","))
+
+    queue.close()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert not queue._active_procs
+
+    def pid_alive(pid):
+        if os.name == "nt":
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return code.value == STILL_ACTIVE
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    deadline = monotonic() + 3
+    while monotonic() < deadline and (pid_alive(parent_pid) or pid_alive(child_pid)):
+        sleep(0.05)
+    assert not pid_alive(parent_pid)
+    assert not pid_alive(child_pid)

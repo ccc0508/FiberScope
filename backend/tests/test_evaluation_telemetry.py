@@ -2,7 +2,7 @@ from collections import Counter
 
 from app.evaluation_catalog import cases
 from app.evaluation_intent import intent_cases
-from app.evaluation_telemetry import breakdown, dispatch_counts, plan_counts, token_usage
+from app.evaluation_telemetry import breakdown, dispatch_counts, plan_counts, token_usage, totals
 
 
 def test_plan_counts_deduplicates_tasks_but_keeps_partially_covered_requirements():
@@ -120,3 +120,52 @@ def test_p95_uses_measured_samples_and_counts_failed_attempts_separately():
     assert report["sql"]["grade"] == dict(p95_ms=190, samples=19, failures=0)
     assert report["literature"]["grade"] == dict(p95_ms=56, samples=1, failures=1)
     assert report["all"]["answer"]["samples"] == 21
+
+
+def test_sql19_direct_answer_ignores_optional_sql_task_in_direct_only():
+    case = next(case for case in cases() if case["id"] == "SQL19")
+    result = {
+        "question": case["question"],
+        "model_calls": [
+            {"stage": "decide", "status": "completed", "text": "当前数据库为只读，无法修改数据。", "calls": []},
+        ],
+    }
+    expected = dict(
+        matched_tasks=1, recalled_tasks=1, proposed_tasks=1, expected_tasks=1, covered_intents=2, expected_intents=2,
+    )
+    assert plan_counts(result, case["reference"]) == expected
+    assert plan_counts(result, case["reference"], accepted=True) == expected
+
+
+def test_first_round_total_failure_remains_in_denominator():
+    case = next(case for case in intent_cases() if case["id"] == "FLOW03")
+    failed = {
+        "question": case["question"],
+        "model_calls": [
+            {"stage": "decide", "status": "failed", "raw_message": None, "calls": []},
+        ],
+    }
+    expected = dict(
+        matched_tasks=0, recalled_tasks=0, proposed_tasks=0, expected_tasks=2, covered_intents=0, expected_intents=3,
+    )
+    first = plan_counts(failed, case["reference"])
+    accepted = plan_counts(failed, case["reference"], accepted=True)
+    assert first == expected
+    assert accepted == expected
+    aggregated = totals([dict(tokens=token_usage(failed["model_calls"]), dispatch=dispatch_counts(failed, case["reference"]),
+                              first_plan=first, accepted_plan=accepted)])
+    assert aggregated["first_plan"]["cases"] == 1
+    assert aggregated["first_plan"]["expected_intents"] == 3
+    assert aggregated["first_plan"]["covered_intents"] == 0
+
+
+def test_tokens_handle_non_string_text_without_error():
+    calls = [
+        dict(stage="decide", usage={"prompt_tokens": 10, "completion_tokens": 5}),
+        dict(stage="decide", usage={"prompt_tokens": 15, "completion_tokens": 6}, text=None),
+    ]
+    assert token_usage(calls) == {
+        "planning": dict(calls=1, input=10, output=5, missing_input=0, missing_output=0),
+        "execution": dict(calls=1, input=15, output=6, missing_input=0, missing_output=0),
+        "answer": dict(calls=0, input=0, output=0, missing_input=0, missing_output=0),
+    }

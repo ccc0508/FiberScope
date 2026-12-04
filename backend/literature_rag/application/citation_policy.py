@@ -1,10 +1,22 @@
 """Citation identities come from typed successful tool outputs, never prose."""
+from collections import Counter
 import re
+import unicodedata
 
 LITERATURE_CITATION_KINDS = {'source_text', 'source_image'}
 CITABLE_KINDS = LITERATURE_CITATION_KINDS | {'experiment_query', 'calculation'}
 # Includes malformed public formats and accidental internal IDs for validation.
-REFERENCE_TOKEN = re.compile(r'\[(?:\d[\d\s,，、;；\-–—]*|T\d+|txt_[a-fA-F0-9]+)\]')
+REFERENCE_TOKEN = re.compile(r'\[\s*(?:\d[\d\s,，、;；\-–—]*|T\d+|txt_[a-fA-F0-9]+)\s*\]')
+_CANONICAL_REF = re.compile(r'\[[1-9][0-9]*\]')
+_ZERO_INTERVAL = re.compile(r'^\[\s*0\s*[,，\-–—]\s*[1-9]\d*\s*\]$')
+_YEAR_RANGE = re.compile(r'^\[\s*(?:19|20)\d{2}\s*[\-–—]\s*(?:19|20)\d{2}\s*\]$')
+
+
+def _extract_reference_tokens(text):
+    return [
+        token for token in REFERENCE_TOKEN.findall(text)
+        if not _ZERO_INTERVAL.fullmatch(token) and not _YEAR_RANGE.fullmatch(token)
+    ]
 
 
 def citation_records(tool, response):
@@ -30,9 +42,27 @@ def citation_records(tool, response):
 
 
 def invalid_references(answer, allowed):
-    # Also catch grouped/range citations and accidental internal IDs. The public
-    # format is one numeric reference per bracket: [1][2], never [1,2] or [T15].
-    return sorted(set(REFERENCE_TOKEN.findall(answer)) - set(allowed))
+    # Also catch grouped/range citations, accidental internal IDs, and
+    # Unicode Cf / NFKC obfuscated brackets. The public format is one canonical
+    # ASCII numeric reference per bracket: [1][2], never [1,2] or [T15].
+    allowed_set = set(allowed)
+    raw_tokens = _extract_reference_tokens(answer)
+    stripped = ''.join(ch for ch in answer if unicodedata.category(ch) != 'Cf')
+    normalized = unicodedata.normalize('NFKC', stripped)
+    stripped_tokens = _extract_reference_tokens(stripped)
+    normalized_tokens = _extract_reference_tokens(normalized)
+
+    invalid = set(raw_tokens) - allowed_set
+    invalid.update(set(stripped_tokens) - allowed_set)
+    invalid.update(set(normalized_tokens) - allowed_set)
+
+    raw_counts = Counter(raw_tokens)
+    for view_tokens in (stripped_tokens, normalized_tokens):
+        view_counts = Counter(view_tokens)
+        for token, count in view_counts.items():
+            if count > raw_counts[token]:
+                invalid.add(token)
+    return sorted(invalid)
 
 
 def answer_citation_issues(answer, delivered_refs, coverage_report):
@@ -48,7 +78,7 @@ def answer_citation_issues(answer, delivered_refs, coverage_report):
                        if record['kind'] in LITERATURE_CITATION_KINDS}
     # The checklist must claim a literature finding backed by a paper source
     # actually delivered to the model. A lookup alone does not require citing.
-    if literature_refs and not literature_refs.intersection(REFERENCE_TOKEN.findall(answer)):
+    if literature_refs and not literature_refs.intersection(_CANONICAL_REF.findall(answer)):
         for item in coverage_report['items']:
             if (item['requirement']['role'] == 'literature'
                     and item['status'] in ('verified', 'partial')

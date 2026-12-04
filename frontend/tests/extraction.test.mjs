@@ -9,7 +9,16 @@ const compiled = ts.transpile(
   readFileSync(new URL("../src/extraction.ts", import.meta.url), "utf8"),
   { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
 ).replace('from "./urls"', `from "${urlsModule}"`);
-const { currentReview, groups, parseReviewNumber } = await import(
+const {
+  ExtractionRequestError,
+  currentReview,
+  extractionRequest,
+  formatExtractionError,
+  groups,
+  parseReviewNumber,
+  syncTableNoFromSource,
+  truncateExtractionFilename,
+} = await import(
   `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
 );
 const original = {
@@ -140,4 +149,116 @@ test("parseReviewNumber rejects empty, non-numeric, units, ranges and out-of-ran
     assert.equal(res.ok, false, `expected ${JSON.stringify(input)} to be rejected`);
     assert.match(res.error, /有效数值/, `expected Chinese validation error for ${JSON.stringify(input)}`);
   }
+});
+
+test("extractionRequest preserves HTTP 409 status, error message and requestId", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        error: {
+          code: "HTTP_ERROR",
+          message: "这条记录已被更新，请重新读取后再保存。",
+          request_id: "req-409-conflict",
+        },
+      }),
+      {
+        status: 409,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Request-ID": "req-409-header",
+        },
+      },
+    );
+  try {
+    await assert.rejects(
+      () => extractionRequest("/task-1/reviews/r1", { method: "POST" }),
+      (error) => {
+        assert.ok(error instanceof ExtractionRequestError);
+        assert.equal(error.status, 409);
+        assert.equal(error.requestId, "req-409-conflict");
+        assert.equal(error.code, "HTTP_ERROR");
+        assert.equal(error.transient, false);
+        assert.equal(error.message, "这条记录已被更新，请重新读取后再保存。");
+        assert.equal(
+          formatExtractionError(error),
+          "这条记录已被更新，请重新读取后再保存。（请求编号：req-409-conflict）",
+        );
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("extractionRequest falls back to X-Request-ID header and marks unreadable 200 body as transient", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response("not-json", {
+        status: 503,
+        headers: { "X-Request-ID": "hdr-503" },
+      });
+    await assert.rejects(
+      () => extractionRequest("/task-1"),
+      (error) => {
+        assert.ok(error instanceof ExtractionRequestError);
+        assert.equal(error.status, 503);
+        assert.equal(error.requestId, "hdr-503");
+        assert.equal(error.transient, false);
+        return true;
+      },
+    );
+
+    globalThis.fetch = async () =>
+      new Response("", {
+        status: 200,
+        headers: { "X-Request-ID": "hdr-200" },
+      });
+    await assert.rejects(
+      () => extractionRequest("/task-1"),
+      (error) => {
+        assert.ok(error instanceof ExtractionRequestError);
+        assert.equal(error.status, 200);
+        assert.equal(error.requestId, "hdr-200");
+        assert.equal(error.transient, true);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("truncateExtractionFilename strips path segments and caps length at 200 chars while keeping .pdf", () => {
+  assert.equal(truncateExtractionFilename(""), "paper.pdf");
+  assert.equal(truncateExtractionFilename("   "), "paper.pdf");
+  assert.equal(truncateExtractionFilename("C:\\docs\\folder\\fiber.pdf"), "fiber.pdf");
+  assert.equal(truncateExtractionFilename("/tmp/uploads/sample.pdf"), "sample.pdf");
+
+  const longAscii = `${"a".repeat(250)}.pdf`;
+  const truncatedAscii = truncateExtractionFilename(longAscii);
+  assert.equal(Array.from(truncatedAscii).length, 200);
+  assert.ok(truncatedAscii.endsWith(".pdf"));
+
+  const longCjk = `${"纤".repeat(210)}.pdf`;
+  const truncatedCjk = truncateExtractionFilename(longCjk);
+  assert.equal(Array.from(truncatedCjk).length, 200);
+  assert.ok(truncatedCjk.endsWith(".pdf"));
+
+  const longEmoji = `${"📄".repeat(205)}.pdf`;
+  const truncatedEmoji = truncateExtractionFilename(longEmoji);
+  assert.equal(Array.from(truncatedEmoji).length, 200);
+  assert.ok(truncatedEmoji.endsWith(".pdf"));
+
+  const noExt = "x".repeat(230);
+  assert.equal(Array.from(truncateExtractionFilename(noExt)).length, 200);
+});
+
+test("syncTableNoFromSource updates tableNo only for table mode and ignores document placeholders", () => {
+  assert.equal(syncTableNoFromSource({ mode: "table", table: "Table 4a" }, "3"), "4a");
+  assert.equal(syncTableNoFromSource({ mode: undefined, table: "table 12" }, "3"), "12");
+  assert.equal(syncTableNoFromSource({ mode: "document", table: "全文自动" }, "3"), "3");
+  assert.equal(syncTableNoFromSource({ mode: "document", table: "Table 9" }, "5"), "5");
 });

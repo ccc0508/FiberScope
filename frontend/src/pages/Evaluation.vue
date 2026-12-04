@@ -1,6 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
-import { Activity, ArrowLeft, BookOpen, Database, FlaskConical, History, Layers, MessageSquare, Play, Search, ShieldCheck } from "lucide-vue-next";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { Activity, ArrowLeft, BookOpen, Database, FlaskConical, History, Layers, LogOut, MessageSquare, Play, Search, ShieldCheck } from "lucide-vue-next";
+import { useAbortablePolling } from "../composables/useAbortablePolling";
+import {
+  canRescoreCase,
+  canRetryRun,
+  EvaluationRequestError,
+  formatEvaluationDate,
+  safeHttpsUrl,
+  shouldSyncCalibratedDraft,
+  syncDetailCapabilities,
+} from "../evaluationHelpers";
+import {
+  classifyPollingError,
+  computeBackoffDelay,
+  DEFAULT_POLL_MAX_RETRIES,
+  formatErrorWithRequestId,
+  isAbortError,
+} from "../pollingBackoff";
 import { apiPath } from "../urls";
 
 type Group = "literature" | "sql" | "mixed" | "non_paper" | "intent";
@@ -20,6 +37,7 @@ type Case = { id: string; group: Group; category: string; question: string };
 type Row = {
   id: string; group: Group; status: string; score: number | null; calibrated_score: number | null;
   duration_ms: number | null; grading_duration_ms: number | null; error: string | null; metrics: Record<string, unknown>;
+  can_retry?: boolean; can_rescore?: boolean;
 };
 type Manifest = {
   commit: string | null; architecture: string; cases_hash?: string; runtime_hash: string;
@@ -30,11 +48,13 @@ type Run = {
   id: string; created_at: string; parent: string | null; manifest: Manifest; cases: Row[];
   scoring_manifest?: Manifest; suite?: Suite;
   run_mode?: RunMode;
+  can_retry?: boolean; can_rescore?: boolean;
   database_fingerprint: string | null; deepseek_usage: { total_tokens: number; incomplete: boolean };
   telemetry?: Partial<Record<SummaryGroup, GroupTelemetry>> | null;
 };
 type Grade = { score: number; model: string; metrics: Record<string, unknown>; review: Record<string, unknown>; decisions: Record<string, unknown>; usage: Record<string, number>; duration_ms?: number };
 type Answer = {
+  status?: string;
   answer: string; langfuse?: { url?: string }; tool_calls: unknown[];
   model_calls: Array<{ stage: string; usage?: Record<string, number>; raw_message?: string;
     decision_validation?: string; format_error?: string }>;
@@ -74,7 +94,18 @@ const tokenPhases: Array<{ key: TokenPhase; label: string }> = [
 ];
 
 const savedToken = "fiberscope:evaluation:access";
-const token = ref(sessionStorage.getItem(savedToken) ?? "");
+const POLL_INTERVAL_MS = 2500;
+const REQUEST_TIMEOUT_MS = 20000;
+
+function readSavedToken(): string {
+  try {
+    return sessionStorage.getItem(savedToken) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+const token = ref(readSavedToken());
 const unlocked = ref(false);
 const manifest = ref<Manifest>();
 const maxConcurrentCases = ref<number>();
@@ -93,11 +124,30 @@ const current = ref<Run>();
 const baselineId = ref("");
 const tokenGroup = ref<SummaryGroup>("all");
 const detail = ref<Detail>();
-const busy = ref(false);
+const pendingRequests = ref(0);
+const busy = computed(() => pendingRequests.value > 0);
+const switchingSuite = ref(false);
+const startingRun = ref(false);
+const savingCalibration = ref(false);
+const mutating = computed(() => switchingSuite.value || startingRun.value || savingCalibration.value);
 const error = ref("");
 const calibrated = ref<number>();
+const calibratedBaseline = ref<number>();
 const calibrationReason = ref("");
-let timer: number | undefined;
+
+const polling = useAbortablePolling();
+let refreshInFlight = false;
+let pollRetryCount = 0;
+let suiteVersion = 0;
+let refreshVersion = 0;
+let runVersion = 0;
+let caseVersion = 0;
+let calibrationVersion = 0;
+let catalogController: AbortController | undefined;
+let refreshController: AbortController | undefined;
+let runController: AbortController | undefined;
+let caseController: AbortController | undefined;
+let calibrationController: AbortController | undefined;
 
 const catalogGroups = computed(() => suites.filter(group => catalog.value.some(item => item.group === group.key)));
 const filtered = computed(() => {
@@ -172,62 +222,279 @@ function tokenPart(usage: TokenUsage, key: "input" | "output") {
   return missing === calls ? "未知" : (usage[key] ?? 0).toLocaleString("zh-CN");
 }
 const tokenCount = (usage: Run["deepseek_usage"]) => usage.incomplete && !usage.total_tokens ? "未知" : usage.total_tokens.toLocaleString("zh-CN");
-const date = (value: string) => new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Shanghai" }).format(new Date(value));
+const date = (value: string | null | undefined) => formatEvaluationDate(value);
 const json = (value: unknown) => JSON.stringify(value, null, 2);
-const safeTrace = computed(() => {
-  const url = detail.value?.answer?.langfuse?.url;
-  return url?.startsWith("https://") ? url : undefined;
-});
+const safeTrace = computed(() => safeHttpsUrl(detail.value?.answer?.langfuse?.url));
+const canRetryCurrent = computed(() => canRetryRun(current.value));
+const canRescoreDetail = computed(() => canRescoreCase(current.value, detail.value));
 
-async function request<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch(apiPath("evaluation" + path), {
-    method: body === undefined ? "GET" : "POST",
-    headers: { Authorization: "Bearer " + token.value.trim(), ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    if (response.status === 401) unlocked.value = false;
-    throw new Error(data.error?.message ?? data.detail ?? ("请求失败（" + response.status + "）"));
+function hasActiveRuns(): boolean {
+  return (
+    history.value.some((run) => run.cases.some((row) => active(row.status))) ||
+    Boolean(current.value?.cases.some((row) => active(row.status)))
+  );
+}
+
+function resetCalibrationDraft(nextDetail?: Detail) {
+  const nextScore = nextDetail ? (score(nextDetail) ?? undefined) : undefined;
+  calibrated.value = nextScore;
+  calibratedBaseline.value = nextScore;
+  calibrationReason.value = "";
+}
+
+function abortInFlightRequests() {
+  catalogController?.abort();
+  catalogController = undefined;
+  refreshController?.abort();
+  refreshController = undefined;
+  runController?.abort();
+  runController = undefined;
+  caseController?.abort();
+  caseController = undefined;
+  calibrationController?.abort();
+  calibrationController = undefined;
+  polling.abortAll();
+}
+
+function clearSession(nextError = "") {
+  polling.clearPoll();
+  suiteVersion++;
+  refreshVersion++;
+  runVersion++;
+  caseVersion++;
+  calibrationVersion++;
+  refreshInFlight = false;
+  pollRetryCount = 0;
+  abortInFlightRequests();
+  try {
+    sessionStorage.removeItem(savedToken);
+  } catch {
+    // Ignore storage failures in restricted contexts.
   }
-  return data as T;
+  token.value = "";
+  unlocked.value = false;
+  manifest.value = undefined;
+  maxConcurrentCases.value = undefined;
+  availableSuites.value = ["regression"];
+  suite.value = "regression";
+  runMode.value = "full";
+  catalog.value = [];
+  chosen.value = new Set();
+  filter.value = "all";
+  search.value = "";
+  tab.value = "new";
+  history.value = [];
+  historySearch.value = "";
+  historyGroup.value = "all";
+  current.value = undefined;
+  baselineId.value = "";
+  tokenGroup.value = "all";
+  detail.value = undefined;
+  resetCalibrationDraft();
+  error.value = nextError;
+}
+
+function logout() {
+  clearSession("");
+}
+
+function syncPolling(delayMs = POLL_INTERVAL_MS) {
+  if (polling.isDisposed() || !unlocked.value || !hasActiveRuns()) {
+    polling.clearPoll();
+    pollRetryCount = 0;
+    return;
+  }
+  polling.schedulePoll(() => {
+    void pollOnce();
+  }, delayMs);
+}
+
+async function pollOnce() {
+  if (polling.isDisposed() || !unlocked.value || !hasActiveRuns()) {
+    polling.clearPoll();
+    return;
+  }
+  if (refreshInFlight || busy.value) {
+    syncPolling(POLL_INTERVAL_MS);
+    return;
+  }
+  try {
+    await refresh({ background: true });
+    pollRetryCount = 0;
+    syncPolling(POLL_INTERVAL_MS);
+  } catch (problem) {
+    if (polling.isDisposed() || !unlocked.value) return;
+    const classified = classifyPollingError(problem, {
+      timedOut: problem instanceof EvaluationRequestError && problem.timedOut,
+    });
+    if (classified.kind === "abort") return;
+    if (classified.kind === "transient" && pollRetryCount < DEFAULT_POLL_MAX_RETRIES) {
+      pollRetryCount += 1;
+      syncPolling(computeBackoffDelay(pollRetryCount, { baseMs: POLL_INTERVAL_MS, maxMs: 20000 }));
+      return;
+    }
+    polling.clearPoll();
+    error.value = problem instanceof Error ? problem.message : "进度同步失败。";
+  }
+}
+
+async function request<T>(
+  path: string,
+  body?: unknown,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<T> {
+  const req = polling.createAbortable(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+  const onExternalAbort = () => req.controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) req.controller.abort();
+    else options.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  try {
+    const response = await fetch(apiPath("evaluation" + path), {
+      method: body === undefined ? "GET" : "POST",
+      headers: {
+        Authorization: "Bearer " + token.value.trim(),
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: req.signal,
+    });
+    const data = await response.json().catch(() => ({}));
+    const requestId =
+      (typeof data?.error?.request_id === "string" && data.error.request_id.trim()) ||
+      response.headers?.get?.("X-Request-ID") ||
+      undefined;
+    if (!response.ok) {
+      const message = formatErrorWithRequestId(
+        data.error?.message ?? data.detail ?? ("请求失败（" + response.status + "）"),
+        requestId,
+      );
+      if (response.status === 401) clearSession(message);
+      throw new EvaluationRequestError(message, {
+        status: response.status,
+        requestId,
+        code: typeof data?.error?.code === "string" ? data.error.code : undefined,
+      });
+    }
+    return data as T;
+  } catch (problem) {
+    if (problem instanceof EvaluationRequestError) throw problem;
+    if (req.timedOut()) {
+      throw new EvaluationRequestError("请求超时，请稍后重试。", { timedOut: true });
+    }
+    throw problem;
+  } finally {
+    req.cleanup();
+    options.signal?.removeEventListener("abort", onExternalAbort);
+  }
 }
 
 async function useRequest(action: () => Promise<void>) {
-  busy.value = true;
+  pendingRequests.value += 1;
   error.value = "";
-  try { await action(); }
-  catch (problem) { error.value = problem instanceof Error ? problem.message : "操作未完成。"; }
-  finally { busy.value = false; }
+  try {
+    await action();
+  } catch (problem) {
+    if (!polling.isDisposed() && !isAbortError(problem)) {
+      error.value = problem instanceof Error ? problem.message : "操作未完成。";
+    }
+  } finally {
+    pendingRequests.value = Math.max(0, pendingRequests.value - 1);
+  }
 }
 
-async function refresh() {
+async function refresh(options: { background?: boolean; force?: boolean } = {}) {
+  const background = options.background === true;
+  const force = options.force === true;
+  if (polling.isDisposed()) return;
+  if (background && (refreshInFlight || busy.value || !unlocked.value)) return;
+  if (!background && refreshInFlight && !force) return;
+  if (force) refreshController?.abort();
+
   const selected = suite.value;
-  const { runs } = await request<{ runs: Run[] }>("/runs?suite=" + selected);
-  if (suite.value !== selected) return;
-  history.value = runs;
-  if (current.value) {
-    const refreshed = runs.find(run => run.id === current.value?.id);
-    if (refreshed) {
-      const next = await request<Run>("/runs/" + refreshed.id);
-      if (current.value?.id !== refreshed.id || suite.value !== selected) return;
-      current.value = next;
-      const opened = detail.value;
-      if (opened && refreshed.cases.find(row => row.id === opened.id)?.status !== opened.status) {
-        const updated = await request<Detail>("/runs/" + refreshed.id + "/cases/" + opened.id);
-        if (current.value?.id === refreshed.id && detail.value === opened) {
-          detail.value = updated;
-          calibrated.value = score(updated) ?? undefined;
+  const seq = ++refreshVersion;
+  const controller = new AbortController();
+  refreshController = controller;
+  refreshInFlight = true;
+  try {
+    const { runs } = await request<{ runs: Run[] }>(
+      "/runs?suite=" + encodeURIComponent(selected),
+      undefined,
+      { signal: controller.signal },
+    );
+    if (polling.isDisposed() || refreshVersion !== seq || suite.value !== selected || !unlocked.value) return;
+    history.value = runs;
+    if (current.value) {
+      const targetRunId = current.value.id;
+      const refreshed = runs.find((run) => run.id === targetRunId);
+      if (refreshed) {
+        const next = await request<Run>(
+          "/runs/" + encodeURIComponent(targetRunId),
+          undefined,
+          { signal: controller.signal },
+        );
+        if (
+          polling.isDisposed() ||
+          refreshVersion !== seq ||
+          suite.value !== selected ||
+          current.value?.id !== targetRunId ||
+          !unlocked.value
+        ) {
+          return;
+        }
+        current.value = next;
+        const opened = detail.value;
+        const nextRow = opened ? next.cases.find((row) => row.id === opened.id) : undefined;
+        if (opened && nextRow) {
+          if (
+            nextRow.status !== opened.status ||
+            nextRow.score !== opened.score ||
+            nextRow.calibrated_score !== opened.calibrated_score
+          ) {
+            const updated = await request<Detail>(
+              "/runs/" + encodeURIComponent(targetRunId) + "/cases/" + encodeURIComponent(opened.id),
+              undefined,
+              { signal: controller.signal },
+            );
+            if (
+              polling.isDisposed() ||
+              refreshVersion !== seq ||
+              suite.value !== selected ||
+              current.value?.id !== targetRunId ||
+              detail.value?.id !== opened.id ||
+              !unlocked.value
+            ) {
+              return;
+            }
+            detail.value = updated;
+            const nextServerScore = score(updated) ?? undefined;
+            if (shouldSyncCalibratedDraft(calibrated.value, calibratedBaseline.value, calibrationReason.value)) {
+              calibrated.value = nextServerScore;
+            }
+            calibratedBaseline.value = nextServerScore;
+          } else if (
+            nextRow.can_rescore !== opened.can_rescore ||
+            nextRow.can_retry !== opened.can_retry
+          ) {
+            detail.value = syncDetailCapabilities(opened, nextRow);
+          }
         }
       }
+    }
+  } finally {
+    if (refreshController === controller) refreshController = undefined;
+    if (refreshVersion === seq) refreshInFlight = false;
+    if (!polling.isDisposed() && unlocked.value && !background) {
+      syncPolling();
     }
   }
 }
 
-async function loadCatalog(selected: Suite) {
+async function loadCatalog(selected: Suite, signal?: AbortSignal) {
   const data = await request<{
     cases: Case[]; manifest: Manifest; max_concurrent_cases?: number; available_suites?: Suite[];
-  }>("/cases?suite=" + selected);
+  }>("/cases?suite=" + encodeURIComponent(selected), undefined, { signal });
+  if (signal?.aborted || polling.isDisposed()) return;
   catalog.value = data.cases;
   manifest.value = data.manifest;
   maxConcurrentCases.value = data.max_concurrent_cases;
@@ -235,31 +502,64 @@ async function loadCatalog(selected: Suite) {
 }
 
 async function unlock() {
+  const version = ++suiteVersion;
+  catalogController?.abort();
+  const controller = new AbortController();
+  catalogController = controller;
   await useRequest(async () => {
-    await loadCatalog(suite.value);
-    sessionStorage.setItem(savedToken, token.value.trim());
-    unlocked.value = true;
-    await refresh();
+    try {
+      await loadCatalog(suite.value, controller.signal);
+      if (polling.isDisposed() || suiteVersion !== version) return;
+      try {
+        sessionStorage.setItem(savedToken, token.value.trim());
+      } catch {
+        // Ignore storage failures in restricted contexts.
+      }
+      unlocked.value = true;
+      await refresh({ force: true });
+    } finally {
+      if (catalogController === controller) catalogController = undefined;
+    }
   });
 }
 
 async function switchSuite(selected: Suite) {
-  if (selected === suite.value || busy.value) return;
-  await useRequest(async () => {
-    await loadCatalog(selected);
-    suite.value = selected;
-    runMode.value = "full";
-    chosen.value = new Set();
-    filter.value = "all";
-    search.value = "";
-    historyGroup.value = "all";
-    historySearch.value = "";
-    history.value = [];
-    current.value = undefined;
-    detail.value = undefined;
-    baselineId.value = "";
-    await refresh();
-  });
+  if (selected === suite.value || mutating.value || busy.value) return;
+  polling.clearPoll();
+  abortInFlightRequests();
+  const version = ++suiteVersion;
+  refreshVersion++;
+  runVersion++;
+  caseVersion++;
+  calibrationVersion++;
+  refreshInFlight = false;
+  pollRetryCount = 0;
+
+  const controller = new AbortController();
+  catalogController = controller;
+  switchingSuite.value = true;
+  try {
+    await useRequest(async () => {
+      await loadCatalog(selected, controller.signal);
+      if (polling.isDisposed() || suiteVersion !== version) return;
+      suite.value = selected;
+      runMode.value = "full";
+      chosen.value = new Set();
+      filter.value = "all";
+      search.value = "";
+      historyGroup.value = "all";
+      historySearch.value = "";
+      history.value = [];
+      current.value = undefined;
+      detail.value = undefined;
+      resetCalibrationDraft();
+      baselineId.value = "";
+      await refresh({ force: true });
+    });
+  } finally {
+    if (catalogController === controller) catalogController = undefined;
+    switchingSuite.value = false;
+  }
 }
 
 function choose(group: Group | "all") {
@@ -278,45 +578,147 @@ function openRun(run: Run) {
   baselineId.value = run.parent ?? "";
   tokenGroup.value = "all";
   detail.value = undefined;
+  resetCalibrationDraft();
   tab.value = "history";
 }
 async function selectRun(run: Run) {
+  if (mutating.value) return;
+  runController?.abort();
+  caseController?.abort();
+  refreshController?.abort();
+  const version = ++runVersion;
+  caseVersion++;
+  calibrationVersion++;
+  refreshVersion++;
+  refreshInFlight = false;
+  const targetSuite = suite.value;
   openRun(run);
+  const controller = new AbortController();
+  runController = controller;
   await useRequest(async () => {
-    const next = await request<Run>("/runs/" + run.id);
-    if (current.value?.id === run.id) current.value = next;
+    try {
+      const next = await request<Run>(
+        "/runs/" + encodeURIComponent(run.id),
+        undefined,
+        { signal: controller.signal },
+      );
+      if (
+        polling.isDisposed() ||
+        runVersion !== version ||
+        suite.value !== targetSuite ||
+        current.value?.id !== run.id
+      ) {
+        return;
+      }
+      current.value = next;
+      syncPolling();
+    } finally {
+      if (runController === controller) runController = undefined;
+    }
   });
 }
 async function openHistory() {
+  if (mutating.value) return;
   tab.value = "history";
-  await useRequest(refresh);
+  await useRequest(() => refresh({ force: true }));
 }
 async function start(path: string, body: unknown) {
-  await useRequest(async () => {
-    const { id } = await request<{ id: string }>(path, body);
-    openRun(await request<Run>("/runs/" + id));
-    await refresh();
-  });
+  if (mutating.value) return;
+  startingRun.value = true;
+  runController?.abort();
+  caseController?.abort();
+  const targetSuite = suite.value;
+  const version = ++runVersion;
+  caseVersion++;
+  calibrationVersion++;
+  try {
+    await useRequest(async () => {
+      const { id } = await request<{ id: string }>(path, body);
+      if (polling.isDisposed() || suite.value !== targetSuite || runVersion !== version) return;
+      const created = await request<Run>("/runs/" + encodeURIComponent(id));
+      if (polling.isDisposed() || suite.value !== targetSuite || runVersion !== version) return;
+      openRun(created);
+      await refresh({ force: true });
+    });
+  } finally {
+    startingRun.value = false;
+  }
 }
 async function openCase(id: string) {
   const run = current.value;
-  if (!run) return;
+  if (!run || mutating.value) return;
+  caseController?.abort();
+  const targetSuite = suite.value;
+  const targetRunId = run.id;
+  const version = ++caseVersion;
+  calibrationVersion++;
+  const controller = new AbortController();
+  caseController = controller;
   await useRequest(async () => {
-    const next = await request<Detail>("/runs/" + run.id + "/cases/" + id);
-    if (current.value?.id !== run.id) return;
-    detail.value = next;
-    calibrated.value = score(next) ?? undefined;
-    calibrationReason.value = "";
+    try {
+      const next = await request<Detail>(
+        "/runs/" + encodeURIComponent(targetRunId) + "/cases/" + encodeURIComponent(id),
+        undefined,
+        { signal: controller.signal },
+      );
+      if (
+        polling.isDisposed() ||
+        caseVersion !== version ||
+        suite.value !== targetSuite ||
+        current.value?.id !== targetRunId
+      ) {
+        return;
+      }
+      detail.value = next;
+      resetCalibrationDraft(next);
+    } finally {
+      if (caseController === controller) caseController = undefined;
+    }
   });
 }
 async function saveCalibration() {
-  if (!current.value || !detail.value || calibrated.value == null || !calibrationReason.value.trim()) return;
-  const path = "/runs/" + current.value.id + "/cases/" + detail.value.id;
-  await useRequest(async () => {
-    detail.value = await request<Detail>(path + "/calibration", { score: calibrated.value, reason: calibrationReason.value.trim() });
-    calibrationReason.value = "";
-    await refresh();
-  });
+  if (
+    !current.value ||
+    !detail.value ||
+    calibrated.value == null ||
+    !calibrationReason.value.trim() ||
+    mutating.value
+  ) {
+    return;
+  }
+  const targetSuite = suite.value;
+  const targetRunId = current.value.id;
+  const targetCaseId = detail.value.id;
+  const version = ++calibrationVersion;
+  calibrationController?.abort();
+  const controller = new AbortController();
+  calibrationController = controller;
+  savingCalibration.value = true;
+  const path = "/runs/" + encodeURIComponent(targetRunId) + "/cases/" + encodeURIComponent(targetCaseId);
+  try {
+    await useRequest(async () => {
+      const updated = await request<Detail>(
+        path + "/calibration",
+        { score: calibrated.value, reason: calibrationReason.value.trim() },
+        { signal: controller.signal },
+      );
+      if (
+        polling.isDisposed() ||
+        calibrationVersion !== version ||
+        suite.value !== targetSuite ||
+        current.value?.id !== targetRunId ||
+        detail.value?.id !== targetCaseId
+      ) {
+        return;
+      }
+      detail.value = updated;
+      resetCalibrationDraft(updated);
+      await refresh({ force: true });
+    });
+  } finally {
+    if (calibrationController === controller) calibrationController = undefined;
+    savingCalibration.value = false;
+  }
 }
 function usage(calls: Array<{ usage?: Record<string, number> }> = []) {
   const values = calls.flatMap(call => typeof call.usage?.total_tokens === "number" ? [call.usage.total_tokens] : []);
@@ -327,20 +729,21 @@ function usage(calls: Array<{ usage?: Record<string, number> }> = []) {
 
 onMounted(() => {
   if (token.value) void unlock();
-  timer = window.setInterval(() => {
-    if (unlocked.value && !busy.value && history.value.some(run => run.cases.some(row => active(row.status)))) {
-      void refresh().catch(problem => { error.value = problem instanceof Error ? problem.message : "进度同步失败。"; });
-    }
-  }, 2500);
 });
-onUnmounted(() => window.clearInterval(timer));
+onBeforeUnmount(() => {
+  polling.clearPoll();
+  abortInFlightRequests();
+});
 </script>
 
 <template>
   <div class="evaluation">
     <header class="top">
       <div class="identity"><FlaskConical :size="22" /><span>FiberScope</span><span class="separator"></span><span>评测工作台</span></div>
-      <RouterLink to="/"><ArrowLeft :size="15" /> 返回平台</RouterLink>
+      <div class="top-actions">
+        <button v-if="unlocked" type="button" class="top-logout" @click="logout"><LogOut :size="15" /> 退出 / 清除令牌</button>
+        <RouterLink to="/"><ArrowLeft :size="15" /> 返回平台</RouterLink>
+      </div>
     </header>
 
     <main class="workspace">
@@ -373,8 +776,8 @@ onUnmounted(() => window.clearInterval(timer));
             :disabled="busy" @click="switchSuite(item)">{{ suiteLabels[item] }}</button>
         </div>
         <div class="tabs" aria-label="评测视图">
-          <button :aria-pressed="tab === 'new'" @click="tab = 'new'"><Play :size="15" /> 新建评测</button>
-          <button :aria-pressed="tab === 'history'" @click="openHistory"><History :size="16" /> 评测历史 <span>{{ history.length }}</span></button>
+          <button :aria-pressed="tab === 'new'" :disabled="mutating" @click="tab = 'new'"><Play :size="15" /> 新建评测</button>
+          <button :aria-pressed="tab === 'history'" :disabled="busy || mutating" @click="openHistory"><History :size="16" /> 评测历史 <span>{{ history.length }}</span></button>
         </div>
 
         <div v-if="tab === 'new'" class="setup">
@@ -437,7 +840,7 @@ onUnmounted(() => window.clearInterval(timer));
               </select>
             </div>
             <p v-if="!filteredHistory.length" class="empty">{{ history.length ? "没有匹配的评测。" : "还没有评测记录。" }}</p>
-            <button v-for="run in filteredHistory" :key="run.id" :aria-pressed="current?.id === run.id" @click="selectRun(run)">
+            <button v-for="run in filteredHistory" :key="run.id" :aria-pressed="current?.id === run.id" :disabled="mutating" @click="selectRun(run)">
               <strong>{{ date(run.created_at) }}</strong>
               <small>{{ run.run_mode === 'first_round' ? '仅首轮' : '端到端' }} · {{ run.cases.length }} 题 · {{ stats(run).settled }}/{{ run.cases.length }} 完成 · {{ run.manifest.commit?.slice(0, 7) ?? "部署版" }}</small>
               <small>DeepSeek {{ tokenCount(run.deepseek_usage) }} Token{{ run.deepseek_usage.incomplete ? " · 记录不全" : "" }}</small>
@@ -447,8 +850,8 @@ onUnmounted(() => window.clearInterval(timer));
 
           <section v-if="current && progress" class="panel report">
             <div class="panel-title"><div><h2>{{ firstRound ? '仅首轮结果' : '本轮结果' }}</h2><p class="hint">{{ date(current.created_at) }} · {{ firstRound ? '规划' : '答题' }} {{ current.manifest.commit?.slice(0, 7) ?? "部署版" }}<template v-if="!firstRound && current.scoring_manifest?.commit !== current.manifest.commit && current.scoring_manifest"> · 评分 {{ current.scoring_manifest.commit?.slice(0, 7) ?? "部署版" }}</template></p></div>
-              <button v-if="current.cases.some(row => ['answer_failed', 'setup_failed', 'interrupted'].includes(row.status))"
-                class="secondary" :disabled="busy || progress.settled !== current.cases.length" @click="start('/runs/' + current.id + '/retry', {})">补跑失败题</button>
+              <button v-if="canRetryCurrent"
+                class="secondary" :disabled="busy || mutating || progress.settled !== current.cases.length" @click="start('/runs/' + current.id + '/retry', {})">补跑失败题</button>
             </div>
             <div class="summary">
               <div><small>已结束／计划</small><strong>{{ progress.settled }}/{{ current.cases.length }}</strong></div>
@@ -527,7 +930,7 @@ onUnmounted(() => window.clearInterval(timer));
               <table>
                 <thead><tr><th>题号</th><th>状态</th><th v-if="!firstRound">原始分</th><th v-if="!firstRound">校准</th><th v-if="!firstRound && baseline">分数变化</th><th>{{ firstRound ? '首轮耗时' : '答题耗时' }}</th><th v-if="!firstRound">评分耗时</th></tr></thead>
                 <tbody><tr v-for="row in current.cases" :key="row.id" :class="{ focused: row.id === detail?.id }">
-                  <td><button class="text-link" @click="openCase(row.id)">{{ row.id }}</button></td>
+                  <td><button class="text-link" :disabled="mutating" @click="openCase(row.id)">{{ row.id }}</button></td>
                   <td>{{ firstRound && row.status === 'answering' ? '首轮请求中' : firstRound && row.status === 'answer_failed' ? '首轮失败' : label[row.status] ?? row.status }}</td><td v-if="!firstRound">{{ display(row.score) }}</td><td v-if="!firstRound">{{ display(row.calibrated_score) }}</td>
                   <td v-if="!firstRound && baseline">{{ display(pairs.find(pair => pair.id === row.id)?.delta) }}</td>
                   <td>{{ seconds(row.duration_ms) }}</td><td v-if="!firstRound">{{ seconds(row.grading_duration_ms) }}</td>
@@ -538,7 +941,7 @@ onUnmounted(() => window.clearInterval(timer));
             <template v-if="detail">
               <article class="case-detail">
                 <div class="panel-title"><h2>{{ detail.id }} 逐题详情</h2>
-                  <button v-if="!firstRound && detail.answer?.answer" class="secondary" :disabled="busy || progress.settled !== current.cases.length"
+                  <button v-if="canRescoreDetail" class="secondary" :disabled="busy || mutating || progress.settled !== current.cases.length"
                     @click="start('/runs/' + current.id + '/rescore', { ids: [detail.id] })">只重跑评分</button>
                 </div>
                 <p>{{ detail.question }}</p>
@@ -607,10 +1010,13 @@ onUnmounted(() => window.clearInterval(timer));
 .evaluation button:disabled { cursor:default; opacity:.5; }
 .evaluation :focus-visible { outline:3px solid #218b80; outline-offset:3px; }
 .top { background:#153744; color:#f4fbfa; min-height:63px; padding:12px max(24px,calc((100% - 1280px)/2)); display:flex; align-items:center; justify-content:space-between; gap:12px; }
-.identity, .top a, .intro-label, .tabs button, .start { display:flex; align-items:center; gap:9px; }
+.identity, .top a, .top-actions, .top-logout, .intro-label, .tabs button, .start { display:flex; align-items:center; gap:9px; }
 .identity svg { color:#83dacb; }
 .identity { font-weight:700; }
 .separator { width:1px; height:18px; background:#66838b; margin:0 6px; }
+.top-actions { gap:14px; }
+.top-logout { background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.22); border-radius:6px; color:inherit; font-size:13px; padding:5px 10px; white-space:nowrap; }
+.top-logout:hover { background:rgba(255,255,255,.16); }
 .top a { color:inherit; text-decoration:none; font-size:13px; white-space:nowrap; }
 .workspace { max-width:1280px; margin:auto; padding:0 24px 48px; }
 .intro { display:flex; justify-content:space-between; align-items:flex-end; gap:20px; padding:38px 0 24px; }

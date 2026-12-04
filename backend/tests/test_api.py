@@ -212,3 +212,107 @@ def test_unexpected_error_has_request_id(settings):
     assert response.json()['error']['code'] == 'INTERNAL_ERROR'
     assert response.json()['error']['request_id'] == response.headers['X-Request-ID']
     assert 'private implementation detail' not in response.text
+
+
+@pytest.mark.parametrize('field', ['canonical_code', 'q', 'file_name'])
+def test_params_reject_nul_bytes_with_sanitized_validation_hints(field):
+    app = create_app(Settings(_env_file=None))
+    with TestClient(app) as client:
+        response = client.get('/api/v1/samples', params={field: 'secret\x00payload'})
+    assert response.status_code == 422
+    error = response.json()['error']
+    assert error['code'] == 'INVALID_QUERY'
+    assert error['request_id'] == response.headers['X-Request-ID']
+    assert 'secret' not in response.text and '\x00' not in response.text
+    assert field in error['message']
+    assert any(item.get('field') == field for item in error.get('details', []))
+
+
+def test_validation_error_exposes_sanitized_field_hints_without_echoing_input():
+    app = create_app(Settings(_env_file=None))
+    with TestClient(app) as client:
+        response = client.get('/api/v1/samples', params={'page': 0, 'evil_param': 'DROP TABLE'})
+    assert response.status_code == 422
+    error = response.json()['error']
+    assert error['code'] == 'INVALID_QUERY'
+    assert error['request_id'] == response.headers['X-Request-ID']
+    assert 'DROP TABLE' not in response.text
+    fields = {item.get('field') for item in error.get('details', [])}
+    assert {'page', 'evil_param'} <= fields
+
+
+def test_psycopg_data_error_maps_to_422_invalid_query():
+    app = create_app(Settings(_env_file=None))
+
+    @app.get('/test-only-data-error')
+    def bad_data():
+        raise psycopg.DataError('invalid input syntax for type integer: secret-detail')
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get('/test-only-data-error')
+    assert response.status_code == 422
+    error = response.json()['error']
+    assert error['code'] == 'INVALID_QUERY'
+    assert error['request_id'] == response.headers['X-Request-ID']
+    assert 'secret-detail' not in response.text
+
+
+def test_http_error_preserves_custom_and_standard_headers():
+    from fastapi import HTTPException
+
+    app = create_app(Settings(_env_file=None))
+
+    @app.get('/test-only-401')
+    def unauthorized():
+        raise HTTPException(401, '需要令牌', headers={'WWW-Authenticate': 'Bearer'})
+
+    @app.get('/test-only-429')
+    def rate_limited():
+        raise HTTPException(429, '请求过于频繁', headers={'Retry-After': '42'})
+
+    with TestClient(app) as client:
+        r405 = client.post('/api/v1/samples', json={})
+        assert r405.status_code == 405
+        assert 'GET' in r405.headers.get('allow', '')
+        assert r405.json()['error']['request_id'] == r405.headers['X-Request-ID']
+
+        r401 = client.get('/test-only-401')
+        assert r401.status_code == 401
+        assert r401.headers.get('www-authenticate') == 'Bearer'
+        assert r401.json()['error']['request_id'] == r401.headers['X-Request-ID']
+
+        r429 = client.get('/test-only-429')
+        assert r429.status_code == 429
+        assert r429.headers.get('retry-after') == '42'
+        assert r429.json()['error']['request_id'] == r429.headers['X-Request-ID']
+
+
+def test_database_and_unexpected_errors_log_request_id_and_stack(caplog):
+    import logging
+
+    app = create_app(Settings(_env_file=None))
+
+    @app.get('/test-only-db-error')
+    def db_down():
+        raise psycopg.OperationalError('db-internal-secret')
+
+    @app.get('/test-only-crash')
+    def boom():
+        raise RuntimeError('crash-internal-secret')
+
+    with caplog.at_level(logging.ERROR, logger='app.main'):
+        with TestClient(app, raise_server_exceptions=False) as client:
+            r503 = client.get('/test-only-db-error')
+            r500 = client.get('/test-only-crash')
+
+    assert r503.status_code == 503
+    assert 'db-internal-secret' not in r503.text
+    rid_503 = r503.json()['error']['request_id']
+    assert r500.status_code == 500
+    assert 'crash-internal-secret' not in r500.text
+    rid_500 = r500.json()['error']['request_id']
+
+    by_rid = {getattr(rec, 'request_id', None): rec for rec in caplog.records}
+    assert rid_503 in by_rid and by_rid[rid_503].exc_info is not None
+    assert rid_500 in by_rid and by_rid[rid_500].exc_info is not None
+    assert 'OperationalError' in caplog.text and 'RuntimeError' in caplog.text

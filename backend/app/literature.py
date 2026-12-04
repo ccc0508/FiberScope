@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -26,6 +27,8 @@ from .citation_reader import citation_regions
 from literature_rag.diagnostics import configuration_snapshot
 
 BACKEND = Path(__file__).resolve().parents[1]
+MAX_SAVE_ERRORS = 1000
+logger = logging.getLogger(__name__)
 
 
 class LiteratureSettings(BaseSettings):
@@ -127,7 +130,39 @@ class QuestionRunner:
         self.lock = Lock()
         self.slot = BoundedSemaphore(1)
         self.executor = None
-        self.save_errors = set()
+        self.save_errors: dict[str, None] = {}
+        self._active_processes = set()
+        self._closing = False
+
+    def _mark_save_error_locked(self, record_id: str) -> None:
+        self.save_errors.pop(record_id, None)
+        self.save_errors[record_id] = None
+        while len(self.save_errors) > MAX_SAVE_ERRORS:
+            self.save_errors.pop(next(iter(self.save_errors)))
+
+    def mark_save_error(self, record_id: str) -> None:
+        with self.lock:
+            self._mark_save_error_locked(record_id)
+
+    def has_save_error(self, record_id: str) -> bool:
+        with self.lock:
+            return record_id in self.save_errors
+
+    def _register_process(self, proc) -> None:
+        with self.lock:
+            if self._closing:
+                closing = True
+            else:
+                self._active_processes.add(proc)
+                closing = False
+        if closing:
+            from .agent_answer import terminate_process_tree
+            terminate_process_tree(proc)
+            raise HTTPException(503, '文献问答服务正在关闭。')
+
+    def _unregister_process(self, proc) -> None:
+        with self.lock:
+            self._active_processes.discard(proc)
 
     def ensure(self):
         if not self.config.enabled:
@@ -140,6 +175,7 @@ class QuestionRunner:
                 self.process_lock.acquire(timeout=0)
                 self.store.initialize()
                 self.store.recover()
+                self._closing = False
                 self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='literature-qa')
             except (sqlite3.Error, OSError, LockTimeout):
                 self.process_lock.release()
@@ -166,21 +202,27 @@ class QuestionRunner:
             self._perform(record_id, question, configuration, started)
 
     def _perform(self, record_id, question, configuration, started):
+        from .agent_answer import track_agent_processes
         try:
             try:
                 if self.config.supports_general_questions:
-                    result = run_answer(self.config, question)
+                    with track_agent_processes(self._register_process, self._unregister_process):
+                        result = run_answer(self.config, question)
                 else:
                     with step('qa.library_check'):
                         available_documents = documents(self.config)
                     if available_documents:
-                        result = run_answer(self.config, question)
+                        with track_agent_processes(self._register_process, self._unregister_process):
+                            result = run_answer(self.config, question)
                     else:
                         result = {'status': 'refused', 'answer': '文献库中暂无已完成导入的文献，请先补充文献。', 'citations': [],
                                   'latency_ms': 0, 'reason_code': 'empty_library', 'retrieved_evidence': [], 'claims': [], 'generation_calls': []}
                 from .qa_images import cache_answer_images
-                with step("qa.cache_images"):
-                    cache_answer_images(result,self.config.library_root,self.config.root)
+                try:
+                    with step("qa.cache_images"):
+                        cache_answer_images(result, self.config.library_root, self.config.root)
+                except Exception as error:
+                    logger.warning('Failed to cache answer images for record %s: %s', record_id, type(error).__name__)
                 result.setdefault('configuration', configuration)
                 result.setdefault("configuration", {}).update({"observability": configuration.get("observability")})
                 with step("qa.save_result", record_id=record_id):
@@ -190,15 +232,13 @@ class QuestionRunner:
                 with step('qa.save_failure', reason=reason, record_id=record_id):
                     self.store.fail(record_id, reason, error.status_code, int((perf_counter() - started) * 1000))
         except (sqlite3.Error, OSError):
-            with self.lock:
-                self.save_errors.add(record_id)
+            self.mark_save_error(record_id)
         except Exception:
             try:
                 with step('qa.save_failure', reason='worker_error', record_id=record_id):
                     self.store.fail(record_id, 'worker_error', 503, int((perf_counter() - started) * 1000))
             except (sqlite3.Error, OSError):
-                with self.lock:
-                    self.save_errors.add(record_id)
+                self.mark_save_error(record_id)
         finally:
             self.slot.release()
 
@@ -213,8 +253,11 @@ class QuestionRunner:
                 if existing['id'] in self.save_errors:
                     raise HTTPException(503, '回答保存失败，请重新提交问题。')
                 return existing
+            if self.executor is None:
+                raise HTTPException(503, '文献问答服务正在关闭。')
             if not self.slot.acquire(blocking=False):
                 raise HTTPException(429, '已有文献问答正在处理，请稍后再试。')
+            record = None
             try:
                 try:
                     configuration = configuration_snapshot(BACKEND / '.env.literature')
@@ -228,12 +271,24 @@ class QuestionRunner:
                 return record
             except Exception:
                 self.slot.release()
+                if record is not None:
+                    try:
+                        self.store.fail(record['id'], 'worker_error', 503, int((perf_counter() - started) * 1000))
+                    except (sqlite3.Error, OSError):
+                        self._mark_save_error_locked(record['id'])
                 raise
 
     def close(self):
-        if self.executor is not None:
-            self.executor.shutdown(wait=True)
+        from .agent_answer import terminate_process_tree
+        with self.lock:
+            self._closing = True
+            executor = self.executor
             self.executor = None
+            active = list(self._active_processes)
+        for proc in active:
+            terminate_process_tree(proc)
+        if executor is not None:
+            executor.shutdown(wait=True)
             self.process_lock.release()
 
 
@@ -265,7 +320,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         item = runner.database(runner.store.get, owner, record_id)
         if item is None:
             raise HTTPException(404, '没有找到这条问答记录。')
-        if record_id in runner.save_errors:
+        if runner.has_save_error(record_id):
             raise HTTPException(503, '回答保存失败，请重新提交问题。')
         return item
 
@@ -308,7 +363,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
             owner = runner.session(request, response)
         try:
             record = runner.submit(owner, body, started)
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError, RuntimeError):
             raise HTTPException(503, '问答保存失败，请稍后重试。') from None
         response.status_code = 202 if record['status'] == 'processing' else 200
         return record

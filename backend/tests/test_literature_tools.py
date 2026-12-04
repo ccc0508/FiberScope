@@ -524,3 +524,59 @@ def test_shared_search_preserves_structured_worker_failure(tmp_path, monkeypatch
         assert diagnostic["exceptions"][0]["frames"][-1]["function"] == "fail_assembly"
         assert diagnostic["exceptions"][1]["errno"] == 12
         assert "private" not in json.dumps(diagnostic)
+
+
+def test_tool_trace_store_enables_wal_index_and_closes_connections(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    store = ToolTraceStore(tmp_path / 'traces.db')
+    with store.connect() as conn:
+        mode = conn.execute('PRAGMA journal_mode').fetchone()[0]
+        busy = conn.execute('PRAGMA busy_timeout').fetchone()[0]
+        index = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_tool_calls_run_id'"
+        ).fetchone()
+    assert mode.lower() == 'wal'
+    assert busy == 30000
+    assert index is not None
+    # Deterministic close: using the exited connection raises ProgrammingError.
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute('SELECT 1')
+
+    # Verify read-only SQLite helpers also close connections deterministically.
+    from literature_rag.application.paper_directory import load_paper_directory
+    from app.qa_images import backup_answer_images
+
+    meta = tmp_path / 'metadata.sqlite3'
+    with closing(sqlite3.connect(meta)) as db:
+        db.executescript('CREATE TABLE documents(id TEXT, filename TEXT, file_hash TEXT); CREATE TABLE chunks(document_id TEXT);')
+    assert load_paper_directory(tmp_path) == []
+    meta.unlink()
+
+    hist_db = tmp_path / 'hist.sqlite3'
+    with closing(sqlite3.connect(hist_db)) as db:
+        db.execute('CREATE TABLE questions(result_json TEXT)')
+    assert backup_answer_images(hist_db, tmp_path, tmp_path / 'img-backup') == 0
+    hist_db.unlink()
+
+
+def test_followup_tool_output_recovers_multiline_actions_and_bom_fence():
+    from literature_rag.application.followup_tool_output import workflow_tool_output
+
+    multiline_action = (
+        '\ufeff```json\n'
+        '{"actions": [{"task_id": "sample", "name": "query_experiment_data", '
+        '"arguments": {"reason": "fetch", "sql": "SELECT 1\nFROM fiber.v_blend_analysis"}}]}\n'
+        '  ```'
+    )
+    actions, issue = workflow_tool_output(multiline_action, native=False)
+    assert issue is None
+    assert len(actions) == 1
+    assert actions[0]['name'] == 'query_experiment_data'
+    assert 'FROM fiber.v_blend_analysis' in actions[0]['arguments']['sql']
+
+    # Native call accompanied by prose stays accepted, while mixed channel JSON is rejected.
+    assert workflow_tool_output('先查本地数据。', native=True) == ([], None)
+    _, mixed_issue = workflow_tool_output(multiline_action, native=True)
+    assert mixed_issue is not None

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from secrets import compare_digest
 from threading import Event, Lock, Thread
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Literal
 from uuid import uuid4
 
@@ -19,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
-from .agent_answer import run_agent_answer
+from .agent_answer import run_agent_answer, track_agent_processes
 from .evaluation_catalog import (
     GROUPS, ROOT, Suite, cases, database_snapshot, fingerprint, holdout_cases, read_json, runtime_manifest, runtime_matches,
 )
@@ -28,6 +29,7 @@ from .literature import LiteratureSettings
 from literature_rag.application.tools import encode
 
 ACTIVE = {"queued", "answering", "scoring"}
+RETRYABLE_STATUSES = {"answer_failed", "interrupted", "setup_failed"}
 MAX_CONCURRENT_CASES = 7
 logger = logging.getLogger(__name__)
 
@@ -53,11 +55,102 @@ def deepseek_usage(answer):
             continue
         usage = call.get("usage") or {}
         tokens = usage.get("total_tokens")
+        if tokens is None:
+            prompt = usage.get("prompt_tokens")
+            if prompt is None:
+                prompt = usage.get("input_tokens")
+            completion = usage.get("completion_tokens")
+            if completion is None:
+                completion = usage.get("output_tokens")
+            if type(prompt) is int and prompt >= 0 and type(completion) is int and completion >= 0:
+                tokens = prompt + completion
         if type(tokens) is not int or tokens < 0:
             incomplete = True
         else:
             total += tokens
     return total, incomplete
+
+
+def parse_answer(raw):
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def answer_complete(answer, *, first_round=False):
+    data = parse_answer(answer)
+    if not data or data.get("status") != "completed":
+        return False
+    if first_round:
+        return True
+    text = data.get("answer")
+    return isinstance(text, str) and bool(text.strip())
+
+
+def row_answer_complete(row, *, first_round=False):
+    if "answer" in row.keys():
+        return answer_complete(row["answer"], first_round=first_round)
+    if row["answer_status"] != "completed":
+        return False
+    if first_round:
+        return True
+    text = row["answer_text"]
+    return isinstance(text, str) and bool(text.strip())
+
+
+def row_can_retry(row, *, first_round=False):
+    return row["status"] in RETRYABLE_STATUSES and not row_answer_complete(row, first_round=first_round)
+
+
+def row_can_rescore(row, *, first_round=False):
+    return not first_round and row_answer_complete(row, first_round=False)
+
+
+def _terminate_process_tree(proc):
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 class Selection(BaseModel):
@@ -86,15 +179,32 @@ class EvaluationQueue:
         self.snapshot_lock = Lock()
         self.wake = Event()
         self.stop = Event()
+        self._proc_lock = Lock()
+        self._active_procs = set()
+        self._pending_interrupts_lock = Lock()
+        self._pending_interrupts = {}
 
     @contextmanager
-    def db(self):
-        conn = sqlite3.connect(self.path, timeout=10)
+    def db(self, *, immediate=False):
+        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None if immediate else "")
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
-            with conn:
-                yield conn
+            conn.execute("PRAGMA busy_timeout=10000")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                else:
+                    if conn.in_transaction:
+                        conn.execute("COMMIT")
+            else:
+                with conn:
+                    yield conn
         finally:
             conn.close()
 
@@ -151,16 +261,83 @@ class EvaluationQueue:
         self.thread.start()
 
     def close(self):
-        self.stop.set()
+        with self._proc_lock:
+            self.stop.set()
+            procs = list(self._active_procs)
         self.wake.set()
+        for proc in procs:
+            _terminate_process_tree(proc)
         if hasattr(self, "thread"):
-            self.thread.join(timeout=1)
+            self.thread.join(timeout=5)
+        with self._proc_lock:
+            remaining = list(self._active_procs)
+        for proc in remaining:
+            _terminate_process_tree(proc)
+
+    def _register_proc(self, proc):
+        with self._proc_lock:
+            if self.stop.is_set():
+                _terminate_process_tree(proc)
+                raise RuntimeError("Evaluation queue is stopping")
+            self._active_procs.add(proc)
+
+    def _unregister_proc(self, proc):
+        with self._proc_lock:
+            self._active_procs.discard(proc)
+
+    def run_subprocess(self, args, *, cwd=None, env=None, input_text=None, timeout=None, check=False):
+        kwargs = dict(
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        with self._proc_lock:
+            if self.stop.is_set():
+                raise RuntimeError("Evaluation queue is stopping")
+            proc = subprocess.Popen(args, **kwargs)
+            self._active_procs.add(proc)
+        try:
+            try:
+                stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(proc)
+                try:
+                    proc.communicate(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                raise
+            except BaseException:
+                _terminate_process_tree(proc)
+                try:
+                    proc.communicate(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                raise
+            completed = subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+            if check and completed.returncode != 0:
+                raise subprocess.CalledProcessError(completed.returncode, args, output=stdout, stderr=stderr)
+            return completed
+        finally:
+            if proc.poll() is None:
+                _terminate_process_tree(proc)
+            self._unregister_proc(proc)
 
     def create(self, selected, *, suite="regression", run_mode="full", parent=None, copied=None, snapshot=None):
         batch = uuid4().hex
         manifest = runtime_manifest(self.config)
         manifest["cases_hash"] = fingerprint(selected)
-        with self.db() as db:
+        with self.db(immediate=True) as db:
             db.execute("INSERT INTO batches(id,created_at,parent,manifest,snapshot,suite,run_mode) VALUES(?,?,?,?,?,?,?)",
                        (batch, now(), parent, encode(manifest), snapshot, suite, run_mode))
             db.executemany(
@@ -177,7 +354,8 @@ class EvaluationQueue:
         fields = "e.*" if full else """e.id, e.status, e.error, e.run_id, e.duration_ms,
             COALESCE(e.grading_duration_ms, json_extract(e.grade, '$.duration_ms')) AS grading_duration_ms,
             json_extract(e.spec, '$.group') AS group_name, json_extract(e.spec, '$.category') AS category,
-            json_extract(e.grade, '$.score') AS original_score, json_extract(e.grade, '$.metrics') AS metrics_json"""
+            json_extract(e.grade, '$.score') AS original_score, json_extract(e.grade, '$.metrics') AS metrics_json,
+            json_extract(e.answer, '$.status') AS answer_status, json_extract(e.answer, '$.answer') AS answer_text"""
         return db.execute(f"""SELECT {fields}, c.score AS calibrated_score FROM evaluations e
             LEFT JOIN calibrations c ON c.rowid=(SELECT max(rowid) FROM calibrations
                 WHERE batch=e.batch AND id=e.id) WHERE e.batch=? AND (? IS NULL OR e.id=?)
@@ -189,7 +367,7 @@ class EvaluationQueue:
             raise HTTPException(404, "评测批次不存在。")
         return row
 
-    def summary(self, row):
+    def summary(self, row, *, first_round=False, batch_active=False):
         if "spec" in row.keys():
             spec = json.loads(row["spec"])
             grade = json.loads(row["grade"]) if row["grade"] else {}
@@ -199,7 +377,9 @@ class EvaluationQueue:
         return dict(id=row["id"], group=spec["group"], category=spec["category"],
                     status=row["status"], error=row["error"], duration_ms=row["duration_ms"], run_id=row["run_id"],
                     grading_duration_ms=row["grading_duration_ms"] if row["grading_duration_ms"] is not None else grade.get("duration_ms"),
-                    score=grade.get("score"), calibrated_score=row["calibrated_score"], metrics=grade.get("metrics", {}))
+                    score=grade.get("score"), calibrated_score=row["calibrated_score"], metrics=grade.get("metrics", {}),
+                    can_retry=(not batch_active) and row_can_retry(row, first_round=first_round),
+                    can_rescore=(not batch_active) and row_can_rescore(row, first_round=first_round))
 
     def telemetry(self, db, batch, key=None):
         missing = db.execute("""SELECT id, spec, answer FROM evaluations WHERE batch=? AND answer IS NOT NULL
@@ -238,12 +418,16 @@ class EvaluationQueue:
         manifest = json.loads(origin["manifest"])
         scoring_manifest = json.loads(run["manifest"])
         manifest["cases_hash"] = scoring_manifest.get("cases_hash")
-        cases = [self.summary(row) for row in rows]
+        first_round = run["run_mode"] == "first_round"
+        batch_active = any(row["status"] in ACTIVE for row in rows)
+        case_summaries = [self.summary(row, first_round=first_round, batch_active=batch_active) for row in rows]
         return dict(id=run["id"], created_at=run["created_at"], parent=run["parent"], suite=run["suite"], run_mode=run["run_mode"],
                     manifest=manifest, scoring_manifest=scoring_manifest,
                     database_fingerprint=snapshot.get("fingerprint"),
                     deepseek_usage=dict(total_tokens=usage["total_tokens"], incomplete=bool(usage["incomplete"])),
-                    cases=cases, telemetry=breakdown(cases, telemetry) if include_metrics else None)
+                    can_retry=(not batch_active) and any(item["can_retry"] for item in case_summaries),
+                    can_rescore=(not batch_active) and any(item["can_rescore"] for item in case_summaries),
+                    cases=case_summaries, telemetry=breakdown(case_summaries, telemetry) if include_metrics else None)
 
     def detail_case(self, batch, key):
         with self.db() as db:
@@ -251,45 +435,126 @@ class EvaluationQueue:
             row = next(iter(self.case_rows(db, batch, full=True, key=key)), None)
             if row is None:
                 raise HTTPException(404, "本轮未运行该题。")
+            batch_active = db.execute(
+                "SELECT 1 FROM evaluations WHERE batch=? AND status IN ('queued','answering','scoring') LIMIT 1",
+                (batch,),
+            ).fetchone() is not None
             reviews = db.execute("SELECT timestamp,score,reason FROM calibrations WHERE batch=? AND id=? ORDER BY rowid",
                                  (batch, key)).fetchall()
             telemetry = self.telemetry(db, batch, key).get(key)
         spec = json.loads(row["spec"])
         snapshot = json.loads(run["snapshot"]) if run["snapshot"] else {}
         private = run["suite"] == "holdout"
+        first_round = run["run_mode"] == "first_round"
         candidate = None if private or spec["reference"].get("intent_requirements") else next(
             (case for case in cases() if case["id"] == key), None)
-        return dict(**self.summary(row), question=spec["question"], reference={} if private else planning_reference(spec, candidate),
+        return dict(**self.summary(row, first_round=first_round, batch_active=batch_active),
+                    question=spec["question"], reference={} if private else planning_reference(spec, candidate),
                     reference_results=[] if private else snapshot.get("references", {}).get(key, []),
                     answer=json.loads(row["answer"]) if row["answer"] else None,
                     grade=json.loads(row["grade"]) if row["grade"] else None, calibrations=[dict(x) for x in reviews],
                     telemetry=telemetry)
 
-    def rerun(self, batch, mode, ids=None):
+    def rerun(self, batch, mode, ids=None, *, require_jev=None):
         with self.db() as db:
             parent = self.batch(db, batch)
             rows = self.case_rows(db, batch, full=True)
         if any(row["status"] in ACTIVE for row in rows):
             raise HTTPException(409, "本轮还在执行。")
+        first_round = parent["run_mode"] == "first_round"
         if mode == "rescore":
-            if parent["run_mode"] == "first_round":
+            if first_round:
                 raise HTTPException(422, "仅首轮评测无终稿评分可重跑。")
-            rows = [row for row in rows if row["answer"] and json.loads(row["answer"])["status"] == "completed"
-                    and (ids is None or row["id"] in ids)]
+            if ids is not None:
+                if isinstance(ids, (list, tuple)):
+                    keys = set(ids)
+                    if len(keys) != len(ids):
+                        raise HTTPException(422, "题目编号重复。")
+                else:
+                    keys = set(ids)
+                by_id = {row["id"]: row for row in rows}
+                if not keys or not keys <= by_id.keys():
+                    raise HTTPException(422, "题目编号不存在于该批次中。")
+                selected_rows = [row for row in rows if row["id"] in keys]
+                if any(not answer_complete(row["answer"], first_round=False) for row in selected_rows):
+                    raise HTTPException(422, "所选题目包含尚未完成作答的记录，无法只重跑评分。")
+                rows = selected_rows
+            else:
+                rows = [row for row in rows if answer_complete(row["answer"], first_round=False)]
         else:
-            rows = [row for row in rows if row["status"] in {"answer_failed", "interrupted", "setup_failed"}
-                    and (not row["answer"] or json.loads(row["answer"])["status"] != "completed")]
+            if first_round and (parent["suite"] != "regression" or self.config.agent_architecture != "single"):
+                raise HTTPException(422, "仅首轮评测适用于单 Agent 的开发回归题。")
+            rows = [row for row in rows if row_can_retry(row, first_round=first_round)]
         if not rows:
             raise HTTPException(422, "没有符合条件的题目。")
-        return self.create([json.loads(row["spec"]) for row in rows], suite=parent["suite"], run_mode=parent["run_mode"], parent=batch,
+        selected = [json.loads(row["spec"]) for row in rows]
+        if self.config.agent_architecture != "single" and any(case["group"] == "intent" for case in selected):
+            raise HTTPException(422, "意图与工具边界题需要使用单 Agent 架构。")
+        if require_jev is not None and not first_round:
+            require_jev()
+        return self.create(selected, suite=parent["suite"], run_mode=parent["run_mode"], parent=batch,
                            copied={row["id"]: row for row in rows} if mode == "rescore" else None,
                            snapshot=parent["snapshot"] if mode == "rescore" else None)
 
     def update(self, row, **values):
         assignments = ", ".join(field + "=?" for field in values)
-        with self.db() as db:
+        with self.db(immediate=True) as db:
             db.execute(f"UPDATE evaluations SET {assignments} WHERE batch=? AND id=?",
                        (*values.values(), row["batch"], row["id"]))
+
+    def claim_cases(self, limit):
+        if limit <= 0 or self.stop.is_set():
+            return []
+        with self.db(immediate=True) as db:
+            rows = db.execute("""SELECT e.*, b.manifest, b.snapshot, b.run_mode FROM evaluations e
+                JOIN batches b ON b.id=e.batch WHERE e.status='queued'
+                ORDER BY b.created_at, e.position LIMIT ?""", (limit,)).fetchall()
+            claimed = []
+            for row in rows:
+                next_status = "scoring" if row["answer"] else "answering"
+                updated = db.execute(
+                    "UPDATE evaluations SET status=? WHERE batch=? AND id=? AND status='queued'",
+                    (next_status, row["batch"], row["id"]),
+                )
+                if updated.rowcount == 1:
+                    claimed.append(dict(row, status=next_status))
+            return claimed
+
+    def _release_unstarted(self, rows):
+        if not rows:
+            return
+        try:
+            with self.db(immediate=True) as db:
+                for row in rows:
+                    db.execute(
+                        "UPDATE evaluations SET status='queued' WHERE batch=? AND id=? AND status=?",
+                        (row["batch"], row["id"], row["status"]),
+                    )
+        except sqlite3.OperationalError as error:
+            logger.error("Failed to release unstarted evaluation cases: %s", error)
+
+    def _mark_interrupted(self, row, error_text):
+        for attempt in range(5):
+            try:
+                self.update(row, status="interrupted", error=error_text)
+                return True
+            except sqlite3.OperationalError:
+                if attempt < 4:
+                    sleep(0.1 * (attempt + 1))
+        with self._pending_interrupts_lock:
+            self._pending_interrupts[(row["batch"], row["id"])] = (row, error_text)
+        return False
+
+    def _flush_pending_interrupts(self):
+        with self._pending_interrupts_lock:
+            pending = list(self._pending_interrupts.items())
+        for key, (row, error_text) in pending:
+            try:
+                self.update(row, status="interrupted", error=error_text)
+            except sqlite3.OperationalError:
+                break
+            with self._pending_interrupts_lock:
+                self._pending_interrupts.pop(key, None)
 
     def work(self):
         while not self.stop.is_set():
@@ -302,31 +567,52 @@ class EvaluationQueue:
             return
         running = {}
         try:
-            with self.db() as db:
-                db.execute("UPDATE evaluations SET status='interrupted', error='工作进程重启，请按需补跑。' "
-                           "WHERE status IN ('answering','scoring')")
+            with self.db(immediate=True) as db:
+                stuck = db.execute(
+                    "SELECT batch, id, status, answer FROM evaluations WHERE status IN ('answering','scoring')"
+                ).fetchall()
+                for item in stuck:
+                    if item["status"] == "scoring" and answer_complete(item["answer"], first_round=False):
+                        message = "评分期间工作进程重启，可只重跑评分。"
+                    else:
+                        message = "工作进程重启，请按需补跑。"
+                    db.execute(
+                        "UPDATE evaluations SET status='interrupted', error=? WHERE batch=? AND id=? AND status=?",
+                        (message, item["batch"], item["id"], item["status"]),
+                    )
             while not self.stop.is_set():
                 self.wake.clear()
+                self._flush_pending_interrupts()
                 running = {key: work for key, work in running.items() if not work[1].is_set()}
-                if len(running) < MAX_CONCURRENT_CASES:
-                    with self.db() as db:
-                        rows = db.execute("""SELECT e.*, b.manifest, b.snapshot, b.run_mode FROM evaluations e
-                            JOIN batches b ON b.id=e.batch WHERE e.status='queued'
-                            ORDER BY b.created_at,e.position LIMIT ?""", (MAX_CONCURRENT_CASES,)).fetchall()
-                    for row in rows:
-                        if self.stop.is_set() or len(running) == MAX_CONCURRENT_CASES:
+                slots = MAX_CONCURRENT_CASES - len(running)
+                if slots > 0:
+                    try:
+                        claimed = self.claim_cases(slots)
+                    except sqlite3.OperationalError as error:
+                        logger.error("Evaluation queue claim failed: %s", error)
+                        claimed = []
+                    for index, row in enumerate(claimed):
+                        if self.stop.is_set() or len(running) >= MAX_CONCURRENT_CASES:
+                            self._release_unstarted(claimed[index:])
                             break
                         key = (row["batch"], row["id"])
-                        if key not in running:
-                            done = Event()
-                            thread = Thread(target=self.run_work_item, args=(row, done),
-                                            daemon=True, name="evaluation-case")
+                        if key in running:
+                            continue
+                        done = Event()
+                        thread = Thread(target=self.run_work_item, args=(row, done),
+                                        daemon=True, name="evaluation-case")
+                        try:
                             thread.start()
-                            running[key] = (thread, done)
+                        except RuntimeError as error:
+                            logger.error("Failed to start evaluation worker for %s/%s: %s", row["batch"], row["id"], error)
+                            self._release_unstarted(claimed[index:])
+                            break
+                        running[key] = (thread, done)
                 self.wake.wait(2)
         finally:
             for thread, _ in running.values():
-                thread.join()
+                thread.join(timeout=3)
+            self._flush_pending_interrupts()
             self.lock.release()
 
     def run_work_item(self, row, done):
@@ -334,7 +620,7 @@ class EvaluationQueue:
             self.run_case(row)
         except Exception as error:
             logger.error("Evaluation case %s/%s failed: %s", row["batch"], row["id"], type(error).__name__)
-            self.update(row, status="interrupted", error=type(error).__name__)
+            self._mark_interrupted(row, type(error).__name__)
         finally:
             done.set()
             self.wake.set()
@@ -348,7 +634,7 @@ class EvaluationQueue:
                 selected = [json.loads(item["spec"]) for item in
                             db.execute("SELECT spec FROM evaluations WHERE batch=? ORDER BY position", (batch,))]
             snapshot = self.snapshot(selected)
-            with self.db() as db:
+            with self.db(immediate=True) as db:
                 db.execute("UPDATE batches SET snapshot=? WHERE id=?", (encode(snapshot), batch))
             return snapshot
 
@@ -380,7 +666,7 @@ class EvaluationQueue:
             self.update(row, status="answering", run_id=run_id)
             start = perf_counter()
             try:
-                with self.trace(run_id, row["id"]):
+                with self.trace(run_id, row["id"]), track_agent_processes(self._register_proc, self._unregister_proc):
                     options = {"first_round_only": True} if first_round else {}
                     record = self.answer(config, spec["prompt"], run_id=run_id, **options)
                 result = dict(record["agent_run"], evidence=record["agent_evidence"],
@@ -394,7 +680,7 @@ class EvaluationQueue:
                 result.update(case_id=spec["id"], end_to_end_ms=round((perf_counter() - start) * 1000))
                 if uses_database:
                     result["database_verified"] = False
-                complete = result["status"] == "completed" and (first_round or bool(result["answer"].strip()))
+                complete = answer_complete(result, first_round=first_round)
                 # The first-round report measures the model request, excluding startup and trace flush.
                 model_calls = result.get("model_calls", [])
                 duration = (model_calls[0].get("duration_ms") if model_calls else None) if first_round else result["end_to_end_ms"]
@@ -406,9 +692,15 @@ class EvaluationQueue:
                             error=None if complete else (result.get("stop_reason") or "Agent 未完成"))
                 if first_round or not complete:
                     return
+                if self.stop.is_set():
+                    self.update(row, status="interrupted", error="评分期间工作进程重启，可只重跑评分。")
+                    return
             except Exception as error:
-                self.update(row, status="answer_failed", error=type(error).__name__,
-                            duration_ms=None if first_round else round((perf_counter() - start) * 1000))
+                if self.stop.is_set():
+                    self.update(row, status="interrupted", error="工作进程重启，请按需补跑。")
+                else:
+                    self.update(row, status="answer_failed", error=type(error).__name__,
+                                duration_ms=None if first_round else round((perf_counter() - start) * 1000))
                 return
         self.update(row, status="scoring")
         grading_started = None
@@ -430,8 +722,11 @@ class EvaluationQueue:
                 scored["duration_ms"] = grading_duration
                 self.update(row, status="scored", grade=encode(scored), error=None, grading_duration_ms=grading_duration)
         except Exception as error:
-            self.update(row, status="score_failed", error=type(error).__name__,
-                        grading_duration_ms=round((perf_counter() - grading_started) * 1000) if grading_started is not None else None)
+            if self.stop.is_set():
+                self.update(row, status="interrupted", error="评分期间工作进程重启，可只重跑评分。")
+            else:
+                self.update(row, status="score_failed", error=type(error).__name__,
+                            grading_duration_ms=round((perf_counter() - grading_started) * 1000) if grading_started is not None else None)
 
     @staticmethod
     @contextmanager
@@ -442,10 +737,10 @@ class EvaluationQueue:
 
     def grade(self, spec, result, references):
         packet = {"case": spec, "result": result, "library": str(self.config.library_root), "references": references}
-        completed = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/evaluation_web_grade.py")],
-                                   cwd=ROOT, input=encode(packet), capture_output=True, text=True,
-                                   encoding="utf-8", timeout=620, check=True,
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        completed = self.run_subprocess(
+            [sys.executable, "-X", "utf8", str(ROOT / "scripts/evaluation_web_grade.py")],
+            cwd=ROOT, input_text=encode(packet), timeout=620, check=True,
+        )
         return json.loads(completed.stdout)
 
 
@@ -474,7 +769,12 @@ def router(config=None, admin_token=None):
             raise HTTPException(404, "评测工作台未启用。")
         authorization = request.headers.get("Authorization", "")
         if not compare_digest(authorization.encode(), ("Bearer " + admin_token).encode()):
-            raise HTTPException(401, "请输入评测工作台访问令牌。")
+            raise HTTPException(401, "请输入评测工作台访问令牌。", headers={"WWW-Authenticate": "Bearer"})
+
+    def require_jev_key():
+        judge_key = os.environ.get("QA_JEV_API_KEY", dotenv_values(ROOT / "backend/.env.jev").get("QA_JEV_API_KEY", ""))
+        if not (judge_key or "").strip():
+            raise HTTPException(503, "服务端尚未配置 Jev 评分密钥。")
 
     @asynccontextmanager
     async def lifespan(_):
@@ -501,9 +801,7 @@ def router(config=None, admin_token=None):
             if selection.suite != "regression" or config.agent_architecture != "single":
                 raise HTTPException(422, "仅首轮评测适用于单 Agent 的开发回归题。")
         else:
-            judge_key = os.environ.get("QA_JEV_API_KEY", dotenv_values(ROOT / "backend/.env.jev").get("QA_JEV_API_KEY", ""))
-            if not (judge_key or "").strip():
-                raise HTTPException(503, "服务端尚未配置 Jev 评分密钥。")
+            require_jev_key()
         pool = catalog_cases(selection.suite)
         keys = set(selection.ids)
         if len(keys) != len(selection.ids) or not keys <= {case["id"] for case in pool}:
@@ -531,15 +829,15 @@ def router(config=None, admin_token=None):
 
     @routes.post("/runs/{batch}/retry", status_code=202)
     def retry(batch: str):
-        return {"id": queue.rerun(batch, "retry")}
+        return {"id": queue.rerun(batch, "retry", require_jev=require_jev_key)}
 
     @routes.post("/runs/{batch}/rescore", status_code=202)
     def rescore(batch: str, selection: Selection):
-        return {"id": queue.rerun(batch, "rescore", set(selection.ids))}
+        return {"id": queue.rerun(batch, "rescore", selection.ids, require_jev=require_jev_key)}
 
     @routes.post("/runs/{batch}/cases/{key}/calibration")
     def calibrate(batch: str, key: str, body: Calibration):
-        with queue.db() as db:
+        with queue.db(immediate=True) as db:
             row = db.execute("SELECT status FROM evaluations WHERE batch=? AND id=?", (batch, key)).fetchone()
             if not row or row["status"] != "scored":
                 raise HTTPException(422, "评分完成后才可校准。")

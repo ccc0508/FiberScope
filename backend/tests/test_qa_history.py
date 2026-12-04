@@ -281,3 +281,17 @@ def test_configuration_and_usage_are_allowlisted_and_backup_restores(configured,
     lines = [json.loads(line) for line in exported.read_text(encoding='utf-8').splitlines()]
     assert len(lines) == 1 and lines[0]['schema_version'] == 1
     assert 'owner_id' not in exported.read_text(encoding='utf-8') and token not in exported.read_text(encoding='utf-8')
+
+
+def test_qa_tracing_history_context_closes_sqlite_connection(tmp_path, monkeypatch):
+    from app import qa_tracing
+
+    store = HistoryStore(tmp_path / 'qa_history.sqlite3')
+    store.initialize()
+    owner, _ = store.session(None)
+    record = store.create(owner, str(uuid4()), '追踪连接释放', {'observability': {'trace_id': 'a' * 32}})
+    monkeypatch.setattr(literature, 'LiteratureSettings', lambda: SimpleNamespace(root=tmp_path))
+    ctx = qa_tracing.history_context('/api/v1/literature/history/' + record['id'])
+    assert ctx == {'trace_id': 'a' * 32}
+    # On Windows, unlinking the SQLite database fails with PermissionError if the read-only handle leaked.
+    store.path.unlink()

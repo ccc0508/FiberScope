@@ -1,5 +1,6 @@
 """Read-only literature tools and durable per-call provenance. No agent policy."""
 import base64
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, UTC
 from hashlib import sha256
@@ -190,13 +191,22 @@ class ToolTraceStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
+            db.execute('PRAGMA journal_mode=WAL')
             db.execute('CREATE TABLE IF NOT EXISTS tool_calls '
                 '(id TEXT PRIMARY KEY, run_id TEXT, status TEXT, record TEXT)')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_tool_calls_run_id ON tool_calls(run_id)')
             from .evidence_ledger import create_schema
             create_schema(db)
 
+    @contextmanager
     def connect(self):
-        return sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=30)
+        try:
+            db.execute('PRAGMA busy_timeout=30000')
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def save(self, record):
         with self.connect() as db:

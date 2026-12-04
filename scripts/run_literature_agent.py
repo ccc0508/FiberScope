@@ -217,17 +217,126 @@ def execute_parallel_searches(executions, run_id, timeout, *, execute, trace_sto
         yield result
 
 
+def _kill_child_tree(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except OSError:
+        return
+    if os.name == 'nt':
+        try:
+            subprocess.run(
+                ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                capture_output=True,
+                timeout=10,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+
+
+def _install_termination_handlers(proc):
+    previous = {}
+
+    def handle_signal(signum, _frame):
+        _kill_child_tree(proc)
+        raise SystemExit(128 + signum)
+
+    for sig_name in ('SIGTERM', 'SIGINT'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                previous[sig] = signal.getsignal(sig)
+                signal.signal(sig, handle_signal)
+            except (OSError, ValueError):
+                pass
+    return previous
+
+
+def _restore_signal_handlers(previous):
+    for sig, handler in previous.items():
+        try:
+            signal.signal(sig, handler)
+        except (OSError, ValueError):
+            pass
+
+
+def _set_linux_pdeathsig(parent_pid=None, sig=signal.SIGTERM):
+    """Ask Linux to signal this child if its parent dies (even on SIGKILL)."""
+    if not sys.platform.startswith('linux'):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL('libc.so.6', use_errno=True)
+        PR_SET_PDEATHSIG = 1
+        libc.prctl(PR_SET_PDEATHSIG, sig)
+        if parent_pid is not None and os.getppid() != parent_pid:
+            os.kill(os.getpid(), sig)
+        return True
+    except Exception:
+        return False
+
+
+def _install_child_death_guard(parent_pid=None):
+    if os.name == 'nt':
+        return
+    sig = getattr(signal, 'SIGTERM', None)
+    if sig is not None:
+        def handle_child_term(signum, _frame):
+            if hasattr(os, 'getpgrp') and hasattr(os, 'killpg'):
+                try:
+                    pgrp = os.getpgrp()
+                    if pgrp == os.getpid():
+                        os.killpg(pgrp, signal.SIGKILL)
+                except (OSError, ProcessLookupError):
+                    pass
+            raise SystemExit(128 + signum)
+
+        try:
+            signal.signal(sig, handle_child_term)
+        except (OSError, ValueError):
+            pass
+    _set_linux_pdeathsig(parent_pid, sig or signal.SIGTERM)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--question',required=True);p.add_argument('--library',type=Path,required=True)
+    question_group=p.add_mutually_exclusive_group(required=True)
+    question_group.add_argument('--question')
+    question_group.add_argument('--question-stdin',action='store_true',
+                                help='Read a JSON object {"question": "..."} from stdin.')
+    p.add_argument('--library',type=Path,required=True)
     p.add_argument('--seconds',type=float,default=None);p.add_argument('--max-tools',type=int,default=None)
     p.add_argument('--max-model-calls',type=int,default=None);p.add_argument('--run-id',default=None)
     p.add_argument('--child',action='store_true',help=argparse.SUPPRESS)
+    p.add_argument('--parent-pid',type=int,default=None,help=argparse.SUPPRESS)
     p.add_argument('--prompt-file',type=Path,help='Evaluation only: frozen PROMPT and REVIEW_PROMPT JSON; does not change website defaults')
     p.add_argument('--architecture',choices=['single','specialists'],default='single')
     p.add_argument('--first-round-only',action='store_true',help='Record the first JSON decision and stop before dispatch.')
     p.add_argument('--no-task-feedback',action='store_true',help='Specialists only: limit each selected role to one invocation for comparison.')
     a=p.parse_args();run_id=a.run_id or str(uuid4())
+    if a.question_stdin:
+        try:
+            stdin_payload=json.loads(sys.stdin.read())
+        except ValueError as error:
+            p.error(f'invalid JSON on stdin: {error}')
+        if not isinstance(stdin_payload,dict) or not isinstance(stdin_payload.get('question'),str):
+            p.error('--question-stdin requires a JSON object with a string "question" field')
+        question=stdin_payload['question']
+    else:
+        question=a.question
     if a.first_round_only and (a.architecture!='single' or a.prompt_file):
         p.error('--first-round-only requires the single-agent workflow')
     if a.no_task_feedback and a.architecture!='specialists':p.error('--no-task-feedback requires --architecture specialists')
@@ -241,37 +350,56 @@ def main():
     if not a.child:
         if out.exists():raise ValueError('Run already exists; inspect it, do not replay paid requests')
         out.mkdir(parents=True)
-        args=[sys.executable,'-X','utf8',__file__,'--child','--run-id',run_id,'--question',a.question,
+        args=[sys.executable,'-I','-X','utf8',__file__,'--child','--parent-pid',str(os.getpid()),
+            '--run-id',run_id,'--question-stdin',
             '--library',str(a.library.resolve()),'--seconds',str(a.seconds),'--max-tools',str(a.max_tools),
             '--max-model-calls',str(a.max_model_calls)]
         args.extend(['--architecture',a.architecture])
         if a.first_round_only:args.append('--first-round-only')
         if a.no_task_feedback:args.append('--no-task-feedback')
         if a.prompt_file:args.extend(['--prompt-file',str(a.prompt_file.resolve())])
-        proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+        child_input=json.dumps({'question':question},ensure_ascii=False).encode('utf-8')
+        proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
             start_new_session=os.name!='nt',
             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        previous_handlers=_install_termination_handlers(proc)
         try:
-            stdout,stderr=proc.communicate(timeout=a.seconds+5)
-            (out/'worker.stdout.log').write_bytes(stdout)
-            (out/'worker.stderr.log').write_bytes(stderr)
-            if proc.returncode:
+            try:
+                stdout,stderr=proc.communicate(input=child_input,timeout=a.seconds+5)
+                (out/'worker.stdout.log').write_bytes(stdout)
+                (out/'worker.stderr.log').write_bytes(stderr)
+                if proc.returncode:
+                    state=json.loads(state_path.read_text('utf-8')) if state_path.exists() else dict(run_id=run_id,answer='')
+                    state.update(status='failed',stop_reason='worker_process_failed',worker_returncode=proc.returncode,
+                                 diagnostic_file='worker.stderr.log',previous_stop_reason=state.get('stop_reason'))
+                    save_state(state_path,state)
+                    raise RuntimeError('Agent worker failed; inspect worker.stderr.log and state-errors.log')
+            except subprocess.TimeoutExpired:
+                # Kill the process tree, including any outstanding tool worker.
+                _kill_child_tree(proc)
+                try:
+                    stdout,stderr=proc.communicate(timeout=10)
+                except (subprocess.TimeoutExpired,OSError):
+                    stdout,stderr=b'',b''
+                (out/'worker.stdout.log').write_bytes(stdout)
+                (out/'worker.stderr.log').write_bytes(stderr)
                 state=json.loads(state_path.read_text('utf-8')) if state_path.exists() else dict(run_id=run_id,answer='')
-                state.update(status='failed',stop_reason='worker_process_failed',worker_returncode=proc.returncode,
-                             diagnostic_file='worker.stderr.log',previous_stop_reason=state.get('stop_reason'))
+                state.update(status='partial' if state.get('answer') else 'failed',stop_reason='hard_deadline')
                 save_state(state_path,state)
-                raise RuntimeError('Agent worker failed; inspect worker.stderr.log and state-errors.log')
-        except subprocess.TimeoutExpired:
-            # Kill the process tree on Windows, including any outstanding tool worker.
-            if os.name=='nt':subprocess.run(['taskkill','/PID',str(proc.pid),'/T','/F'],capture_output=True)
-            else:os.killpg(proc.pid,signal.SIGKILL)
-            stdout,stderr=proc.communicate()
-            (out/'worker.stdout.log').write_bytes(stdout)
-            (out/'worker.stderr.log').write_bytes(stderr)
-            state=json.loads(state_path.read_text('utf-8')) if state_path.exists() else dict(run_id=run_id,answer='')
-            state.update(status='partial' if state.get('answer') else 'failed',stop_reason='hard_deadline')
-            save_state(state_path,state)
+            except BaseException:
+                if proc.poll() is None:
+                    _kill_child_tree(proc)
+                try:
+                    proc.communicate(timeout=5)
+                except (subprocess.TimeoutExpired,OSError):
+                    pass
+                raise
+        finally:
+            _restore_signal_handlers(previous_handlers)
+            if proc.poll() is None:
+                _kill_child_tree(proc)
         print(json.dumps(dict(run_id=run_id,state_file=str(state_path)),ensure_ascii=False));return
+    _install_child_death_guard(a.parent_pid)
     settings=Settings(_env_file=ROOT/'backend/.env.literature')
     from literature_rag.observability import LangfuseTrace
     telemetry=LangfuseTrace.configured(ROOT, settings.llm_model)
@@ -336,7 +464,7 @@ def main():
                            evidence_supplement_enabled=False,
                            parallel_search_executor=parallel_search if unified else None))
         run_options = {'first_round_only': True} if a.first_round_only else {}
-        result=loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,**options).run(a.question,run_id,**run_options)
+        result=loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,**options).run(question,run_id,**run_options)
         checkpoint(result)
     finally:
         telemetry.close()

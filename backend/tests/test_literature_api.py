@@ -269,3 +269,88 @@ def test_post_cors_and_errors_keep_request_id(monkeypatch):
         response = client.post('/api/v1/literature/ask', json={'question':' '})
         assert response.status_code == 422
         assert response.json()['error']['request_id'] == response.headers['X-Request-ID']
+
+
+def test_cache_answer_images_failure_does_not_overwrite_valid_answer(configured, monkeypatch):
+    from app import qa_images
+    from literature_rag.domain.errors import InfrastructureError
+
+    body = {
+        'status': 'answered', 'answer': '有效回答 [1]',
+        'citations': [{'ref': '[1]', 'document_id': 'doc1', 'page_start': 1, 'excerpt': 'orig'}],
+        'latency_ms': 12,
+    }
+    monkeypatch.setattr(literature, 'run_answer', lambda *a: dict(body))
+    monkeypatch.setattr(qa_images, 'cache_answer_images', lambda *a: (_ for _ in ()).throw(InfrastructureError('broken cache')))
+    client = client_for(configured)
+    record = finished(client, client.post('/api/v1/literature/ask', json={'question': '图片缓存异常测试？'}).json()['id'])
+    assert record['status'] == 'answered'
+    assert record['result']['answer'] == '有效回答 [1]'
+
+
+def test_submit_executor_failure_marks_record_failed_and_releases_slot(configured, monkeypatch):
+    runner = literature.QuestionRunner(configured)
+    runner.ensure()
+    try:
+        owner, _ = runner.store.session(None)
+        monkeypatch.setattr(runner.executor, 'submit', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('pool closed')))
+        body = literature.Question(question='调度失败测试问题')
+        with pytest.raises(RuntimeError, match='pool closed'):
+            runner.submit(owner, body, time.perf_counter())
+        saved = runner.store.by_key(owner, str(body.request_id))
+        assert saved is not None
+        assert saved['status'] == 'failed'
+        assert saved['reason_code'] == 'worker_error'
+        assert runner.slot.acquire(blocking=False)
+        runner.slot.release()
+    finally:
+        runner.close()
+
+
+def test_save_errors_is_bounded_and_lock_protected(configured):
+    runner = literature.QuestionRunner(configured)
+    total = literature.MAX_SAVE_ERRORS + 25
+    for idx in range(total):
+        runner.mark_save_error(f'rec-{idx}')
+    assert len(runner.save_errors) == literature.MAX_SAVE_ERRORS
+    assert not runner.has_save_error('rec-0')
+    assert runner.has_save_error(f'rec-{total - 1}')
+
+
+def test_question_runner_close_terminates_active_agent_subprocess(configured, monkeypatch):
+    import sys
+    from app import agent_answer
+
+    started = Event()
+    real_popen = subprocess.Popen
+    spawned = []
+
+    def sleeping_popen(args, **kwargs):
+        if not any('run_literature_agent.py' in str(part) for part in args):
+            return real_popen(args, **kwargs)
+        proc = real_popen(
+            [sys.executable, '-c', 'import time; time.sleep(30)'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+            start_new_session=kwargs.get('start_new_session', False),
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        spawned.append(proc)
+        started.set()
+        return proc
+
+    config = configured.model_copy(update={'engine': 'agent', 'timeout_seconds': 90})
+    monkeypatch.setattr(agent_answer.subprocess, 'Popen', sleeping_popen)
+    runner = literature.QuestionRunner(config)
+    runner.ensure()
+    owner, _ = runner.store.session(None)
+    runner.submit(owner, literature.Question(question='关闭终止子进程测试'), time.perf_counter())
+    assert started.wait(5)
+    t0 = time.monotonic()
+    runner.close()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5
+    assert spawned and spawned[0].poll() is not None

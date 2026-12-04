@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 import json
+import logging
 from math import ceil, isfinite
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 from threading import BoundedSemaphore, Lock
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -19,11 +22,17 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from filelock import FileLock, Timeout as LockTimeout
 
+from .agent_answer import _reap_process, terminate_process_tree
 from .qa_history import HistoryStore, now
 from .extraction_review import ReviewStoreMixin, initialize_reviews, review_summary
 
 BACKEND = Path(__file__).resolve().parents[1]
 MAX_PDF_BYTES = 12 * 1024 * 1024
+MAX_SAVE_ERRORS = 1000
+MAX_CONCURRENT_PAGE_RENDERS = 2
+FINISH_RETRY_DELAYS = (0.05, 0.1, 0.2)
+logger = logging.getLogger(__name__)
+_WORKER_TRACKER: ContextVar = ContextVar('extraction_worker_tracker', default=None)
 ERROR_MESSAGES = {
     'invalid_pdf': 'PDF无法解析或已加密，请提供可复制文字的PDF。',
     'invalid_page': '所选页码无效，或PDF超过200页。',
@@ -104,8 +113,21 @@ class ExtractionStore(ReviewStoreMixin, HistoryStore):
 
     def finish(self, record_id, state, reason, snapshot, latency):
         with self.connection() as conn:
-            conn.execute('UPDATE extraction_tasks SET status=?,reason_code=?,snapshot_json=?,completed_at=?,latency_ms=? WHERE id=?',
-                         (state, reason, json.dumps(snapshot, ensure_ascii=False), now(), latency, record_id))
+            conn.execute(
+                "UPDATE extraction_tasks SET status=?,reason_code=?,snapshot_json=?,completed_at=?,latency_ms=? "
+                "WHERE id=? AND status='processing'",
+                (state, reason, json.dumps(snapshot, ensure_ascii=False), now(), latency, record_id),
+            )
+
+    def has_other_pdf_reference(self, record_id, pdf_sha256):
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM extraction_tasks WHERE id != ? "
+                "AND json_extract(source_json, '$.pdf_sha256') = ? "
+                "AND NOT (status = 'failed' AND reason_code = 'invalid_pdf') LIMIT 1",
+                (record_id, pdf_sha256),
+            ).fetchone()
+            return row is not None
 
     @staticmethod
     def public(row, detail=True):
@@ -124,21 +146,29 @@ class ExtractionStore(ReviewStoreMixin, HistoryStore):
 
     def get(self, owner, record_id):
         with self.connection() as conn:
+            conn.execute('BEGIN')
             row = conn.execute('SELECT * FROM extraction_tasks WHERE id=?', (record_id,)).fetchone()
             if row is None:
                 return None
-            result = self.public(row)
-            result['can_review'] = True
-            if result['status'] == 'processing':
-                try:
-                    progress = self.path.parent / 'jobs' / record_id / 'progress.json'
-                    if progress.is_file():
-                        result['progress'] = json.loads(progress.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    pass
-            result['reviews'] = self.reviews(record_id)
-            result['review_summary'] = review_summary(result,result['reviews'])
-            return result
+            reviews = {
+                r['record_id']: json.loads(r['review_json'])
+                for r in conn.execute(
+                    'SELECT record_id,review_json FROM extraction_reviews WHERE task_id=?',
+                    (record_id,),
+                )
+            }
+        result = self.public(row)
+        result['can_review'] = True
+        if result['status'] == 'processing':
+            try:
+                progress = self.path.parent / 'jobs' / record_id / 'progress.json'
+                if progress.is_file():
+                    result['progress'] = json.loads(progress.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                pass
+        result['reviews'] = reviews
+        result['review_summary'] = review_summary(result, reviews)
+        return result
 
     def list(self, owner, page, page_size, q=''):
         with self.connection() as conn:
@@ -146,10 +176,20 @@ class ExtractionStore(ReviewStoreMixin, HistoryStore):
             where="(instr(lower(json_extract(source_json,'$.filename')),lower(?))>0 OR instr(lower(json_extract(source_json,'$.table')),lower(?))>0)"
             values=(q,q)
             total = conn.execute('SELECT count(*) FROM extraction_tasks WHERE '+where,values).fetchone()[0]
-            rows = conn.execute('SELECT * FROM extraction_tasks WHERE '+where+' ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?',
-                                (*values, page_size, (page - 1) * page_size)).fetchall()
+            rows = conn.execute(
+                'SELECT id,status,created_at,completed_at,latency_ms,reason_code,source_json '
+                'FROM extraction_tasks WHERE ' + where + ' ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?',
+                (*values, page_size, (page - 1) * page_size),
+            ).fetchall()
             return {'data': [self.public(r, False) for r in rows], 'pagination': {
                 'page': page, 'page_size': page_size, 'total': total, 'total_pages': ceil(total / page_size)}}
+
+
+def _sanitize_filename(filename: str) -> str:
+    cleaned = filename.replace('\\', '/').split('/')[-1].strip()
+    if not cleaned or cleaned in ('.', '..'):
+        return 'document.pdf'
+    return cleaned
 
 
 def run_worker(config, path, source, artifact):
@@ -159,15 +199,52 @@ def run_worker(config, path, source, artifact):
             'page': source['page'], 'table': source['table'], 'crop': source['crop'],
             'mode': mode, 'budget_seconds': timeout - 10}
     try:
-        result = subprocess.run([sys.executable, '-I', '-X', 'utf8', str(BACKEND / 'extraction_worker.py')],
-            input=json.dumps(body), text=True, encoding='utf-8', capture_output=True,
-            timeout=timeout,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        return json.loads(result.stdout) if result.returncode == 0 else {'ok': False, 'reason': 'worker_error'}
+        proc = subprocess.Popen(
+            [sys.executable, '-I', '-X', 'utf8', str(BACKEND / 'extraction_worker.py')],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+            start_new_session=os.name != 'nt',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except OSError:
+        return {'ok': False, 'reason': 'worker_error'}
+    tracker = _WORKER_TRACKER.get()
+    registered = False
+    try:
+        if tracker is not None:
+            if not tracker[0](proc):
+                terminate_process_tree(proc)
+                _reap_process(proc)
+                return {'ok': False, 'reason': 'service_restarted'}
+            registered = True
+        stdout, _ = proc.communicate(input=json.dumps(body), timeout=timeout)
+        return json.loads(stdout) if proc.returncode == 0 else {'ok': False, 'reason': 'worker_error'}
     except subprocess.TimeoutExpired:
+        terminate_process_tree(proc)
+        _reap_process(proc)
         return {'ok': False, 'reason': 'timeout'}
     except (OSError, ValueError):
+        terminate_process_tree(proc)
+        _reap_process(proc)
         return {'ok': False, 'reason': 'worker_error'}
+    finally:
+        if registered and tracker is not None:
+            tracker[1](proc)
+        if proc.poll() is None:
+            terminate_process_tree(proc)
+            _reap_process(proc)
+
+
+def render_page_worker(pdf: Path, page_no: int, image: Path):
+    return subprocess.run(
+        [sys.executable, '-I', str(BACKEND / 'extraction_page_worker.py'), str(pdf), str(page_no), str(image)],
+        capture_output=True,
+        timeout=20,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
 
 
 class ExtractionRunner:
@@ -178,7 +255,66 @@ class ExtractionRunner:
         self.process_lock = FileLock(str(self.root / '.process.lock'), thread_local=False)
         self.lock, self.slot = Lock(), BoundedSemaphore(1)
         self.executor = None
-        self.save_errors = set()
+        self.save_errors: dict[str, None] = {}
+        self._active_processes = set()
+        self._closing = False
+        self._page_render_semaphore = BoundedSemaphore(MAX_CONCURRENT_PAGE_RENDERS)
+        self._page_locks_guard = Lock()
+        self._page_locks: dict[tuple[str, int], list] = {}
+
+    def _mark_save_error_locked(self, record_id: str) -> None:
+        self.save_errors.pop(record_id, None)
+        self.save_errors[record_id] = None
+        while len(self.save_errors) > MAX_SAVE_ERRORS:
+            self.save_errors.pop(next(iter(self.save_errors)))
+
+    def mark_save_error(self, record_id: str) -> None:
+        with self.lock:
+            self._mark_save_error_locked(record_id)
+
+    def has_save_error(self, record_id: str) -> bool:
+        with self.lock:
+            return record_id in self.save_errors
+
+    def _register_process(self, proc) -> bool:
+        with self.lock:
+            if self._closing:
+                return False
+            self._active_processes.add(proc)
+            return True
+
+    def _unregister_process(self, proc) -> None:
+        with self.lock:
+            self._active_processes.discard(proc)
+
+    @contextmanager
+    def _track_worker_processes(self):
+        token = _WORKER_TRACKER.set((self._register_process, self._unregister_process))
+        try:
+            yield
+        finally:
+            _WORKER_TRACKER.reset(token)
+
+    @contextmanager
+    def page_render_lock(self, key: tuple[str, int]):
+        with self._page_locks_guard:
+            entry = self._page_locks.get(key)
+            if entry is None:
+                lock = Lock()
+                self._page_locks[key] = [lock, 1]
+            else:
+                lock = entry[0]
+                entry[1] += 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._page_locks_guard:
+                entry = self._page_locks.get(key)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        self._page_locks.pop(key, None)
 
     def ensure(self):
         if not self.config.enabled:
@@ -191,6 +327,7 @@ class ExtractionRunner:
                 self.process_lock.acquire(timeout=0)
                 self.store.initialize()
                 self.store.recover()
+                self._closing = False
                 self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='literature-extraction')
             except (sqlite3.Error, OSError, LockTimeout):
                 self.process_lock.release()
@@ -212,60 +349,135 @@ class ExtractionRunner:
                 path='/api/v1/literature/extractions', max_age=180 * 86400)
         return owner
 
-    def perform(self, record_id, pdf, source, artifact, started):
-        try:
-            outcome = run_worker(self.config, pdf, source, artifact)
-            snapshot = self.store.artifacts(artifact)
-            success = outcome.get('ok') is True and 'result' in snapshot and 'evidence' in snapshot
-            if success and snapshot['evidence']['pdf_sha256'] != source['pdf_sha256']:
-                outcome = {'ok': False, 'reason': 'source_changed'}
-                success = False
-            reason = None if success else outcome.get('reason', 'worker_error')
-            self.store.finish(record_id, 'completed' if success else 'failed', reason, snapshot,
-                              int((perf_counter() - started) * 1000))
-        except Exception:
+    def _finish_with_retry(self, record_id, state, reason, snapshot, latency) -> bool:
+        delays = (*FINISH_RETRY_DELAYS, None)
+        for delay in delays:
             try:
-                self.store.finish(record_id, 'failed', 'worker_error', {}, int((perf_counter() - started) * 1000))
+                self.store.finish(record_id, state, reason, snapshot, latency)
+                return True
+            except sqlite3.OperationalError:
+                if delay is None:
+                    self.mark_save_error(record_id)
+                    return False
+                sleep(delay)
             except (sqlite3.Error, OSError):
-                with self.lock:
-                    self.save_errors.add(record_id)
+                self.mark_save_error(record_id)
+                return False
+        return False
+
+    def _cleanup_invalid_pdf(self, record_id, pdf: Path, pdf_sha256: str | None) -> None:
+        if not pdf_sha256:
+            return
+        with self.lock:
+            try:
+                if not self.store.has_other_pdf_reference(record_id, pdf_sha256):
+                    pdf.unlink(missing_ok=True)
+            except (sqlite3.Error, OSError) as error:
+                logger.warning('Failed to clean up invalid PDF for record %s: %s', record_id, type(error).__name__)
+
+    def perform(self, record_id, pdf, source, artifact, started):
+        final_state = 'failed'
+        reason = 'worker_error'
+        snapshot = {}
+        try:
+            try:
+                with self._track_worker_processes():
+                    outcome = run_worker(self.config, pdf, source, artifact)
+                snapshot = self.store.artifacts(artifact)
+                success = outcome.get('ok') is True and 'result' in snapshot and 'evidence' in snapshot
+                if success and snapshot['evidence']['pdf_sha256'] != source['pdf_sha256']:
+                    outcome = {'ok': False, 'reason': 'source_changed'}
+                    success = False
+                if success:
+                    final_state = 'completed'
+                    reason = None
+                else:
+                    with self.lock:
+                        closing = self._closing
+                    if closing and outcome.get('reason') in ('worker_error', 'service_restarted'):
+                        final_state = 'interrupted'
+                        reason = 'service_restarted'
+                    else:
+                        final_state = 'failed'
+                        reason = outcome.get('reason', 'worker_error')
+            except Exception:
+                try:
+                    snapshot = self.store.artifacts(artifact)
+                except Exception:
+                    snapshot = {}
+                final_state = 'failed'
+                reason = 'worker_error'
+
+            saved = self._finish_with_retry(
+                record_id, final_state, reason, snapshot, int((perf_counter() - started) * 1000)
+            )
+            if saved and final_state == 'failed' and reason == 'invalid_pdf':
+                self._cleanup_invalid_pdf(record_id, pdf, source.get('pdf_sha256'))
         finally:
             self.slot.release()
 
-    def submit(self, owner, key, source, content, started):
-        fingerprint = sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
-        with self.lock:
-            existing = self.store.by_key(owner, key)
-            if existing:
-                if existing['fingerprint'] != fingerprint:
-                    raise HTTPException(409, '同一提交编号不能用于不同文件或提取参数。')
-                return existing['id']
-            if not self.slot.acquire(blocking=False):
-                raise HTTPException(429, '已有文献提取正在处理，请稍后提交。')
-            record_id = None
-            try:
-                pdf = self.root / 'pdfs' / (source['pdf_sha256'] + '.pdf')
-                pdf.parent.mkdir(exist_ok=True)
-                if not pdf.exists():
-                    # Hash-addressed names cannot contain uploaded path components.
-                    temp = pdf.with_suffix('.tmp')
-                    temp.write_bytes(content)
-                    temp.replace(pdf)
-                record_id = self.store.create(owner, key, fingerprint, source)
-                artifact = self.root / 'jobs' / record_id
-                artifact.mkdir(parents=True)
-                self.executor.submit(self.perform, record_id, pdf, source, artifact, started)
-                return record_id
-            except Exception:
+    def submit(self, owner, key, source, content, started, *, slot_acquired=False):
+        held = slot_acquired
+        try:
+            fingerprint = sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+            with self.lock:
+                existing = self.store.by_key(owner, key)
+                if existing:
+                    if held:
+                        self.slot.release()
+                        held = False
+                    if existing['fingerprint'] != fingerprint:
+                        raise HTTPException(409, '同一提交编号不能用于不同文件或提取参数。')
+                    return existing['id']
+                if not held:
+                    if not self.slot.acquire(blocking=False):
+                        raise HTTPException(429, '已有文献提取正在处理，请稍后提交。')
+                    held = True
+                if self.executor is None:
+                    raise HTTPException(503, '文献提取服务正在关闭。')
+                record_id = None
+                temp = None
+                try:
+                    pdf = self.root / 'pdfs' / (source['pdf_sha256'] + '.pdf')
+                    pdf.parent.mkdir(exist_ok=True)
+                    if not pdf.exists():
+                        # Hash-addressed names cannot contain uploaded path components.
+                        temp = pdf.with_suffix('.tmp')
+                        temp.write_bytes(content)
+                        temp.replace(pdf)
+                        temp = None
+                    record_id = self.store.create(owner, key, fingerprint, source)
+                    artifact = self.root / 'jobs' / record_id
+                    artifact.mkdir(parents=True)
+                    self.executor.submit(self.perform, record_id, pdf, source, artifact, started)
+                    held = False
+                    return record_id
+                except Exception:
+                    if temp is not None:
+                        try:
+                            temp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    if record_id:
+                        try:
+                            self.store.finish(record_id, 'failed', 'worker_error', {}, int((perf_counter() - started) * 1000))
+                        except (sqlite3.Error, OSError):
+                            self._mark_save_error_locked(record_id)
+                    raise
+        finally:
+            if held:
                 self.slot.release()
-                if record_id:
-                    self.store.finish(record_id, 'failed', 'worker_error', {}, int((perf_counter() - started) * 1000))
-                raise
 
     def close(self):
-        if self.executor is not None:
-            self.executor.shutdown(wait=True)
+        with self.lock:
+            self._closing = True
+            executor = self.executor
             self.executor = None
+            active = list(self._active_processes)
+        for proc in active:
+            terminate_process_tree(proc)
+        if executor is not None:
+            executor.shutdown(wait=True)
             self.process_lock.release()
 
 
@@ -285,7 +497,7 @@ def router(config, check_origin):
         result = runner.database(runner.store.get, owner, record_id)
         if result is None:
             raise HTTPException(404, '没有找到这条提取记录。')
-        if record_id in runner.save_errors:
+        if runner.has_save_error(record_id):
             raise HTTPException(503, '提取结果保存失败，请重新提交。')
         return result
 
@@ -314,22 +526,44 @@ def router(config, check_origin):
                     raise ValueError
             except ValueError:
                 raise HTTPException(422, '表格区域必须为x0,top,x1,bottom四个有效坐标。') from None
-        runner.ensure()
-        content = bytearray()
-        async for chunk in request.stream():
-            content.extend(chunk)
-            if len(content) > MAX_PDF_BYTES:
-                raise HTTPException(413, 'PDF不能超过12MB。')
-        if not content.startswith(b'%PDF-'):
-            raise HTTPException(422, '提交内容不是PDF。')
         owner = runner.session(request, response)
-        source = {'filename': filename.replace('\\', '/').split('/')[-1],
-                  'pdf_sha256': sha256(content).hexdigest(), 'page': page,
-                  'table': table.strip() if table else '全文自动', 'crop': bounds, 'mode': mode}
+        existing = runner.database(runner.store.by_key, owner, str(request_id))
+        slot_held = False
+        if existing is None:
+            if not runner.slot.acquire(blocking=False):
+                raise HTTPException(429, '已有文献提取正在处理，请稍后提交。')
+            slot_held = True
+        content = bytearray()
         try:
-            record_id = runner.database(runner.submit, owner, str(request_id), source, bytes(content), started)
-        except HTTPException:
-            raise
+            content_length = request.headers.get('content-length')
+            if content_length is not None:
+                try:
+                    if int(content_length) > MAX_PDF_BYTES:
+                        raise HTTPException(413, 'PDF不能超过12MB。')
+                except ValueError:
+                    pass
+            async for chunk in request.stream():
+                content.extend(chunk)
+                if len(content) > MAX_PDF_BYTES:
+                    raise HTTPException(413, 'PDF不能超过12MB。')
+            if not content.startswith(b'%PDF-'):
+                raise HTTPException(422, '提交内容不是PDF。')
+            source = {'filename': _sanitize_filename(filename),
+                      'pdf_sha256': sha256(content).hexdigest(), 'page': page,
+                      'table': table.strip() if table else '全文自动', 'crop': bounds, 'mode': mode}
+            try:
+                record_id = runner.submit(owner, str(request_id), source, content, started, slot_acquired=slot_held)
+                slot_held = False
+            except (sqlite3.Error, OSError):
+                slot_held = False
+                raise HTTPException(503, '提取记录读取或保存失败。') from None
+            except BaseException:
+                slot_held = False
+                raise
+        finally:
+            content.clear()
+            if slot_held:
+                runner.slot.release()
         result = detail(owner, record_id)
         response.status_code = 202 if result['status'] == 'processing' else 200
         return result
@@ -382,14 +616,21 @@ def router(config, check_origin):
             raise HTTPException(422,'原文页码超出范围。')
         image=runner.root/'jobs'/str(record_id)/f'page-{page_no}.png'
         if not image.exists():
-            pdf=runner.root/'pdfs'/(source['pdf_sha256']+'.pdf')
-            try:
-                result=subprocess.run([sys.executable,'-I',str(BACKEND/'extraction_page_worker.py'),str(pdf),str(page_no),str(image)],
-                    capture_output=True,timeout=20,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-                if result.returncode or not image.exists():
-                    raise HTTPException(422,'该页无法预览，请查看完整PDF。')
-            except (OSError,subprocess.TimeoutExpired):
-                raise HTTPException(503,'原文预览暂时不可用。') from None
+            with runner.page_render_lock((str(record_id), page_no)):
+                if not image.exists():
+                    pdf=runner.root/'pdfs'/(source['pdf_sha256']+'.pdf')
+                    if not pdf.is_file():
+                        raise HTTPException(422,'该页无法预览，请查看完整PDF。')
+                    if not runner._page_render_semaphore.acquire(timeout=20):
+                        raise HTTPException(503,'原文预览繁忙，请稍后重试。')
+                    try:
+                        result=render_page_worker(pdf,page_no,image)
+                        if result.returncode or not image.exists():
+                            raise HTTPException(422,'该页无法预览，请查看完整PDF。')
+                    except (OSError,subprocess.TimeoutExpired):
+                        raise HTTPException(503,'原文预览暂时不可用。') from None
+                    finally:
+                        runner._page_render_semaphore.release()
         headers={k:v for k,v in holder.headers.items() if k!='content-length'}
         return FileResponse(image,media_type='image/png',headers=headers)
 

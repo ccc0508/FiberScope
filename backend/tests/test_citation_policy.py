@@ -102,3 +102,30 @@ def test_website_preserves_missing_literature_citations_reason():
     r = adapt_run(dict(status='failed', answer='', stop_reason='missing_literature_citations'), [], [], 10)
     assert r['status'] == 'failed'
     assert r['reason_code'] == 'missing_literature_citations'
+
+
+def test_obfuscated_unicode_and_spaced_citations_are_rejected():
+    for sample in (
+        '结论 [\u200b99\u200b]',
+        '结论 [\u200b1\u200b]',
+        '结论 [\ufeff1\ufeff]',
+        '结论 ［９９］',
+        '结论 ［１］',
+        '结论 [ 1 ]',
+        '结论 [ 99 ]',
+        '结论 [1] 以及 ［１］',
+        '结论 [₉]',
+    ):
+        assert invalid_references(sample, {'[1]'}), sample
+    delivered = {'[1]': dict(kind='source_text')}
+    report = dict(items=[dict(requirement=dict(role='literature'), status='verified', reported=dict(refs=['[1]']))])
+    issues = answer_citation_issues('结论 ［１］。', delivered, report)
+    assert issues.get('invalid_refs') and issues.get('missing_literature_citations') is True
+
+
+def test_scientific_zero_intervals_and_year_ranges_are_not_falsely_flagged():
+    text = '归一化系数位于 [0, 1]，采样覆盖 [0, 100]、[0-1] 与 [2020-2024]、[1995–2020] [1]。'
+    assert invalid_references(text, {'[1]'}) == []
+    assert invalid_references('异常引用 [0] [1,2] [1-3] [99] [T15] [txt_ab12]', {'[1]'}) == [
+        '[0]', '[1,2]', '[1-3]', '[99]', '[T15]', '[txt_ab12]',
+    ]

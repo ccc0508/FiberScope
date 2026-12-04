@@ -9,7 +9,7 @@ from literature_rag.application.question_intent import PLAN_TOOL, PUBLISH_TOOL, 
 from literature_rag.application.unified_research import extract_research_submission
 
 PHASES = ("planning", "execution", "answer")
-TELEMETRY_VERSION = 3
+TELEMETRY_VERSION = 4
 FINAL_STAGES = {"finalize", "review", "citation_repair", "result_repair", "research_format_repair", "synthesis_review",
                 "synthesis_review_format_repair", "synthesis"}
 TOOL_ROLES = {tool: role for role, tools in EVIDENCE_LOOKUP_TOOLS.items() for tool in tools}
@@ -34,7 +34,7 @@ def token_usage(calls):
             try:
                 payload = json.loads(text)
             except (ValueError, TypeError):
-                payload, _ = extract_research_submission(text)
+                payload, _ = extract_research_submission(text) if isinstance(text, str) else (None, None)
             if isinstance(payload, dict) and isinstance(payload.get("answer"), str) and "actions" not in payload:
                 phase = "answer"
         target = totals[phase]
@@ -87,19 +87,20 @@ def plan_counts(result, reference, *, accepted=False):
             )}
         tasks = [dict(item, kind=item["role"]) for item in declared.values()]
     elif not actions and selected.get("text") and selected.get("status") == "completed":
-        direct_only = all(need["kind"] == "direct" for need in expected)
+        required_needs = [need for need in expected if not need.get("optional")]
+        direct_only = bool(required_needs) and all(need["kind"] == "direct" for need in required_needs)
         tasks = [{"kind": "direct", "source_quote": result.get("question", "") if direct_only else ""}]
-    elif selected.get("raw_message") is not None:
-        tasks = []
     else:
-        return None
+        tasks = []
 
     def covers(task, need):
         scope = (task.get("source_quote") or "") + "\n" + (task.get("paper_quote") or "")
         return task.get("kind") == need["kind"] and all(anchor in scope for anchor in need["anchors"])
 
     def match(need_id, visited):
-        needs = task_requirements[need_id]
+        all_needs = task_requirements[need_id]
+        req_needs = [need for need in all_needs if not need.get("optional")]
+        needs = req_needs or all_needs
         for index, task in enumerate(tasks):
             if index in visited or not any(covers(task, need) for need in needs):
                 continue
