@@ -1,6 +1,6 @@
 """Best-effort HTTP/job tracing; no cookies, headers or request bodies exported."""
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 import asyncio
@@ -28,7 +28,7 @@ def history_context(path):
         from .literature import LiteratureSettings
         import sqlite3
         file=LiteratureSettings().root/'qa_history.sqlite3'
-        with sqlite3.connect(file.resolve().as_uri()+'?mode=ro',uri=True,timeout=1) as db:
+        with closing(sqlite3.connect(file.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
             row=db.execute('SELECT configuration_json FROM questions WHERE id=?',(match[1],)).fetchone()
         return json.loads(row[0]).get('observability') if row else None
     except Exception:return None

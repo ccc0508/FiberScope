@@ -1,7 +1,10 @@
 """Adapt the evaluated agent run to the website/history answer contract."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +13,125 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 ROOT=Path(__file__).resolve().parents[2]
+AGENT_HARD_TIMEOUT_GRACE_SECONDS = 30
+_ENV_ALLOWLIST = frozenset({
+    'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT',
+    'TEMP', 'TMP', 'TMPDIR',
+    'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+    'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
+    'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY',
+    'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
+    'PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD',
+})
+_ENV_ALLOWLIST_UPPER = frozenset(k.upper() for k in _ENV_ALLOWLIST)
+_ENV_PREFIXES = ('RAG_', 'LANGFUSE_')
+_PROCESS_TRACKER: ContextVar = ContextVar('agent_process_tracker', default=None)
+
+
+def agent_subprocess_env(trace_context=None):
+    """Build an explicit allowlisted environment for isolated (-I) agent subprocesses."""
+    env = {}
+    is_windows = os.name == 'nt'
+    for key, value in os.environ.items():
+        probe = key.upper() if is_windows else key
+        allowed = (probe in _ENV_ALLOWLIST_UPPER if is_windows else key in _ENV_ALLOWLIST)
+        if allowed or any(probe.startswith(prefix) for prefix in _ENV_PREFIXES):
+            env[key] = value
+    env['ANONYMIZED_TELEMETRY'] = 'False'
+    if trace_context:
+        env['FIBERSCOPE_TRACE_CONTEXT'] = json.dumps(trace_context)
+    return env
+
+
+def terminate_process_tree(proc):
+    """Best-effort termination of a subprocess and all of its descendants."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except OSError:
+        return
+    pid = getattr(proc, 'pid', None)
+    if os.name == 'nt':
+        if isinstance(pid, int) and pid > 0:
+            try:
+                subprocess.run(
+                    ['taskkill', '/PID', str(pid), '/T', '/F'],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+    else:
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+            return
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+
+
+def _reap_process(proc):
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        for stream in (getattr(proc, 'stdin', None), getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=1)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+@contextmanager
+def track_agent_processes(register, unregister):
+    token = _PROCESS_TRACKER.set((register, unregister))
+    try:
+        yield
+    finally:
+        _PROCESS_TRACKER.reset(token)
 
 
 def adapt_run(state, evidence, trace, elapsed_ms):
@@ -59,10 +181,18 @@ def adapt_run(state, evidence, trace, elapsed_ms):
     stop_reason = state.get('stop_reason')
     specific_errors = {'invalid_citations', 'missing_literature_citations', 'invalid_research_output',
                        'initial_decision_format_failed'}
-    reason_code = stop_reason if stop_reason in specific_errors else 'agent_incomplete'
+    if stop_reason == 'hard_deadline':
+        reason_code = 'timeout'
+        error_status = 504
+    elif stop_reason in specific_errors:
+        reason_code = stop_reason
+        error_status = 503
+    else:
+        reason_code = 'agent_incomplete'
+        error_status = 503
     return dict(status='answered' if completed else 'failed',answer=state.get('answer',''),citations=citations,
         latency_ms=elapsed_ms,reason_code=None if completed else reason_code,
-        **({} if completed else dict(error_status=503)),
+        **({} if completed else dict(error_status=error_status)),
         configuration=dict(pipeline_version=state.get('pipeline_version','agentic-rag-directory-v1'),model=state.get('model'),budget=state.get('budget'),directory_policy=state.get('directory_policy')),
         generation_calls=state.get('model_calls',[]),retrieved_evidence=snapshots,claims=[],
         agent_run=state,agent_tool_trace=trace,agent_evidence=evidence,**review_summary)
@@ -73,21 +203,62 @@ def run_agent_answer(config, question, *, run_id=None, first_round_only=False):
     specialists=getattr(config,'agent_architecture','single')=='specialists'
     seconds=min(360 if specialists else 240,config.timeout_seconds-10)
     if seconds<30:raise HTTPException(503,'Agent问答超时配置至少需要40秒。')
+    hard_timeout = seconds + AGENT_HARD_TIMEOUT_GRACE_SECONDS
     start=perf_counter()
-    # The CLI owns the process-tree deadline; do not kill only its parent.
     from .qa_tracing import step, context
     with step('qa.agent_process', run_id=rid):
-        env=dict(os.environ)
-        if context():env['FIBERSCOPE_TRACE_CONTEXT']=json.dumps(context())
-        args = [sys.executable,'-X','utf8',str(ROOT/'scripts/run_literature_agent.py'),
-        '--question',question,'--library',str(config.library_root),'--run-id',rid,'--seconds',str(seconds),
-        '--architecture',getattr(config,'agent_architecture','single'),
-        '--max-model-calls','20' if specialists else '10']
-        if first_round_only:args.append('--first-round-only')
-        result=subprocess.run(args,
-        env=env,capture_output=True,text=True,encoding='utf-8',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        env = agent_subprocess_env(context())
+        args = [
+            sys.executable, '-I', '-X', 'utf8',
+            str(ROOT / 'scripts/run_literature_agent.py'),
+            '--question-stdin',
+            '--library', str(config.library_root),
+            '--run-id', rid,
+            '--seconds', str(seconds),
+            '--architecture', getattr(config, 'agent_architecture', 'single'),
+            '--max-model-calls', '20' if specialists else '10',
+        ]
+        if first_round_only:
+            args.append('--first-round-only')
+        payload = json.dumps({'question': question}, ensure_ascii=False)
+        try:
+            proc = subprocess.Popen(
+                args,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding='utf-8',
+                start_new_session=os.name != 'nt',
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+        except OSError:
+            raise HTTPException(503, '文献问答服务暂不可用，请稍后重试。') from None
+        tracker = _PROCESS_TRACKER.get()
+        registered = False
+        try:
+            if tracker is not None:
+                tracker[0](proc)
+                registered = True
+            proc.communicate(input=payload, timeout=hard_timeout)
+        except subprocess.TimeoutExpired:
+            terminate_process_tree(proc)
+            _reap_process(proc)
+            raise HTTPException(504, '文献问答耗时过长，请稍后重试或缩短问题。') from None
+        except BaseException:
+            terminate_process_tree(proc)
+            _reap_process(proc)
+            raise
+        finally:
+            if registered and tracker is not None:
+                tracker[1](proc)
+            if proc.poll() is None:
+                terminate_process_tree(proc)
+                _reap_process(proc)
+        returncode = proc.returncode
     folder=ROOT/'.rag-data/agent-runs'/rid
-    if result.returncode or not (folder/'state.json').is_file():
+    if returncode or not (folder/'state.json').is_file():
         raise HTTPException(503,'文献问答服务暂不可用，请稍后重试。')
     with step('qa.read_agent_state', run_id=rid):
         state=json.loads((folder/'state.json').read_text('utf-8'))

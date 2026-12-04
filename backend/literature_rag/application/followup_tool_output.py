@@ -42,12 +42,29 @@ def _unique_keys(items):
     return result
 
 
+def _strip_json_fence(raw):
+    text = raw.strip().lstrip("\ufeff").strip()
+    wrapped = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", text, re.I | re.S)
+    return wrapped[1].strip() if wrapped else text
+
+
+def _loads_with_newline_recovery(body):
+    try:
+        return json.loads(body, object_pairs_hook=_unique_keys)
+    except json.JSONDecodeError as error:
+        if body[error.pos:error.pos + 1] in ("\r", "\n") and error.msg == "Invalid control character at":
+            from .unified_research import _escape_json_string_newlines
+
+            escaped, _ = _escape_json_string_newlines(body)
+            return json.loads(escaped, object_pairs_hook=_unique_keys)
+        raise
+
+
 def workflow_tool_output(text, *, native=False):
     raw = text or ""
-    wrapped = re.fullmatch(r"\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*", raw, re.I | re.S)
-    body = wrapped[1] if wrapped else raw
+    body = _strip_json_fence(raw)
     try:
-        payload = json.loads(body, object_pairs_hook=_unique_keys)
+        payload = _loads_with_newline_recovery(body)
     except json.JSONDecodeError:
         if native:
             return [], None

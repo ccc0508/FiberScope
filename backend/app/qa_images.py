@@ -1,4 +1,5 @@
 """Persist cited images independently of the selected retrieval library."""
+from contextlib import closing
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -51,7 +52,7 @@ def backup_answer_images(database,history_root,output):
     output=Path(output)
     if output.exists():raise FileExistsError('Image backup destination already exists')
     checksums=set()
-    with sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True) as connection:
+    with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True)) as connection:
         for (payload,) in connection.execute('SELECT result_json FROM questions WHERE result_json IS NOT NULL'):
             result=json.loads(payload)
             checksums.update(a['sha256'] for e in evidence_snapshots(result)
