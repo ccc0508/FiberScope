@@ -160,11 +160,18 @@ def test_http_public_records_pdf_export_idempotency_and_restart(configured, monk
         pdf = client.get(BASE + '/' + record['id'] + '/pdf')
         assert pdf.content.startswith(b'%PDF-')
         assert int(pdf.headers['content-length']) == len(pdf.content)
+        assert pdf.headers['x-content-type-options'] == 'nosniff'
+        assert 'content-security-policy' not in pdf.headers
+        assert 'inline' in pdf.headers['content-disposition']
         stranger = TestClient(app)
         assert stranger.get(BASE).json()['pagination']['total'] == 1
         assert record['can_review'] is True
         for suffix in ['', '/pdf', '/export']:
-            assert stranger.get(BASE + '/' + record['id'] + suffix).status_code == 200
+            resp = stranger.get(BASE + '/' + record['id'] + suffix)
+            assert resp.status_code == 200
+            if suffix == '/pdf':
+                assert resp.headers['x-content-type-options'] == 'nosniff'
+                assert 'content-security-policy' not in resp.headers
         assert stranger.get(BASE + '/' + record['id']).json()['can_review'] is True
         stranger.cookies.clear()
         assert stranger.get(BASE + '/' + record['id']).json()['snapshot'] == record['snapshot']
@@ -290,11 +297,43 @@ def test_source_change_is_rejected(configured,monkeypatch):
 
 
 def test_numeric_reference_cannot_be_paragraph_text():
-    from literature_extraction import number
-    assert number('1,200')==1200
-    for value in ['nan','inf','text','1.2±0.1','1e101']:
+    from literature_extraction import number, literal_numeric_parts
+    assert number('1,200') == 1200.0
+    assert number('1,200.') == 1200.0
+    assert number('1,234.56') == 1234.56
+    assert number('−1,200.5') == -1200.5
+    assert number('1,234,567.89') == 1234567.89
+    assert number(' 1,200 ') == 1200.0
+    assert number('.5') == 0.5
+    assert number('-.5') == -0.5
+    assert number('−.5') == -0.5
+    assert number('.5e-2') == 0.005
+    assert literal_numeric_parts('1,200') == ('1,200', '', 'unspecified')
+    assert literal_numeric_parts('~1,200g/m2') == ('1,200', 'g/m2', 'approximate')
+    assert literal_numeric_parts('−1,200.5mm') == ('-1,200.5', 'mm', 'unspecified')
+    assert literal_numeric_parts('.5mm') == ('.5', 'mm', 'unspecified')
+    for value in [
+        'nan', 'inf', 'text', '1.2±0.1', '1e101',
+        '1,36', '0,45', '−1,36', ',,,1,,,', '+,1', '1,2,3',
+        '1234,567', '1,2345', ',500', '1,200,',
+        '0,450', '-0,450', '−0,450', '0,025', '00,123',
+        '.,5', '1,200.5,0', '１２３', '１,２００',
+    ]:
         with pytest.raises(ExtractionError):
             number(value)
+    for value in [
+        '1,36', '1,36mm', '~1,36mm', '−1,36', '−1,36mm', ',,,1,,,', '+,1', '1,2,3',
+        '0,450', '0,450mm', '~0,450mm', '-0,450', '00,123', '１２３', '１,２００',
+    ]:
+        with pytest.raises(ExtractionError):
+            literal_numeric_parts(value)
+
+
+def test_ground_rejects_european_decimal_comma():
+    evidence = copy.deepcopy(EVIDENCE)
+    evidence['words'][8]['text'] = '1,36'
+    with pytest.raises(ExtractionError, match='unsupported_numeric_cell'):
+        ground(Payload.model_validate(MODEL), evidence, 'Table 3')
 
 
 def test_eval_detects_missing_duplicate_unit_position_and_wrong_version(tmp_path):

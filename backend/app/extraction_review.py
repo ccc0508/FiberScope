@@ -35,7 +35,7 @@ class ReviewInput(BaseModel):
         try:
             number(self.raw_value)
         except ExtractionError:
-            raise ValueError('请输入有限数值，不包含单位或误差范围。') from None
+            raise ValueError('请输入使用英文小数点的有限数值，不包含逗号小数、单位或误差范围。') from None
         if self.status != 'confirmed' and self.suitability != 'unassessed':
             raise ValueError('确认原文抄录后才能标记建模适用性。')
         if (self.status == 'rejected' or self.suitability != 'unassessed') and not self.note:

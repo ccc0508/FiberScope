@@ -68,6 +68,17 @@ def test_edit_reject_restore_history_and_optimistic_concurrency(candidate):
 
 @pytest.mark.parametrize('change',[
     {'raw_value':'nan'}, {'raw_value':'1.2±0.1'}, {'raw_value':'1e200'},
+    {'raw_value':'1,36','note':'欧洲逗号小数应拒绝'},
+    {'raw_value':'0,45','note':'欧洲逗号小数应拒绝'},
+    {'raw_value':'−1,36','note':'负号欧洲逗号小数应拒绝'},
+    {'raw_value':'0,450','note':'三位欧洲逗号小数应拒绝'},
+    {'raw_value':'-0,450','note':'负号三位欧洲逗号小数应拒绝'},
+    {'raw_value':'00,123','note':'前导零千分位应拒绝'},
+    {'raw_value':'１２３','note':'全角数字应拒绝'},
+    {'raw_value':'１,２００','note':'全角千分位应拒绝'},
+    {'raw_value':',,,1,,,' ,'note':'非法逗号应拒绝'},
+    {'raw_value':'+,1','note':'非法逗号应拒绝'},
+    {'raw_value':'1,2,3','note':'非法分组逗号应拒绝'},
     {'status':'pending','suitability':'suitable','note':'test'},
     {'suitability':'suitable'}, {'status':'rejected'},
     {'raw_value':'9'}, {'experiment_condition':'40°SR'},
@@ -181,3 +192,19 @@ def test_processing_task_cannot_be_reviewed(configured):
             runner.store.review(owner,task_id,'test',body)
         assert e.value.status_code==409
     finally:runner.close()
+
+
+@pytest.mark.parametrize('raw_value,expected',[
+    ('1,200', 1200.0),
+    ('1,200.', 1200.0),
+    ('1,234.56', 1234.56),
+    ('−1,200.5', -1200.5),
+    ('.5', 0.5),
+    ('-.5', -0.5),
+])
+def test_review_accepts_valid_thousands_grouping(candidate, raw_value, expected):
+    client, task, _ = candidate
+    resp = client.post(review_url(task), json=payload(task, raw_value=raw_value, note='核对合法千分位数值'))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()['current']['raw_value'] == raw_value
+    assert resp.json()['current']['value'] == expected
