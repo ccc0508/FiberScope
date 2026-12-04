@@ -321,3 +321,351 @@ def test_independent_queries_for_one_paper_share_round_and_keep_tool_charges():
     assert [e['result'].get('error_code') for e in state['tool_calls']] == [
         None, 'duplicate_call', None, None, None, None, 'paper_query_budget',
     ]
+
+
+def _run_workflow_case(question, responses, *, executor=None, paper_directory=None,
+                       evidence_supplement_enabled=False):
+    import json
+
+    pending = iter(responses)
+    executed = []
+
+    class _NativeCall:
+        def __init__(self, cid, item):
+            self.id = cid
+            self.function = SimpleNamespace(
+                name=item['name'],
+                arguments=json.dumps(item['arguments'], ensure_ascii=False),
+            )
+
+        def model_dump(self, **_):
+            return dict(id=self.id, type='function', function=vars(self.function))
+
+    def create(**kwargs):
+        value = next(pending)
+        if isinstance(value, Exception):
+            raise value
+        if isinstance(value, list):
+            native = [_NativeCall(f'call-{i}', item) for i, item in enumerate(value)]
+            content = None
+        else:
+            native = None
+            content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        message = SimpleNamespace(content=content, tool_calls=native)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason='tool_calls' if native else 'stop')],
+            usage=None,
+        )
+
+    def execute(request, *_):
+        executed.append(request)
+        if executor is not None:
+            return executor(request)
+        if request['tool'] == 'read_table':
+            return dict(status='completed', result=dict(
+                table=dict(ref='[1]', document_id=request.get('document_id', 'doc_morais'), text='Table 1. Width (um)'),
+            ))
+        if request['tool'] == 'search_literature':
+            return dict(status='completed', result=dict(evidence=[dict(ref='[1]', text='Matched paper excerpt.')]))
+        if request['tool'] == 'list_sections':
+            return dict(status='completed', result=dict(sections=[dict(section_id='sec_1', title='Methods')]))
+        if request['tool'] == 'read_section':
+            doc_id = (request.get('document_id')
+                      or (request.get('targets') or [{}])[0].get('document_id')
+                      or 'doc_morais')
+            return dict(status='completed', result=dict(
+                sources=[dict(ref='[1]', document_id=doc_id, text='Section excerpt.')],
+            ))
+        return dict(status='completed', result={})
+
+    adapter = ChatAgentAdapter(
+        SimpleNamespace(llm_provider='deepseek', llm_model='deepseek-flash',
+                        llm_thinking_enabled=False, llm_reasoning_effort=None),
+        client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))),
+    )
+    directory = [dict(document_id='doc_morais', title='Morais and Curto',
+                      authors=['Morais, F.'], year=2022, label='Morais (2022)')] if paper_directory is None else paper_directory
+    loop = AgentLoop(
+        adapter, execute, lambda _: None,
+        unified_research=True, first_turn_intent=True,
+        evidence_supplement_enabled=evidence_supplement_enabled,
+        paper_directory=directory,
+    )
+    return loop.run(question, 'p0-workflow'), executed
+
+
+def test_workflow_citation_failures_with_clarify_never_overwrite_failed_status():
+    stats, threshold, paper = '统计高转数样本', '高转数门槛先问我', '另外查论文表'
+    question = f'{stats}，{threshold}；{paper}'
+    plan = dict(
+        type='workflow',
+        tasks=[
+            dict(id='threshold', kind='clarify', source_quote=threshold, goal=threshold, clarification='门槛是多少转？'),
+            dict(id='stats', kind='sql', source_quote=stats, goal=stats,
+                 depends_on=[dict(task_id='threshold', outputs=['threshold'])]),
+            dict(id='paper', kind='literature', source_quote=paper, goal=paper),
+        ],
+        actions=[dict(task_id='paper', name='read_table',
+                      arguments=dict(document_id='doc_morais', table_number='1', reason='Read table'))],
+    )
+
+    # 1) invalid_citations must remain failed and empty, never overwritten by clarify/pending sections.
+    invalid_state, _ = _run_workflow_case(question, [
+        plan,
+        dict(answer='论文表显示宽度单位为 um [99]。', coverage=[]),
+        dict(answer='论文表显示宽度单位为 um [99]。'),
+    ])
+    assert invalid_state['status'] == 'failed'
+    assert invalid_state['stop_reason'] == 'invalid_citations'
+    assert invalid_state['citation_validation']['status'] == 'failed'
+    assert invalid_state['answer'] == ''
+
+    # 2) missing_literature_citations must also remain failed and empty when clarify/pending tasks exist.
+    missing_cov = [
+        dict(requirement_id='need_1', status='missing', refs=[], finding='', gap='等待用户澄清门槛'),
+        dict(requirement_id='need_2', status='verified', document_id='doc_morais',
+             refs=['[1]'], finding='宽度单位为 um'),
+    ]
+    missing_state, _ = _run_workflow_case(question, [
+        plan,
+        dict(answer='论文表显示宽度单位为 um。', coverage=missing_cov),
+        dict(answer='论文表显示宽度单位为 um。', coverage=missing_cov),
+        dict(answer='论文表显示宽度单位为 um。'),
+    ], evidence_supplement_enabled=True)
+    assert missing_state['status'] == 'failed'
+    assert missing_state['stop_reason'] == 'missing_literature_citations'
+    assert missing_state['citation_validation']['status'] == 'failed'
+    assert missing_state['answer'] == ''
+
+
+def test_workflow_invalid_research_output_and_exceptions_with_clarify_stay_failed():
+    stats, threshold, paper = '统计高转数样本', '高转数门槛先问我', '另外查论文表'
+    question = f'{stats}，{threshold}；{paper}'
+    plan_with_paper = dict(
+        type='workflow',
+        tasks=[
+            dict(id='threshold', kind='clarify', source_quote=threshold, goal=threshold, clarification='门槛是多少转？'),
+            dict(id='stats', kind='sql', source_quote=stats, goal=stats,
+                 depends_on=[dict(task_id='threshold', outputs=['threshold'])]),
+            dict(id='paper', kind='literature', source_quote=paper, goal=paper),
+        ],
+        actions=[dict(task_id='paper', name='read_table',
+                      arguments=dict(document_id='doc_morais', table_number='1', reason='Read table'))],
+    )
+
+    # invalid_research_output after research tool call must not be masked by clarify sections.
+    bad_output_state, _ = _run_workflow_case(question, [
+        plan_with_paper,
+        '{"answer": ""}',
+        '{"answer": ""}',
+        '{"answer": ""}',
+        '{"answer": ""}',
+    ])
+    assert bad_output_state['status'] == 'failed'
+    assert bad_output_state['stop_reason'] == 'invalid_research_output'
+    assert bad_output_state['answer'] == ''
+
+    # Runtime exception/timeout during workflow must stay failed and never append clarify sections.
+    timeout_state, _ = _run_workflow_case(question, [
+        plan_with_paper,
+        TimeoutError('model timeout'),
+    ])
+    assert timeout_state['status'] == 'failed'
+    assert timeout_state['stop_reason'] == 'TimeoutError'
+    assert timeout_state['answer'] == ''
+
+    # Clarify + waiting SQL where turn 1 proposes a blocked action and later turns return invalid JSON
+    # must fail as invalid_research_output rather than treating it as clarify-only completion.
+    waiting_q = f'今天星期几？{stats}，{threshold}'
+    blocked_first_plan = dict(
+        type='workflow',
+        tasks=[
+            dict(id='day', kind='direct', source_quote='今天星期几', goal='今天星期几'),
+            dict(id='threshold', kind='clarify', source_quote=threshold, goal=threshold, clarification='门槛是多少转？'),
+            dict(id='stats', kind='sql', source_quote=stats, goal=stats,
+                 depends_on=[dict(task_id='threshold', outputs=['threshold'])]),
+        ],
+        actions=[dict(task_id='stats', name='describe_experiment_data',
+                      arguments=dict(views=['fiber.v_blend_analysis'], reason='Too early'))],
+    )
+    masked_state, _ = _run_workflow_case(waiting_q, [
+        blocked_first_plan,
+        '{"answer": ""}',
+        '{"answer": ""}',
+        '{"answer": ""}',
+        '{"answer": ""}',
+    ])
+    assert masked_state['status'] == 'failed'
+    assert masked_state['stop_reason'] == 'invalid_research_output'
+    assert masked_state['answer'] == ''
+
+
+def test_workflow_valid_pure_clarify_and_partial_clarify_remain_completed():
+    stats, threshold, paper = '统计高转数样本', '高转数门槛先问我', '另外查论文表'
+    pure_plan = dict(
+        type='workflow',
+        tasks=[
+            dict(id='threshold', kind='clarify', source_quote=threshold, goal=threshold, clarification='门槛是多少转？'),
+            dict(id='stats', kind='sql', source_quote=stats, goal=stats,
+                 depends_on=[dict(task_id='threshold', outputs=['threshold'])]),
+        ],
+        actions=[],
+    )
+    pure_state, pure_executed = _run_workflow_case(f'{stats}，{threshold}', [pure_plan])
+    assert pure_state['status'] == 'completed'
+    assert pure_state['review_status'] == 'not_required'
+    assert not pure_executed
+    assert pure_state['answer'] == '请补充\n门槛是多少转？\n\n以下任务仍缺少所需的前置结果，尚未执行：统计高转数样本'
+
+    mixed_plan = dict(
+        type='workflow',
+        tasks=[
+            dict(id='threshold', kind='clarify', source_quote=threshold, goal=threshold, clarification='门槛是多少转？'),
+            dict(id='stats', kind='sql', source_quote=stats, goal=stats,
+                 depends_on=[dict(task_id='threshold', outputs=['threshold'])]),
+            dict(id='paper', kind='literature', source_quote=paper, goal=paper),
+        ],
+        actions=[dict(task_id='paper', name='read_table',
+                      arguments=dict(document_id='doc_morais', table_number='1', reason='Read table'))],
+    )
+    mixed_state, mixed_executed = _run_workflow_case(f'{stats}，{threshold}；{paper}', [
+        mixed_plan,
+        dict(answer='表 1 的宽度单位为 um [1]。', coverage=[]),
+    ])
+    assert mixed_state['status'] == 'completed'
+    assert mixed_state['citation_validation']['status'] == 'passed'
+    assert [req['tool'] for req in mixed_executed] == ['read_table']
+    assert '表 1 的宽度单位为 um [1]。' in mixed_state['answer']
+    assert '请补充\n门槛是多少转？' in mixed_state['answer']
+
+
+def test_workflow_paper_scope_supports_new_papers_partial_titles_and_blocks_out_of_scope():
+    directory = [
+        dict(document_id='doc_li2020', filename='s10570.pdf',
+             title='Probing Effect of Papirindustriens Forskningsinstitut (PFI) Refining on Aggregation Structure of Cellulose',
+             authors=['Kunpeng Li', 'Lihong Zhao', 'Beihai He'], year=2020, label='Li、Zhao与He（2020）'),
+        dict(document_id='doc_morais', filename='morais.pdf',
+             title='Challenges in computational materials modelling and simulation: A case-study to predict tissue paper properties',
+             authors=['Morais, F.', 'Joana M.R. Curto'], year=2022, label='Morais与Curto（2022）'),
+        dict(document_id='doc_cn', filename='clsm.pdf',
+             title='纸张三维结构的CLSM表征及纸张特性研究',
+             authors=['李嘉庆', '沈文浩', '郭启'], year=2020, label='李嘉庆等（2020）'),
+        dict(document_id='doc_new_en', filename='Zhang_2025_Cellulose_Refining.pdf',
+             title='Cellulose Refining Kinetics / 纤维素打浆动力学研究',
+             authors=[], year=None, label=''),
+        dict(document_id='doc_new_cn', filename='王明2024_纤维素纳米纤丝.pdf',
+             title='纤维素纳米纤丝的制备与表征',
+             authors=[], year=None, label=''),
+        dict(document_id='doc_uploaded', filename='notes.pdf',
+             title='Uploaded Pulp Notes', authors=[], year=None, label=''),
+    ]
+
+    # 1) Partial title, Chinese author+year, and newly imported papers match & enforce scope.
+    for paper_quote, right_id, wrong_id in [
+        ('Probing Effect of PFI Refining', 'doc_li2020', 'doc_morais'),
+        ('纸张三维结构的CLSM表征', 'doc_cn', 'doc_morais'),
+        ('李嘉庆（2020）', 'doc_cn', 'doc_morais'),
+        ('Zhang (2025)', 'doc_new_en', 'doc_morais'),
+        ('纤维素打浆动力学', 'doc_new_en', 'doc_morais'),
+        ('王明等（2024）', 'doc_new_cn', 'doc_morais'),
+    ]:
+        quote = f'查 {paper_quote} 的关键结论'
+        plan = dict(
+            type='workflow',
+            tasks=[dict(id='paper', kind='literature', source_quote=quote, goal=quote, paper_quote=paper_quote)],
+            actions=[dict(task_id='paper', name='search_literature',
+                          arguments=dict(document_id=wrong_id, query='结论', reason='误选范围外论文'))],
+        )
+        state, executed = _run_workflow_case(
+            quote,
+            [
+                plan,
+                [dict(name='search_literature',
+                      arguments=dict(task_id='paper', document_id=right_id, query='结论', reason='改用正确论文'))],
+                dict(answer='已检索正确论文 [1]。', coverage=[]),
+            ],
+            paper_directory=directory,
+        )
+        assert state['status'] == 'completed', paper_quote
+        assert state['tool_calls'][0]['result']['error_code'] == 'workflow_paper_scope', paper_quote
+        assert state['tool_calls'][0]['result']['expected_document_ids'] == [right_id], paper_quote
+        assert [req['document_id'] for req in executed] == [right_id], paper_quote
+
+    # 2) Explicit citation absent from library: blocks substituting a verified paper, allows unverified upload.
+    absent_q = '查 Smith (2024) 的实验结果'
+    absent_plan = dict(
+        type='workflow',
+        tasks=[dict(id='paper', kind='literature', source_quote=absent_q, goal=absent_q, paper_quote='Smith (2024)')],
+        actions=[dict(task_id='paper', name='search_literature',
+                      arguments=dict(document_id='doc_morais', query='实验结果', reason='尝试替代已核验论文'))],
+    )
+    absent_state, absent_executed = _run_workflow_case(
+        absent_q,
+        [
+            absent_plan,
+            [dict(name='search_literature',
+                  arguments=dict(task_id='paper', document_id='doc_uploaded', query='实验结果', reason='核查未核验上传论文'))],
+            dict(answer='已核查上传论文 [1]。', coverage=[]),
+        ],
+        paper_directory=directory,
+    )
+    assert absent_state['status'] == 'completed'
+    assert absent_state['tool_calls'][0]['result']['error_code'] == 'workflow_paper_scope'
+    assert [req['document_id'] for req in absent_executed] == ['doc_uploaded']
+
+    # 3) Chinese topic paraphrase for a verified English paper is not deadlocked.
+    paraphrase_q = '查生活用纸性能预测那篇论文的表1'
+    paraphrase_plan = dict(
+        type='workflow',
+        tasks=[dict(id='paper', kind='literature', source_quote=paraphrase_q, goal=paraphrase_q,
+                    paper_quote='生活用纸性能预测那篇论文')],
+        actions=[dict(task_id='paper', name='read_table',
+                      arguments=dict(document_id='doc_morais', table_number='1', reason='读对应论文表1'))],
+    )
+    paraphrase_state, paraphrase_executed = _run_workflow_case(
+        paraphrase_q,
+        [paraphrase_plan, dict(answer='表 1 结果 [1]。', coverage=[])],
+        paper_directory=directory,
+    )
+    assert paraphrase_state['status'] == 'completed'
+    assert [req['document_id'] for req in paraphrase_executed] == ['doc_morais']
+
+    # 4) Section tools (list_sections / read_section) respect workflow_paper_scope including explicit null document_id.
+    section_q = '查 Morais (2022) 方法章节'
+    section_plan = dict(
+        type='workflow',
+        tasks=[dict(id='paper', kind='literature', source_quote=section_q, goal=section_q, paper_quote='Morais (2022)')],
+        actions=[dict(task_id='paper', name='list_sections',
+                      arguments=dict(document_ids=['doc_morais', 'doc_cn'], reason='混入范围外论文'))],
+    )
+    section_state, section_executed = _run_workflow_case(
+        section_q,
+        [
+            section_plan,
+            [dict(name='list_sections',
+                  arguments=dict(task_id='paper', document_id='doc_morais', document_ids=['doc_cn'], reason='同时混入错误批参数'))],
+            [dict(name='list_sections',
+                  arguments=dict(task_id='paper', document_id=None, document_ids=['doc_morais'], reason='显式null单ID+合法批ID'))],
+            [dict(name='read_section',
+                  arguments=dict(task_id='paper', document_id=None, targets=[dict(document_id='doc_cn', section_id='sec_1')],
+                                 reason='错选范围外章节'))],
+            [dict(name='read_section',
+                  arguments=dict(task_id='paper', document_id=None, targets=[dict(document_id='doc_morais', section_id='sec_1')],
+                                 reason='显式null单ID+合法targets'))],
+            dict(answer='已阅读方法章节 [1]。', coverage=[
+                dict(requirement_id='need_1', status='verified', document_id='doc_morais',
+                     refs=['[1]'], finding='方法章节内容'),
+            ]),
+        ],
+        paper_directory=directory,
+        evidence_supplement_enabled=True,
+    )
+    assert section_state['status'] == 'completed'
+    assert section_state['tool_calls'][0]['result']['error_code'] == 'workflow_paper_scope'
+    assert section_state['tool_calls'][0]['result']['expected_document_ids'] == ['doc_morais']
+    assert section_state['tool_calls'][1]['result']['error_code'] == 'workflow_paper_scope'
+    assert section_state['tool_calls'][3]['result']['error_code'] == 'workflow_paper_scope'
+    assert section_state['tool_calls'][3]['result']['expected_document_ids'] == ['doc_morais']
+    assert [req['tool'] for req in section_executed] == ['list_sections', 'read_section']
+    assert section_executed[0]['document_ids'] == ['doc_morais']
+    assert section_executed[1]['targets'] == [dict(document_id='doc_morais', section_id='sec_1')]
