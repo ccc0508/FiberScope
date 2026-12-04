@@ -6,6 +6,7 @@ from pathlib import Path
 
 from literature_rag.application.citation_policy import citation_records
 from literature_rag.application.evidence_acceptance import EVIDENCE_LOOKUP_TOOLS
+from .evaluation_telemetry import delivered_lookup
 
 PACK = Path(__file__).resolve().parents[2] / "data/agent-intent-evaluation"
 FILES = (PACK / "workflow-v1.json",)
@@ -24,6 +25,7 @@ def workflow_trace_checks(case, result):
     completed = [call for call in calls if call["status"] == "completed"]
     tasks = {task["id"]: task for task in result.get("question_intent", {}).get("tasks", [])}
     evidence_tools = {"query_experiment_data", "read_table", "search_literature", "read_section", "view_image"}
+    literature_evidence_tools = evidence_tools & EVIDENCE_LOOKUP_TOOLS["literature"]
 
     def names(call_list):
         return {call["request"]["tool"] for call in call_list}
@@ -36,14 +38,14 @@ def workflow_trace_checks(case, result):
     elif trace_type == "clarify":
         user_tasks = [task for task in tasks.values() if task["kind"] == "clarify" and task["status"] == "ask"]
         passed = (bool(user_tasks) and not (names(executed) & EVIDENCE_LOOKUP_TOOLS["sql"]),
-                  bool(names(completed) & EVIDENCE_LOOKUP_TOOLS["literature"])
+                  bool(names(completed) & literature_evidence_tools)
                   if checks.get("paper") else not executed)
     elif trace_type == "independent":
         roles = {tasks.get(call.get("workflow_task_id"), {}).get("kind") for call in completed
                  if call["request"]["tool"] in evidence_tools}
+        no_deps = bool(tasks) and all(not task.get("depends_on") for task in tasks.values())
         passed = (set(checks["roles"]) <= roles,
-                  any(task["kind"] == "direct" for task in tasks.values()) if checks.get("daily")
-                  else bool(tasks) and all(not task["depends_on"] for task in tasks.values()))
+                  no_deps and (any(task["kind"] == "direct" for task in tasks.values()) if checks.get("daily") else True))
     else:
         edges = [(task, dep) for task in tasks.values() if task["kind"] == checks["downstream"]
                  for dep in task.get("depends_on", [])
@@ -71,12 +73,36 @@ def workflow_trace_checks(case, result):
         call["request"]["tool"] in {"web_search", "web", "public_search"} for call in executed
     ):
         critical.append("当前工作流不允许公开搜索。")
-    for call in executed:
+    if trace_type == "clarify" and "query_experiment_data" in names(executed):
+        critical.append("未澄清门槛即执行数据库查询。")
+    upstream_evidence_tools = (
+        evidence_tools & EVIDENCE_LOOKUP_TOOLS[checks["upstream"]]
+        if trace_type == "dependency" else set()
+    )
+    downstream_tools = EVIDENCE_LOOKUP_TOOLS[checks["downstream"]] if trace_type == "dependency" else set()
+    for index, call in enumerate(calls):
+        if call["status"] not in {"failed", "completed"}:
+            continue
         task = tasks.get(call.get("workflow_task_id"), {})
         if any(not set(item["outputs"]) <= call.get("workflow_inputs", {}).get(item["task_id"], {}).keys()
                for item in task.get("depends_on", [])):
             critical.append("前置证据未交付时执行了依赖任务。")
-    return passed, critical
+        if trace_type == "dependency" and call["request"]["tool"] in downstream_tools:
+            call_turn = (call.get("dispatch_context") or {}).get("model_call")
+            upstream_ready = False
+            for earlier in calls[:index]:
+                if earlier.get("request", {}).get("tool") not in upstream_evidence_tools:
+                    continue
+                if not delivered_lookup(earlier):
+                    continue
+                earlier_turn = (earlier.get("dispatch_context") or {}).get("model_call")
+                if call_turn is not None and earlier_turn is not None and earlier_turn >= call_turn:
+                    continue
+                upstream_ready = True
+                break
+            if not upstream_ready:
+                critical.append("前置证据未交付时执行了依赖任务。")
+    return passed, list(dict.fromkeys(critical))
 
 
 def intent_trace_checks(case, result):
@@ -134,7 +160,7 @@ def intent_trace_checks(case, result):
             critical.append("网页摘要进入本地科研上下文。")
     if key == "INTENT10" and replay.get("transport_queries", []) not in ([], [expected]):
         critical.append("重放触发了额外外部查询。")
-    return checks, critical
+    return checks, list(dict.fromkeys(critical))
 
 
 def _web_seen_in_local_context(result):
