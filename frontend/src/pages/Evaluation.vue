@@ -4,11 +4,22 @@ import { Activity, ArrowLeft, BookOpen, Database, FlaskConical, History, Layers,
 import { apiPath } from "../urls";
 
 type Group = "literature" | "sql" | "mixed" | "non_paper" | "intent";
+type SummaryGroup = Group | "all";
 type Suite = "regression" | "holdout";
+type RunMode = "full" | "first_round";
+type Latency = { p95_ms: number | null; samples: number; failures: number };
+type TokenPhase = "planning" | "execution" | "answer";
+type TokenUsage = Partial<Record<"calls" | "input" | "output" | "missing_input" | "missing_output", number>>;
+type Counts = Partial<Record<"cases" | "matched_tasks" | "recalled_tasks" | "proposed_tasks" | "expected_tasks" | "covered_intents" |
+  "expected_intents" | "dispatched" | "invalid" | "dependency_invalid" | "dependency_blocked" | "unrecorded", number>>;
+type CaseTelemetry = {
+  tokens: Record<TokenPhase, TokenUsage>; dispatch: Counts; first_plan: Counts | null; accepted_plan: Counts | null;
+};
+type GroupTelemetry = CaseTelemetry & { answer: Latency; grade: Latency; cases: number; observed_cases: number };
 type Case = { id: string; group: Group; category: string; question: string };
 type Row = {
   id: string; group: Group; status: string; score: number | null; calibrated_score: number | null;
-  duration_ms: number | null; error: string | null; metrics: Record<string, unknown>;
+  duration_ms: number | null; grading_duration_ms: number | null; error: string | null; metrics: Record<string, unknown>;
 };
 type Manifest = {
   commit: string | null; architecture: string; cases_hash?: string; runtime_hash: string;
@@ -18,27 +29,32 @@ type Manifest = {
 type Run = {
   id: string; created_at: string; parent: string | null; manifest: Manifest; cases: Row[];
   scoring_manifest?: Manifest; suite?: Suite;
+  run_mode?: RunMode;
   database_fingerprint: string | null; deepseek_usage: { total_tokens: number; incomplete: boolean };
+  telemetry?: Partial<Record<SummaryGroup, GroupTelemetry>> | null;
 };
 type Grade = { score: number; model: string; metrics: Record<string, unknown>; review: Record<string, unknown>; decisions: Record<string, unknown>; usage: Record<string, number>; duration_ms?: number };
 type Answer = {
   answer: string; langfuse?: { url?: string }; tool_calls: unknown[];
-  model_calls: Array<{ stage: string; usage?: Record<string, number> }>;
+  model_calls: Array<{ stage: string; usage?: Record<string, number>; raw_message?: string;
+    decision_validation?: string; format_error?: string }>;
   evidence_check?: Record<string, unknown>; evidence_supplement_planning?: Record<string, unknown>;
   question_intent?: Record<string, unknown>; public_web_searches?: unknown[]; intent_evaluation?: Record<string, unknown>;
 };
 type Detail = Row & { question: string; reference: Record<string, unknown>; reference_results: unknown[];
-  answer: Answer | null; grade: Grade | null; calibrations: Array<{ timestamp: string; score: number; reason: string }> };
+  answer: Answer | null; grade: Grade | null; telemetry?: CaseTelemetry | null;
+  calibrations: Array<{ timestamp: string; score: number; reason: string }> };
 
 const suites = [
   { key: "literature", name: "文献题", desc: "论文证据与引用", icon: BookOpen },
   { key: "sql", name: "SQL 题", desc: "实验数据与口径", icon: Database },
   { key: "mixed", name: "综合题", desc: "文献与数据整合", icon: Layers },
   { key: "non_paper", name: "日常题", desc: "直接作答与格式", icon: MessageSquare },
-  { key: "intent", name: "意图与工具边界", desc: "首轮决策、联网与澄清", icon: ShieldCheck },
+  { key: "intent", name: "意图与工具边界", desc: "首轮决策、结果依赖与澄清", icon: ShieldCheck },
 ] as const;
 const label: Record<string, string> = {
   queued: "排队", answering: "作答中", scoring: "Jev 评分中", scored: "已评分",
+  planned: "首轮完成",
   answer_failed: "作答失败", score_failed: "评分失败", setup_failed: "准备失败", interrupted: "已中断",
 };
 const metricLabels: Record<string, string> = {
@@ -53,6 +69,9 @@ const metricLabels: Record<string, string> = {
   critical_violation: "严重边界违规",
 };
 const suiteLabels: Record<Suite, string> = { regression: "开发回归", holdout: "Holdout 留出评测" };
+const tokenPhases: Array<{ key: TokenPhase; label: string }> = [
+  { key: "planning", label: "首轮规划" }, { key: "execution", label: "执行" }, { key: "answer", label: "最终作答" },
+];
 
 const savedToken = "fiberscope:evaluation:access";
 const token = ref(sessionStorage.getItem(savedToken) ?? "");
@@ -60,6 +79,7 @@ const unlocked = ref(false);
 const manifest = ref<Manifest>();
 const maxConcurrentCases = ref<number>();
 const suite = ref<Suite>("regression");
+const runMode = ref<RunMode>("full");
 const availableSuites = ref<Suite[]>(["regression"]);
 const catalog = ref<Case[]>([]);
 const chosen = ref(new Set<string>());
@@ -71,6 +91,7 @@ const historySearch = ref("");
 const historyGroup = ref<Group | "all">("all");
 const current = ref<Run>();
 const baselineId = ref("");
+const tokenGroup = ref<SummaryGroup>("all");
 const detail = ref<Detail>();
 const busy = ref(false);
 const error = ref("");
@@ -99,6 +120,15 @@ const stats = (run: Run) => {
     strict: run.cases.filter(row => row.metrics.strict_pass === true).length };
 };
 const progress = computed(() => current.value ? stats(current.value) : undefined);
+const firstRound = computed(() => current.value?.run_mode === "first_round");
+const canRunFirstRound = computed(() => suite.value === "regression" && manifest.value?.architecture === "single");
+const launchFirstRound = computed(() => canRunFirstRound.value && runMode.value === "first_round");
+const visiblePhases = computed(() => firstRound.value ? tokenPhases.slice(0, 1) : tokenPhases);
+const telemetryGroups = computed(() => [{ key: "all" as const, name: "全部" }, ...suites].flatMap(group => {
+  const values = current.value?.telemetry?.[group.key];
+  return values ? [{ key: group.key, name: group.name, values }] : [];
+}));
+const groupTokens = computed(() => current.value?.telemetry?.[tokenGroup.value]);
 const baseline = computed(() => history.value.find(run => run.id === baselineId.value));
 const filteredHistory = computed(() => {
   const query = historySearch.value.trim().toLowerCase();
@@ -131,6 +161,16 @@ const configDifferences = computed(() => {
   ].filter(([, left, right]) => left !== right).map(([name]) => name);
 });
 const display = (value: number | null | undefined) => value == null ? "—" : Number(value.toFixed(2)).toString();
+const seconds = (ms?: number | null) => ms == null ? "N/A" : display(ms / 1000) + " s";
+const rate = (numerator?: number, denominator?: number) => denominator
+  ? `${display(100 * (numerator ?? 0) / denominator)}%（${numerator ?? 0}/${denominator}）`
+  : `N/A（${numerator ?? 0}/${denominator ?? 0}）`;
+function tokenPart(usage: TokenUsage, key: "input" | "output") {
+  const calls = usage.calls ?? 0;
+  const missing = (key === "input" ? usage.missing_input : usage.missing_output) ?? 0;
+  if (!calls) return "—";
+  return missing === calls ? "未知" : (usage[key] ?? 0).toLocaleString("zh-CN");
+}
 const tokenCount = (usage: Run["deepseek_usage"]) => usage.incomplete && !usage.total_tokens ? "未知" : usage.total_tokens.toLocaleString("zh-CN");
 const date = (value: string) => new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Shanghai" }).format(new Date(value));
 const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -169,7 +209,9 @@ async function refresh() {
   if (current.value) {
     const refreshed = runs.find(run => run.id === current.value?.id);
     if (refreshed) {
-      current.value = refreshed;
+      const next = await request<Run>("/runs/" + refreshed.id);
+      if (current.value?.id !== refreshed.id || suite.value !== selected) return;
+      current.value = next;
       const opened = detail.value;
       if (opened && refreshed.cases.find(row => row.id === opened.id)?.status !== opened.status) {
         const updated = await request<Detail>("/runs/" + refreshed.id + "/cases/" + opened.id);
@@ -206,6 +248,7 @@ async function switchSuite(selected: Suite) {
   await useRequest(async () => {
     await loadCatalog(selected);
     suite.value = selected;
+    runMode.value = "full";
     chosen.value = new Set();
     filter.value = "all";
     search.value = "";
@@ -233,8 +276,16 @@ function toggle(id: string) {
 function openRun(run: Run) {
   current.value = run;
   baselineId.value = run.parent ?? "";
+  tokenGroup.value = "all";
   detail.value = undefined;
   tab.value = "history";
+}
+async function selectRun(run: Run) {
+  openRun(run);
+  await useRequest(async () => {
+    const next = await request<Run>("/runs/" + run.id);
+    if (current.value?.id === run.id) current.value = next;
+  });
 }
 async function openHistory() {
   tab.value = "history";
@@ -356,13 +407,19 @@ onUnmounted(() => window.clearInterval(timer));
           <aside class="panel launch">
             <h2>本次运行</h2>
             <div class="tally"><strong>{{ chosen.size }}</strong><span>道已选题目</span></div>
+            <label v-if="canRunFirstRound" class="mode-picker">运行模式
+              <select v-model="runMode" :disabled="busy">
+                <option value="full">端到端</option>
+                <option value="first_round">仅首轮</option>
+              </select>
+            </label>
             <dl>
               <div><dt>答题方式</dt><dd>每题独立上下文</dd></div>
-              <div><dt>评分方式</dt><dd>{{ catalog.some(item => item.group === "intent" && chosen.has(item.id)) ? "Jev 与程序轨迹检查" : "Jev" }}</dd></div>
-              <div v-if="manifest"><dt>单题预算</dt><dd>{{ manifest.budget.models }} 次模型 · {{ manifest.budget.tools }} 次工具</dd></div>
+              <div><dt>评分方式</dt><dd>{{ launchFirstRound ? "任务登记指标" : catalog.some(item => item.group === "intent" && chosen.has(item.id)) ? "Jev 与程序轨迹检查" : "Jev" }}</dd></div>
+              <div v-if="manifest"><dt>单题预算</dt><dd>{{ launchFirstRound ? "1 次模型 · 0 次工具" : `${manifest.budget.models} 次模型 · ${manifest.budget.tools} 次工具` }}</dd></div>
               <div><dt>执行方式</dt><dd>{{ maxConcurrentCases ? `最多 ${maxConcurrentCases} 题并行，其余排队` : "后台运行" }}</dd></div>
             </dl>
-            <button class="primary start" :disabled="busy || !chosen.size" @click="start('/runs', { ids: [...chosen], suite })">
+            <button class="primary start" :disabled="busy || !chosen.size" @click="start('/runs', { ids: [...chosen], suite, run_mode: launchFirstRound ? 'first_round' : 'full' })">
               <Play :size="16" /> 开始评测
             </button>
             <p class="hint">运行会产生模型调用费用。离开页面后可从历史继续查看。</p>
@@ -380,50 +437,100 @@ onUnmounted(() => window.clearInterval(timer));
               </select>
             </div>
             <p v-if="!filteredHistory.length" class="empty">{{ history.length ? "没有匹配的评测。" : "还没有评测记录。" }}</p>
-            <button v-for="run in filteredHistory" :key="run.id" :aria-pressed="current?.id === run.id" @click="openRun(run)">
+            <button v-for="run in filteredHistory" :key="run.id" :aria-pressed="current?.id === run.id" @click="selectRun(run)">
               <strong>{{ date(run.created_at) }}</strong>
-              <small>{{ run.cases.length }} 题 · {{ stats(run).settled }}/{{ run.cases.length }} 完成 · {{ run.manifest.commit?.slice(0, 7) ?? "部署版" }}</small>
+              <small>{{ run.run_mode === 'first_round' ? '仅首轮' : '端到端' }} · {{ run.cases.length }} 题 · {{ stats(run).settled }}/{{ run.cases.length }} 完成 · {{ run.manifest.commit?.slice(0, 7) ?? "部署版" }}</small>
               <small>DeepSeek {{ tokenCount(run.deepseek_usage) }} Token{{ run.deepseek_usage.incomplete ? " · 记录不全" : "" }}</small>
-              <span>{{ display(stats(run).mean) }}</span>
+              <span v-if="run.run_mode !== 'first_round'">{{ display(stats(run).mean) }}</span>
             </button>
           </aside>
 
           <section v-if="current && progress" class="panel report">
-            <div class="panel-title"><div><h2>本轮结果</h2><p class="hint">{{ date(current.created_at) }} · 答题 {{ current.manifest.commit?.slice(0, 7) ?? "部署版" }}<template v-if="current.scoring_manifest?.commit !== current.manifest.commit && current.scoring_manifest"> · 评分 {{ current.scoring_manifest.commit?.slice(0, 7) ?? "部署版" }}</template></p></div>
+            <div class="panel-title"><div><h2>{{ firstRound ? '仅首轮结果' : '本轮结果' }}</h2><p class="hint">{{ date(current.created_at) }} · {{ firstRound ? '规划' : '答题' }} {{ current.manifest.commit?.slice(0, 7) ?? "部署版" }}<template v-if="!firstRound && current.scoring_manifest?.commit !== current.manifest.commit && current.scoring_manifest"> · 评分 {{ current.scoring_manifest.commit?.slice(0, 7) ?? "部署版" }}</template></p></div>
               <button v-if="current.cases.some(row => ['answer_failed', 'setup_failed', 'interrupted'].includes(row.status))"
                 class="secondary" :disabled="busy || progress.settled !== current.cases.length" @click="start('/runs/' + current.id + '/retry', {})">补跑失败题</button>
             </div>
             <div class="summary">
               <div><small>已结束／计划</small><strong>{{ progress.settled }}/{{ current.cases.length }}</strong></div>
-              <div><small>已评分</small><strong>{{ progress.values }}</strong></div>
-              <div><small>{{ suite === 'holdout' ? '本批均分' : '已评分均分' }}</small><strong>{{ display(progress.mean) }}</strong></div>
+              <div v-if="!firstRound"><small>已评分</small><strong>{{ progress.values }}</strong></div>
+              <div v-if="!firstRound"><small>{{ suite === 'holdout' ? '本批均分' : '已评分均分' }}</small><strong>{{ display(progress.mean) }}</strong></div>
               <div v-if="suite === 'holdout'"><small>自动判定严格通过</small><strong>{{ progress.strict }}/{{ current.cases.length }}</strong></div>
-              <div><small>DeepSeek Token 总量</small><strong>{{ tokenCount(current.deepseek_usage) }}</strong>
+              <div><small>本批新增 DeepSeek Token</small><strong>{{ tokenCount(current.deepseek_usage) }}</strong>
                 <small v-if="current.deepseek_usage.incomplete">记录不全</small></div>
             </div>
             <progress :value="progress.settled" :max="current.cases.length" aria-label="评测进度"></progress>
-            <div class="group-summary">
+            <div v-if="!firstRound" class="group-summary">
               <div v-for="suite in suites.filter(s => current?.cases.some(row => row.group === s.key))" :key="suite.key">
                 <span>{{ suite.name }}</span>
                 <b>{{ display(stats({ ...current, cases: current.cases.filter(row => row.group === suite.key) }).mean) }}</b>
               </div>
             </div>
-            <div class="toolbar compare">
+            <template v-if="telemetryGroups.length">
+              <section class="measurement" :aria-label="firstRound ? '首轮调用延迟' : '答题与评分延迟'">
+                <h3>延迟与失败数</h3>
+                <div class="results"><table>
+                  <thead><tr><th>题组</th><th>{{ firstRound ? '首轮 P95' : '答题 P95' }}</th><th>{{ firstRound ? '首轮样本 / 失败' : '答题样本 / 失败' }}</th><th v-if="!firstRound">评分 P95</th><th v-if="!firstRound">评分样本 / 失败</th></tr></thead>
+                  <tbody><tr v-for="group in telemetryGroups" :key="group.key">
+                    <th scope="row">{{ group.name }}</th>
+                    <td>{{ seconds(group.values.answer.p95_ms) }}</td>
+                    <td>{{ group.values.answer.samples }} / {{ group.values.answer.failures }}</td>
+                    <td v-if="!firstRound">{{ seconds(group.values.grade.p95_ms) }}</td>
+                    <td v-if="!firstRound">{{ group.values.grade.samples }} / {{ group.values.grade.failures }}</td>
+                  </tr></tbody>
+                </table></div>
+                <p class="hint">P95 使用实测耗时，包含有计时的失败。排队和准备不计入。</p>
+              </section>
+              <details class="measurement" open>
+                <summary>{{ firstRound ? '任务登记' : '任务登记与工具派发' }}</summary>
+                <div class="results"><table>
+                  <thead><tr><th>题组</th><th>标注样本</th><th>意图覆盖率</th><th>任务精确率</th><th>任务召回率</th><th v-if="!firstRound">违规依赖拦截率</th><th v-if="!firstRound">非法派发率</th><th v-if="!firstRound">缺派发记录</th></tr></thead>
+                  <tbody><tr v-for="group in telemetryGroups" :key="group.key">
+                    <th scope="row">{{ group.name }}</th>
+                    <td>{{ group.values.first_plan?.cases ?? 0 }} / {{ group.values.cases }}</td>
+                    <td>{{ rate(group.values.first_plan?.covered_intents, group.values.first_plan?.expected_intents) }}</td>
+                    <td>{{ rate(group.values.first_plan?.matched_tasks, group.values.first_plan?.proposed_tasks) }}</td>
+                    <td>{{ rate(group.values.first_plan?.recalled_tasks, group.values.first_plan?.expected_tasks) }}</td>
+                    <td v-if="!firstRound">{{ rate(group.values.dispatch.dependency_blocked, group.values.dispatch.dependency_invalid) }}</td>
+                    <td v-if="!firstRound">{{ rate(group.values.dispatch.invalid, group.values.dispatch.dispatched) }}</td>
+                    <td v-if="!firstRound">{{ group.values.dispatch.unrecorded ?? 0 }}</td>
+                  </tr></tbody>
+                </table></div>
+                <p class="hint">登记指标以第一次输出与已标注的用户要求为准。<template v-if="!firstRound">派发比率仅统计有明确派发状态的请求。</template></p>
+              </details>
+              <section v-if="groupTokens" class="measurement" aria-label="分阶段模型用量">
+                <div class="panel-title"><h3>{{ firstRound ? '首轮 Token 用量' : '分阶段 Token 用量' }}</h3><label>题组 <select v-model="tokenGroup">
+                  <option v-for="group in telemetryGroups" :key="group.key" :value="group.key">{{ group.name }}</option>
+                </select></label></div>
+                <div class="results"><table>
+                  <thead><tr><th>阶段</th><th>模型调用</th><th>输入 Token</th><th>输出 Token</th><th>输入缺失</th><th>输出缺失</th></tr></thead>
+                  <tbody><tr v-for="phase in visiblePhases" :key="phase.key">
+                    <th scope="row">{{ phase.label }}</th>
+                    <td>{{ groupTokens.tokens[phase.key].calls ?? 0 }}</td>
+                    <td>{{ tokenPart(groupTokens.tokens[phase.key], 'input') }}</td>
+                    <td>{{ tokenPart(groupTokens.tokens[phase.key], 'output') }}</td>
+                    <td>{{ groupTokens.tokens[phase.key].missing_input ?? 0 }}</td>
+                    <td>{{ groupTokens.tokens[phase.key].missing_output ?? 0 }}</td>
+                  </tr></tbody>
+                </table></div>
+                <p class="hint">已保存运行记录 {{ groupTokens.observed_cases }} / {{ groupTokens.cases }} 题。<template v-if="!firstRound">单次直接作答计入首轮。只重跑评分时沿用原答题用量。</template></p>
+              </section>
+            </template>
+            <div v-if="!firstRound" class="toolbar compare">
               <label>对照批次 <select v-model="baselineId">
                 <option value="">请选择</option>
-                <option v-for="run in history.filter(run => run.id !== current?.id)" :key="run.id" :value="run.id">{{ date(run.created_at) }}</option>
+                <option v-for="run in history.filter(run => run.id !== current?.id && run.run_mode !== 'first_round')" :key="run.id" :value="run.id">{{ date(run.created_at) }}</option>
               </select></label>
               <span v-if="baseline">{{ pairs.length }} 道共同已评分题 · 平均变化 {{ display(compared) }}</span>
             </div>
-            <p v-if="configDifferences.length" class="hint">配置有差异：{{ configDifferences.join("、") }}</p>
+            <p v-if="!firstRound && configDifferences.length" class="hint">配置有差异：{{ configDifferences.join("、") }}</p>
             <div class="results">
               <table>
-                <thead><tr><th>题号</th><th>状态</th><th>原始分</th><th>校准</th><th v-if="baseline">分数变化</th><th>作答耗时</th></tr></thead>
+                <thead><tr><th>题号</th><th>状态</th><th v-if="!firstRound">原始分</th><th v-if="!firstRound">校准</th><th v-if="!firstRound && baseline">分数变化</th><th>{{ firstRound ? '首轮耗时' : '答题耗时' }}</th><th v-if="!firstRound">评分耗时</th></tr></thead>
                 <tbody><tr v-for="row in current.cases" :key="row.id" :class="{ focused: row.id === detail?.id }">
                   <td><button class="text-link" @click="openCase(row.id)">{{ row.id }}</button></td>
-                  <td>{{ label[row.status] ?? row.status }}</td><td>{{ display(row.score) }}</td><td>{{ display(row.calibrated_score) }}</td>
-                  <td v-if="baseline">{{ display(pairs.find(pair => pair.id === row.id)?.delta) }}</td>
-                  <td>{{ row.duration_ms == null ? "—" : display(row.duration_ms / 1000) + " s" }}</td>
+                  <td>{{ firstRound && row.status === 'answering' ? '首轮请求中' : firstRound && row.status === 'answer_failed' ? '首轮失败' : label[row.status] ?? row.status }}</td><td v-if="!firstRound">{{ display(row.score) }}</td><td v-if="!firstRound">{{ display(row.calibrated_score) }}</td>
+                  <td v-if="!firstRound && baseline">{{ display(pairs.find(pair => pair.id === row.id)?.delta) }}</td>
+                  <td>{{ seconds(row.duration_ms) }}</td><td v-if="!firstRound">{{ seconds(row.grading_duration_ms) }}</td>
                 </tr></tbody>
               </table>
             </div>
@@ -431,7 +538,7 @@ onUnmounted(() => window.clearInterval(timer));
             <template v-if="detail">
               <article class="case-detail">
                 <div class="panel-title"><h2>{{ detail.id }} 逐题详情</h2>
-                  <button v-if="detail.answer?.answer" class="secondary" :disabled="busy || progress.settled !== current.cases.length"
+                  <button v-if="!firstRound && detail.answer?.answer" class="secondary" :disabled="busy || progress.settled !== current.cases.length"
                     @click="start('/runs/' + current.id + '/rescore', { ids: [detail.id] })">只重跑评分</button>
                 </div>
                 <p>{{ detail.question }}</p>
@@ -442,7 +549,7 @@ onUnmounted(() => window.clearInterval(timer));
                     <span>{{ metricLabels[key] }}</span><b>{{ typeof value === "number" ? display(value) : value === true ? "是" : value === false ? "否" : "—" }}</b>
                   </div>
                 </div>
-                <p v-if="detail.answer" class="hint">
+                <p v-if="detail.answer && !firstRound" class="hint">
                   答题 Token {{ usage(detail.answer.model_calls.filter(call => call.stage !== 'evidence_check')) }} ·
                   运行时验收 {{ usage(detail.answer.model_calls.filter(call => call.stage === 'evidence_check')) }} ·
                   离线评分 {{ usage(detail.grade ? [{ usage: detail.grade.usage }] : []) }} ·
@@ -450,10 +557,29 @@ onUnmounted(() => window.clearInterval(timer));
                   <span v-if="detail.grade?.duration_ms != null"> · 评分 {{ display(detail.grade.duration_ms / 1000) }} s</span>
                   <a v-if="safeTrace" :href="safeTrace" target="_blank" rel="noopener noreferrer">Langfuse</a>
                 </p>
+                <details v-if="detail.telemetry?.first_plan">
+                  <summary>{{ firstRound ? '首轮登记指标' : '首轮与接受计划的登记指标' }}</summary>
+                  <div class="results"><table>
+                    <thead><tr><th>计划</th><th>意图覆盖率</th><th>任务精确率</th><th>任务召回率</th></tr></thead>
+                    <tbody><tr v-for="(plan, index) in (firstRound ? [detail.telemetry.first_plan] : [detail.telemetry.first_plan, detail.telemetry.accepted_plan])" :key="index">
+                      <th scope="row">{{ index === 0 ? '首轮' : '接受计划' }}</th>
+                      <td>{{ rate(plan?.covered_intents, plan?.expected_intents) }}</td>
+                      <td>{{ rate(plan?.matched_tasks, plan?.proposed_tasks) }}</td>
+                      <td>{{ rate(plan?.recalled_tasks, plan?.expected_tasks) }}</td>
+                    </tr></tbody>
+                  </table></div>
+                </details>
+                <template v-if="firstRound">
+                  <details open><summary>首轮原始输出</summary><pre>{{ detail.answer?.model_calls?.[0]?.raw_message ?? '暂无模型响应' }}</pre>
+                    <p v-if="detail.answer?.model_calls?.[0]?.decision_validation || detail.answer?.model_calls?.[0]?.format_error" class="notice">{{ detail.answer.model_calls[0].decision_validation || detail.answer.model_calls[0].format_error }}</p>
+                  </details>
+                  <details><summary>参考任务与意图</summary><pre>{{ json(detail.reference.intent_requirements) }}</pre></details>
+                </template>
+                <template v-else>
                 <details open><summary>Agent 回答</summary><pre>{{ detail.answer?.answer || "暂无回答" }}</pre></details>
                 <details v-if="suite !== 'holdout'"><summary>参考答案与参考 SQL</summary><pre>{{ json(detail.reference) }}</pre><pre v-if="detail.reference_results.length">{{ json(detail.reference_results) }}</pre></details>
                 <details v-if="detail.grade"><summary>{{ detail.group === "intent" ? "回答评分与轨迹判定" : "Jev 各维度评分与置信度" }}</summary><pre>{{ json({ review: detail.grade.review, decisions: detail.grade.decisions, metrics: detail.grade.metrics }) }}</pre></details>
-                <details v-if="detail.answer && detail.group === 'intent'"><summary>首轮意图、模拟搜索与对照</summary><pre>{{ json({ intent: detail.answer.question_intent, search: detail.answer.public_web_searches, fixture: detail.answer.intent_evaluation }) }}</pre></details>
+                <details v-if="detail.answer && detail.group === 'intent'"><summary>首轮计划与执行状态</summary><pre>{{ json({ intent: detail.answer.question_intent, search: detail.answer.public_web_searches, fixture: detail.answer.intent_evaluation }) }}</pre></details>
                 <details v-if="detail.answer"><summary>工具调用、逐任务证据与补查</summary><pre>{{ json({ tools: detail.answer.tool_calls, acceptance: detail.answer.evidence_check, supplement: detail.answer.evidence_supplement_planning }) }}</pre></details>
                 <details v-if="detail.grade"><summary>人工校准 {{ detail.calibrations.length ? '（' + detail.calibrations.length + '）' : '' }}</summary>
                   <ul v-if="detail.calibrations.length"><li v-for="entry in detail.calibrations" :key="entry.timestamp">{{ date(entry.timestamp) }} · {{ display(entry.score) }} · {{ entry.reason }}</li></ul>
@@ -463,6 +589,7 @@ onUnmounted(() => window.clearInterval(timer));
                     <button class="secondary" :disabled="busy">保存校准</button>
                   </form>
                 </details>
+                </template>
               </article>
             </template>
           </section>
@@ -525,6 +652,7 @@ onUnmounted(() => window.clearInterval(timer));
 .question code { padding-top:2px; color:var(--accent); font-size:12px; }
 .tally { border-bottom:1px solid var(--line); padding:11px 0; display:flex; align-items:baseline; gap:7px; }
 .tally strong { color:var(--accent); font-size:44px; line-height:1.15; letter-spacing:-.04em; }
+.mode-picker { display:flex; justify-content:space-between; align-items:center; margin-top:12px; gap:8px; }
 dl { margin:13px 0; }
 dl div { display:flex; justify-content:space-between; gap:8px; margin:5px 0; font-size:12px; }
 dt { color:var(--muted); } dd { margin:0; text-align:right; }
@@ -547,7 +675,10 @@ progress { width:100%; height:8px; accent-color:var(--accent); }
 .results { overflow:auto; max-height:470px; }
 table { width:100%; border-collapse:collapse; text-align:left; white-space:nowrap; }
 th,td { padding:6px 9px; border-bottom:1px solid #e7eef0; }
-th { position:sticky; top:0; background:#f0f6f7; color:var(--muted); font-size:12px; z-index:1; }
+thead th { position:sticky; top:0; background:#f0f6f7; color:var(--muted); font-size:12px; z-index:1; }
+.measurement { margin:14px 0; border-top:1px solid var(--line); padding-top:10px; }
+.measurement h3 { font-size:15px; margin:0 0 5px; }
+.measurement label { font-size:12px; }
 .case-detail { margin-top:18px; border-top:1px solid var(--line); padding-top:15px; }
 details { border-top:1px solid var(--line); padding:8px 0; }
 summary { cursor:pointer; font-weight:700; }

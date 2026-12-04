@@ -90,6 +90,7 @@ function showRecord(record: HistoryRecord) {
     timeout: "本次问答超时，记录已保存，可以重新提问。",
     provider_error: "模型服务暂不可用，本次失败记录已保存。",
     retrieval_error: "文献检索失败，本次失败记录已保存。",
+    initial_decision_format_failed: "首轮任务计划无法读取，本次失败记录已保存。",
     worker_error: "文献问答处理失败，本次失败记录已保存。",
     service_restarted: "服务在处理期间中断，本次记录已保存，可以重新提问。",
   };
@@ -355,14 +356,6 @@ load();
                 ><template v-else>{{ part.text }}{{ part.after }}</template></template
               >
             </p>
-          </div>
-          <div v-if="answer.public_web_sources?.length" class="lit-note">
-            <h3>网页来源</h3>
-            <ol>
-              <li v-for="source in answer.public_web_sources" :key="source.index" :value="source.index">
-                <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a>
-              </li>
-            </ol>
           </div>
           <p v-if="answer.citations.length" class="caveat lit-note">
             回答依据本次取得的文献或实验数据；引用用于追溯来源，不替代对研究结论和适用条件的判断。

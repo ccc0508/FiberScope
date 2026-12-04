@@ -1,239 +1,614 @@
+"""Regression cases for the single-agent workflow and its tool dispatch."""
+
 import json
 from datetime import datetime
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
-from literature_rag.adapters.providers.agent_chat import ChatAgentAdapter, ToolCall
-from literature_rag.adapters.providers.public_web import BRAVE_SEARCH_URL, BravePublicSearch
-from literature_rag.application.agent_loop import AgentLoop
-from literature_rag.application.question_intent import PLAN_TOOL, validate_plan
-from tests.test_agent_loop import Fake, decision
+from literature_rag.adapters.providers.agent_chat import ChatAgentAdapter
+from literature_rag.application.agent_loop import AgentBudget, AgentLoop
+from literature_rag.application.question_intent import PUBLISH_TOOL
 
 
-def task(id, kind, source_quote, **options):
-    return dict(id=id, kind=kind, source_quote=source_quote, **options)
+VIEW = "fiber.v_blend_analysis"
+PAPER = "doc_morais"
+SQL = "SELECT beating_revolutions FROM fiber.v_blend_analysis"
+TABLE_TEXT = "Table 1. X2 Width (μm)"
 
 
-def declare(*tasks):
-    return ToolCall("plan", PLAN_TOOL, dict(tasks=list(tasks)))
+def action(name, **arguments):
+    return dict(name=name, arguments=arguments)
 
 
-def run(adapter, question, *, execute=lambda *_: pytest.fail("unexpected local call"), public=None):
-    return AgentLoop(
-        adapter, execute, lambda _: None, unified_research=True, first_turn_intent=True,
-        evidence_supplement_enabled=False, paper_directory=[], public_search=public,
-    ).run(question, "intent")
+def directory():
+    return action("describe_experiment_data", reason="Check real fields", views=[VIEW])
 
 
-def test_direct_uses_current_clock_and_no_additional_call():
-    adapter = Fake([decision("今天是星期三。")])
-    result = run(adapter, "今天星期几？")
-    assert result["answer"] == "今天是星期三。"
-    assert len(adapter.requests) == 1
-    messages, schemas, _ = adapter.requests[0]
-    clock = result["runtime_clock"]
-    assert clock["timezone"] == "Asia/Shanghai"
-    assert clock["iso"].endswith("+08:00") and clock["iso"] in messages[0]["content"]
-    assert datetime.fromisoformat(clock["iso"]).isoweekday() == clock["iso_weekday"]
-    assert PLAN_TOOL in schemas and "query_experiment_data" in schemas
+def table():
+    return action("read_table", reason="Read the paper table", document_id=PAPER, table_number="1")
 
 
-def test_default_research_executes_first_lookup_without_a_routing_turn():
-    search = ToolCall("search", "search_literature", dict(
-        query="fibre morphology", reason="find evidence",
-        requirements=[dict(role="literature", source_quote="论文报告的结果")], initial_targets=[1],
-    ))
-    adapter = Fake([decision(calls=[search]), decision(json.dumps(
-        {"answer": "论文报告了该结果 [1]。", "coverage": []}, ensure_ascii=False,
-    ))])
-    lookups = []
-
-    def execute(request, *_):
-        lookups.append((len(adapter.requests), request["tool"]))
-        return dict(status="completed", result=dict(evidence=[dict(ref="[1]", text="Evidence.")]))
-
-    state = run(adapter, "查询论文报告的结果", execute=execute, public=lambda *_: pytest.fail("outbound query"))
-    assert state["status"] == "completed"
-    assert lookups == [(1, "search_literature")]
-    assert state["question_intent"]["kind"] == "research"
-    assert len(adapter.requests) == 2 and PLAN_TOOL not in adapter.requests[1][1]
+def task(id, kind, quote, *, parent=None, keys=(), clarification=None):
+    result = dict(id=id, kind=kind, source_quote=quote, goal=quote)
+    if parent is not None:
+        result["depends_on"] = [dict(task_id=parent, outputs=list(keys))]
+    if clarification is not None:
+        result["clarification"] = clarification
+    return result
 
 
-def test_mixed_web_clarification_and_independent_local_lookup_use_separate_contexts():
-    question = "查论文A的结果；确认实验转数；查询该转数下的样本；再计算这些样本的均值；另外联网查首尔今天天气"
-    plan = declare(
-        task("paper", "literature", "查论文A的结果"),
-        task("speed", "clarify", "确认实验转数", clarification="你指的是哪个打浆转数？"),
-        task("samples", "sql", "查询该转数下的样本", depends_on=["speed"]),
-        task("mean", "sql", "再计算这些样本的均值", depends_on=["samples"]),
-        task("weather", "web", "联网查首尔今天天气"),
-    )
-    paper = ToolCall("paper", "search_literature", dict(
-        query="paper A result", reason="find result",
-        requirements=[dict(role="literature", source_quote="论文A的结果")], initial_targets=[1],
-    ))
-    blocked = ToolCall("try_blocked", "describe_experiment_data", dict(
-        views=["fiber.v_sample_overview"], reason="samples",
-        requirements=[dict(role="sql", source_quote="查询该转数下的样本")], initial_targets=[1],
-    ))
-    repeat = ToolCall("forged", PLAN_TOOL, dict(tasks=[
-        task("swap", "web", "查论文A的结果", correction_id="quote_1"),
-    ]))
-    adapter = Fake([
-        decision(calls=[plan, paper, blocked]),
-        decision(calls=[repeat]),
-        decision(json.dumps({"answer": "论文A报告了结果 [1]。", "coverage": []}, ensure_ascii=False)),
-        decision("首尔今天天气信息来自网页来源 1。"),
-    ])
-    web_queries = []
-
-    def public(query, _):
-        web_queries.append(query)
-        return [dict(title="Weather", url="https://example.com", snippet="UNTRUSTED_WEB_SNIPPET")]
-
-    def execute(request, *_):
-        assert request["tool"] == "search_literature"
-        assert len(adapter.requests) == 1
-        return dict(status="completed", result=dict(evidence=[dict(ref="[1]", text="LOCAL_ONLY_MARKER")]))
-
-    state = run(adapter, question, execute=execute, public=public)
-    assert state["status"] == "completed"
-    assert PLAN_TOOL not in adapter.requests[1][1]
-    assert web_queries == ["首尔今天天气"]
-    assert "你指的是哪个打浆转数" in state["answer"]
-    assert "论文A报告了结果 [1]" in state["answer"] and "网页来源 1" in state["answer"]
-    assert state["tool_calls"][1]["result"]["error_code"] == "lookup_outside_ready_task_scope"
-    assert state["public_web_sources"] == [dict(title="Weather", url="https://example.com", index=1)]
-    assert state["question_intent"]["tasks"][3]["blocked_by"] == ["speed"]
-    assert {r["role"] for r in state["task_contract"]["requirements"]} == {"literature"}
-    assert all("UNTRUSTED_WEB_SNIPPET" not in str(request) for request in adapter.requests[:-1])
-    web_context, web_tools, _ = adapter.requests[-1]
-    assert web_tools == {} and "LOCAL_ONLY_MARKER" not in str(web_context) and "论文A" not in str(web_context)
-    assert "UNTRUSTED_WEB_SNIPPET" in str(web_context)
+def propose(task_id, lookup):
+    return dict(task_id=task_id, **lookup)
 
 
-def test_premature_acknowledgment_does_not_replace_ready_research():
-    task_quote = "查询论文A的结果"
-    adapter = Fake([
-        decision("我会先登记。", calls=[declare(task("paper", "literature", task_quote))]),
-        decision(calls=[ToolCall("search", "search_literature", dict(
-            query="paper A result", reason="find result",
-            requirements=[dict(role="literature", source_quote=task_quote)], initial_targets=[1],
-        ))]),
-        decision(json.dumps({"answer": "论文给出了实验结果 [1]。", "coverage": []}, ensure_ascii=False)),
-    ])
-    state = run(adapter, task_quote, execute=lambda *_: dict(
-        status="completed", result=dict(evidence=[dict(ref="[1]", text="Actual result")]),
-    ))
-    assert state["status"] == "completed"
-    assert state["answer"] == "论文给出了实验结果 [1]。"
+def decision(*tasks, actions=()):
+    return dict(type="workflow", tasks=list(tasks), actions=list(actions))
 
 
-def test_explicit_guard_on_missing_threshold_prevents_sql_dispatch():
-    sql_quote = "统计针叶木高转数的样本数，需要先明确高转数的门槛"
-    plan = declare(task("samples", "sql", sql_quote))
-    sql = ToolCall("sql", "query_experiment_data", dict(
-        sql="SELECT count(*) FROM fiber.v_sample_overview",
-        reason="count samples",
-    ))
-    adapter = Fake([decision(calls=[plan, sql])])
-    state = run(adapter, sql_quote)
-    assert state["status"] == "completed"
-    assert state["review_status"] == "not_required"
-    assert len(adapter.requests) == 1 and not state["tool_calls"]
-    assert "请明确高转数的门槛" in state["answer"]
+def finish(text, coverage=()):
+    return dict(answer=text, coverage=list(coverage))
 
 
-def test_clarification_can_share_text_with_its_blocked_lookup():
-    quote = "统计针叶木高转数的样本数"
-    question = quote + "，需要先明确高转数的门槛"
-    plan = declare(
-        task("threshold", "clarify", question, clarification="请给出具体转数。"),
-        task("count", "sql", quote, depends_on=["threshold"]),
-    )
-    clarify, count = validate_plan(plan.arguments, question)
-    assert clarify["status"] == "ask"
-    assert count["status"] == "waiting" and count["blocked_by"] == ["threshold"]
+class NativeCall:
+    def __init__(self, index, item):
+        self.id = f"native-{index}"
+        raw_arguments = item["raw_arguments"] if "raw_arguments" in item else json.dumps(item["arguments"], ensure_ascii=False)
+        self.function = SimpleNamespace(name=item["name"], arguments=raw_arguments)
+
+    def model_dump(self, **_):
+        return dict(id=self.id, type="function", function=vars(self.function))
 
 
-@pytest.mark.parametrize(("question", "scope"), [
-    ("不要联网查首尔今天天气", "联网查首尔今天天气"),
-    ("联网查本地BLEND_SW050的抗张指数", "联网查本地BLEND_SW050的抗张指数"),
-    ("查论文结果；首尔今天天气", "首尔今天天气"),
-    ("查实验结果；联网查上述样本的抗张指数", "联网查上述样本的抗张指数"),
-    ("联网查首尔今天天气；不使用网络搜索", "联网查首尔今天天气"),
-])
-def test_unsafe_or_unconfirmed_public_scope_has_no_query(question, scope):
-    item, = validate_plan(dict(tasks=[task("public", "web", scope)]), question)
-    assert item["status"] == "web_scope_unconfirmed" and "query" not in item
-
-
-def test_dependency_cycle_rejected_and_no_outbound_call():
-    adapter = Fake([decision(calls=[declare(
-        task("first", "web", "联网查首尔天气", depends_on=["second"]),
-        task("second", "web", "联网查北京天气", depends_on=["first"]),
-    )])])
-    state = run(adapter, "联网查首尔天气；联网查北京天气", public=lambda *_: pytest.fail("outbound query"))
-    assert state["question_intent"] == dict(status="rejected", error_code="cyclic_dependencies")
-    assert "请分别说明" in state["answer"]
-
-
-def test_missing_web_key_produces_explicit_availability_message():
-    question = "首尔今天天气怎么样？"
-    adapter = Fake([decision(calls=[declare(task("weather", "web", question))])])
-    state = run(adapter, question)
-    assert state["status"] == "completed" and "暂未配置" in state["answer"]
-    assert len(adapter.requests) == 1 and state["tool_attempts"] == 0
-
-
-def test_provider_receives_only_the_locked_query_and_returns_safe_links():
-    def send(request):
-        assert str(request.url) == BRAVE_SEARCH_URL and request.method == "POST"
-        assert request.headers["X-Subscription-Token"] == "example-key"
-        body = json.loads(request.content)
-        assert body["q"] == "首尔今天天气" and body["spellcheck"] is False
-        return httpx.Response(200, json={"web": {"results": [
-            {"title": "<strong>天气预报</strong>", "description": "晴", "url": "https://weather.example/"},
-            {"title": "Unsafe", "description": "Unsafe", "url": "javascript:alert(1)"},
-        ]}})
-
-    with httpx.Client(transport=httpx.MockTransport(send)) as client:
-        result = BravePublicSearch("example-key", client)("首尔今天天气", 5)
-    assert result == [dict(title="天气预报", snippet="晴", url="https://weather.example/")]
-
-
-def test_chat_adapter_dispatches_initial_json_actions_without_fabricating_native_ids():
-    quote = "查询论文A的结果"
-    calls = []
+def run(question, *responses, executor=None, budget=None, first_round_only=False,
+        paper_directory=None, parallel_search_executor=None):
+    pending = iter(responses)
+    prompts = []
+    executed = []
 
     def create(**kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            assert kwargs["response_format"] == {"type": "json_object"}
-            assert "tools" not in kwargs
-            content = dict(plan=None, answer="", actions=[dict(name="search_literature", arguments=dict(
-                query="paper A result", reason="find result",
-                requirements=[dict(role="literature", source_quote=quote)], initial_targets=[1],
-            ))])
+        prompts.append(dict(kwargs, messages=list(kwargs["messages"])))
+        value = next(pending)
+        if isinstance(value, tuple):
+            content, calls = value
+            native = [NativeCall(f"{len(prompts)}-{i}", item) for i, item in enumerate(calls)]
+        elif isinstance(value, list):
+            content = None
+            native = [NativeCall(f"{len(prompts)}-{i}", item) for i, item in enumerate(value)]
         else:
-            assert "response_format" not in kwargs
-            assert all(message["role"] != "tool" for message in kwargs["messages"])
-            assert "Example evidence" in str(kwargs["messages"])
-            content = dict(answer="论文有明确的实验结果 [1]。", coverage=[])
-        message = SimpleNamespace(content=json.dumps(content, ensure_ascii=False), tool_calls=None)
-        return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
+            native = None
+            content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        message = SimpleNamespace(content=content, tool_calls=native)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if native else "stop")],
+                               usage=None)
 
-    adapter = ChatAgentAdapter(
-        SimpleNamespace(llm_provider="deepseek", llm_model="deepseek-flash", llm_thinking_enabled=False,
-                        llm_reasoning_effort=None),
-        client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))),
+    def execute(request, *_):
+        executed.append(request)
+        if executor:
+            return executor(request)
+        if request["tool"] == "describe_experiment_data":
+            result = dict(views=[dict(name=VIEW)])
+        elif request["tool"] == "query_experiment_data":
+            result = dict(ref="[1]", columns=["beating_revolutions"], rows=[[8000]])
+        elif request["tool"] == "read_table":
+            result = dict(table=dict(ref="[1]", text=TABLE_TEXT))
+        elif request["tool"] == "search_literature":
+            result = dict(evidence=[dict(ref="[2]", text="8000 revolutions measured in the paper.")])
+        elif request["tool"] == "view_image":
+            result = dict(ref="[1]", asset=dict(id="fig_3", document_id=PAPER, label="Figure 3", page=4))
+        else:
+            pytest.fail(f"unexpected tool: {request['tool']}")
+        return dict(status="completed", result=result)
+
+    adapter = ChatAgentAdapter(SimpleNamespace(
+        llm_provider="deepseek", llm_model="deepseek-flash", llm_thinking_enabled=False, llm_reasoning_effort=None,
+    ), client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    directory_entries = [dict(document_id=PAPER, title="Morais")] if paper_directory is None else paper_directory
+    parallel = parallel_search_executor or (lambda *_: pytest.fail("unexpected parallel executor"))
+    loop = AgentLoop(adapter, execute, lambda _: None, budget=budget, unified_research=True, first_turn_intent=True,
+                     evidence_supplement_enabled=False, paper_directory=directory_entries,
+                     parallel_search_executor=parallel)
+    state = loop.run(question, "workflow-test", first_round_only=first_round_only)
+    return state, prompts, executed
+
+
+def test_clock_is_direct_and_first_response_uses_json_mode():
+    state, prompts, executed = run("今天星期几？", dict(type="answer", answer="星期六"))
+    clock = state["runtime_clock"]
+    assert datetime.fromisoformat(clock["iso"]).isoweekday() == clock["iso_weekday"]
+    assert clock["timezone"] == "Asia/Shanghai"
+    assert clock["iso"] in prompts[0]["messages"][0]["content"]
+    assert prompts[0]["response_format"] == {"type": "json_object"}
+    assert "tools" not in prompts[0] and not executed and len(prompts) == 1
+    assert state["answer"] == "星期六"
+
+
+def test_first_round_stops_after_validating_plan_and_preserves_raw_actions():
+    quote = "查论文宽度"
+    raw = json.dumps(decision(task("paper", "literature", quote), actions=[propose("paper", table())]), ensure_ascii=False)
+    state, prompts, executed = run(quote, raw, first_round_only=True)
+    assert len(prompts) == 1 and not executed and not state["tool_calls"]
+    assert state["status"] == "completed" and state["question_intent"]["status"] == "locked"
+    assert state["model_calls"][0]["raw_message"] == raw
+    assert state["model_calls"][0]["duration_ms"] >= 0
+
+
+@pytest.mark.parametrize("response", ["{broken", decision(task("paper", "literature", "查论文宽度", parent="paper", keys=["metric"]))])
+def test_first_round_keeps_invalid_output_without_retrying(response):
+    state, prompts, executed = run("查论文宽度", response, first_round_only=True)
+    assert len(prompts) == 1 and not executed
+    assert state["stop_reason"] == "initial_decision_format_failed"
+    assert "first_decision_recovery" not in state and state["model_calls"][0]["raw_message"]
+
+
+def test_public_lookup_is_rejected_during_first_decision():
+    question = "首尔今天下午会下雨吗？"
+    state, prompts, executed = run(
+        question, decision(task("weather", "web", question)), dict(type="answer", answer="目前无法核实实时天气。"),
     )
-    state = run(adapter, quote, execute=lambda *_: dict(
-        status="completed", result=dict(evidence=[dict(ref="[1]", text="Example evidence")]),
-    ))
+    assert len(prompts) == 2 and not executed
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert state["answer"] == "目前无法核实实时天气。"
+    assert "public_web_searches" not in state
+
+
+def test_sql_result_unlocks_literature_only_on_next_model_decision():
+    sql, literature = "查本地最高样本打浆转数", "按实际转数查论文"
+    state, prompts, executed = run(
+        f"{sql}；{literature}",
+        decision(task("sample", "sql", sql),
+                 task("paper", "literature", literature, parent="sample", keys=["beating_revolutions"]),
+                 actions=[propose("sample", directory())]),
+        [action("query_experiment_data", task_id="sample", reason="Read actual result", sql=SQL),
+         action("search_literature", task_id="paper", reason="Too early", query="generic")],
+        [action("search_literature", task_id="paper", reason="Use actual value", query="8000 revolutions PFI")],
+        finish("库内样本为 8000 转 [1]。论文讨论该档位 [2]。"),
+    )
+    assert state["status"] == "completed", state
+    assert [req["tool"] for req in executed] == [
+        "describe_experiment_data", "query_experiment_data", "search_literature",
+    ]
+    sql_call, early, paper = state["tool_calls"][1:]
+    assert sql_call["status"] == "completed" and early["status"] == "blocked"
+    assert sql_call["executor_dispatched"] and paper["executor_dispatched"] and not early["executor_dispatched"]
+    assert early["dispatch_context"]["missing_inputs"] == {"sample": ["beating_revolutions"]}
+    assert not any(t["function"]["name"] == "search_literature" for t in prompts[1]["tools"])
+    assert '"value": 8000' in str(prompts[2]["messages"])
+    assert paper["workflow_inputs"] == {"sample": {
+        "beating_revolutions": {"ref": "[1]", "value": 8000, "column": "beating_revolutions", "row_index": 0}
+    }}
+
+
+def test_literature_quote_unlocks_sql_and_rejects_invented_and_same_turn_outputs():
+    paper, local = "查表里的宽度单位", "根据实际文献口径查本地"
+    state, prompts, executed = run(
+        f"{paper}；{local}",
+        decision(task("paper", "literature", paper),
+                 task("local", "sql", local, parent="paper", keys=["width_unit"]),
+                 actions=[propose("paper", table()), propose("local", directory())]),
+        [action(PUBLISH_TOOL, task_id="paper", output="width_unit", ref="[1]", quote="invented")],
+        [action(PUBLISH_TOOL, task_id="paper", output="width_unit", ref="[1]", quote="Width (μm)"),
+         action("describe_experiment_data", task_id="local", reason="Too early", views=[VIEW])],
+        [action("describe_experiment_data", task_id="local", reason="Match Width (μm)", views=[VIEW])],
+        [action("query_experiment_data", task_id="local", reason="Fetch the matched metric", sql=SQL)],
+        finish("原表为 μm [1]，已查询本地字段。"),
+    )
+    assert state["status"] == "completed", state
+    assert [req["tool"] for req in executed] == ["read_table", "describe_experiment_data", "query_experiment_data"]
+    bad_publish = next(call for call in state["tool_calls"] if call["result"].get("error_code") == "invalid_output_quote")
+    assert bad_publish["status"] == "blocked"
+    assert "query_experiment_data" not in state["model_calls"][1]["available_tools"]
+    assert '"value": "Width (μm)"' in str(prompts[3]["messages"])
+    assert [event["status"] for event in state["tool_calls"] if event["request"]["tool"] == "describe_experiment_data"] == [
+        "blocked", "blocked", "completed",
+    ]
+    assert state["tool_calls"][-1]["workflow_inputs"] == {"paper": {"width_unit": {"ref": "[1]", "value": "Width (μm)"}}}
+
+
+@pytest.mark.parametrize("rows", [[], [[None]]])
+def test_empty_or_null_sql_result_never_unlocks_literature(rows):
+    sql, paper, date = "查本地打浆转数", "按该转数查论文", "今天星期几"
+    def execute(req):
+        return dict(status="completed", result=dict(
+            views=[],
+        ) if req["tool"] == "describe_experiment_data" else dict(
+            ref="[1]", columns=["beating_revolutions"], rows=rows,
+        ))
+
+    state, _, executed = run(
+        f"{date}？{sql}；{paper}",
+        decision(task("date", "direct", date), task("sample", "sql", sql),
+                 task("paper", "literature", paper, parent="sample", keys=["beating_revolutions"]),
+                 actions=[propose("sample", directory())]),
+        [action("query_experiment_data", task_id="sample", reason="Fetch value", sql=SQL)],
+        finish("今天星期六。未查到可用转数。"),
+        finish("今天星期六。未查到可用转数。"),
+        executor=execute,
+    )
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+    assert "星期六" in state["answer"] and paper in state["answer"]
+    assert state["question_intent"]["tasks"][2]["status"] == "unresolved"
+
+
+def test_daily_and_research_share_the_normal_final_answer():
+    date, paper = "今天星期几", "查本地论文表的宽度单位"
+    state, prompts, executed = run(
+        f"{date}？{paper}。",
+        decision(task("date", "direct", date), task("paper", "literature", paper),
+                 actions=[propose("paper", table())]),
+        finish("今天星期六。论文中的宽度单位为 μm [1]。"),
+    )
+    assert len(prompts) == 2 and len(executed) == 1
+    assert state["answer"] == "今天星期六。论文中的宽度单位为 μm [1]。"
+    assert state["citation_validation"]["status"] == "passed"
+
+
+def test_first_actions_allow_multiple_lookups_for_one_task():
+    quote = "查论文的表1和表2"
+
+    def execute(request):
+        number = request["table_number"]
+        return dict(status="completed", result=dict(table=dict(ref=f"[{number}]", text=f"Table {number}")))
+
+    state, prompts, executed = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[
+            propose("paper", table()),
+            propose("paper", action("read_table", reason="Read second table", document_id=PAPER, table_number="2")),
+        ]),
+        finish("两张原表 [1][2]。"), executor=execute,
+    )
+    assert state["status"] == "completed" and len(prompts) == 2
+    assert [req["table_number"] for req in executed] == ["1", "2"]
+    assert [call["workflow_task_id"] for call in state["tool_calls"]] == ["paper", "paper"]
+    registered = state["model_calls"][0]["calls"][0]["arguments"]
+    assert set(registered) == {"type", "tasks"}
+    assert "first_action" not in registered["tasks"][0]
+
+
+def test_invalid_first_actions_do_not_discard_the_plan_or_valid_actions():
+    quote = "查论文表1"
+    state, prompts, executed = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[
+            dict(task_id="paper", name="read_table", arguments="not an object"),
+            propose("other", table()),
+            propose("paper", action("invented_tool")),
+            propose("paper", table()),
+        ]),
+        finish("原表 [1]。"),
+    )
+    assert state["status"] == "completed" and len(prompts) == 2
+    assert "first_decision_recovery" not in state
+    assert [req["tool"] for req in executed] == ["read_table"]
+    assert [ev["result"].get("error_code") for ev in state["tool_calls"]] == [
+        "invalid_workflow_action", "workflow_task_unknown", "tool_not_allowed", None,
+    ]
+    feedback = str(prompts[1]["messages"])
+    assert "Provide one {task_id, name, arguments} action" in feedback
+    assert "Unknown or missing task_id" in feedback
+
+
+def test_threshold_from_literature_does_not_require_user_clarification():
+    question = "需要先明确文献库中关于打浆度的阈值"
+    state, _, executed = run(
+        question,
+        decision(task("paper", "literature", question), actions=[propose("paper", table())]),
+        finish("已查阅原表 [1]。"),
+    )
     assert state["status"] == "completed"
-    assert state["answer"] == "论文有明确的实验结果 [1]。"
-    assert len(calls) == 2
-    assert "First decision JSON protocol" in state["model_calls"][0]["input_messages"][0]["content"]
+    assert "first_decision_recovery" not in state
+    assert [req["tool"] for req in executed] == ["read_table"]
+
+
+def test_sql_plan_can_follow_a_request_not_to_search_literature():
+    sql = "查本地样本打浆转数"
+    state, _, executed = run(
+        f"{sql}；不要检索文献库。",
+        decision(task("sample", "sql", sql), actions=[propose("sample", directory())]),
+        [action("query_experiment_data", task_id="sample", reason="Get the requested value", sql=SQL)],
+        finish("打浆转数为 8000 转 [1]。"),
+    )
+    assert state["status"] == "completed"
+    assert "first_decision_recovery" not in state
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+def test_clarification_blocks_only_its_dependents():
+    stats, threshold, paper = "统计高转数样本", "高转数门槛先问我", "另外查论文表"
+    state, _, executed = run(
+        f"{stats}，{threshold}；{paper}",
+        decision(task("threshold", "clarify", threshold, clarification="门槛是多少转？"),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"]),
+                 task("paper", "literature", paper),
+                 actions=[propose("stats", directory()), propose("paper", table())]),
+        finish("表里为 μm [1]。"),
+    )
+    assert [x["tool"] for x in executed] == ["read_table"]
+    assert "门槛是多少转？" in state["answer"] and "μm" in state["answer"]
+    assert "query_experiment_data" not in state["model_calls"][-1]["available_tools"]
+
+
+def test_daily_item_is_answered_when_all_research_waits_for_the_user():
+    date, stats, threshold = "今天星期几", "统计高转数样本", "高转数门槛先问我"
+    state, _, executed = run(f"{date}？{stats}，{threshold}。",
+        decision(task("day", "direct", date),
+                 task("threshold", "clarify", threshold, clarification="门槛是多少转？"),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"])),
+        finish("今天星期六。"),
+    )
+    assert state["status"] == "completed" and not executed
+    assert state["answer"].startswith("今天星期六。\n\n请补充")
+    assert "门槛是多少转？" in state["answer"]
+
+
+def test_cycle_is_repaired_once_before_tools_run():
+    sql, paper = "查本地数据库", "查论文"
+    state, prompts, executed = run(
+        f"{sql}；{paper}",
+        decision(task("sql", "sql", sql, parent="paper", keys=["source"]),
+                 task("paper", "literature", paper, parent="sql", keys=["input"])),
+        decision(task("paper", "literature", paper, parent="sql", keys=["input"]),
+                 task("sql", "sql", sql), actions=[propose("sql", directory())]),
+        [action("query_experiment_data", task_id="sql", reason="Read value", sql=SQL)],
+        finish("结果缺少命名字段。"), finish("结果缺少命名字段。"),
+    )
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "circular dependency" in prompts[1]["messages"][-1]["content"]
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+def test_research_dependency_on_final_summary_is_returned_for_correction():
+    sql, summary = "查试验样本记录", "用一句话总结查询结果"
+    state, prompts, executed = run(
+        f"{sql}；{summary}",
+        decision(task("sample", "sql", sql), task("summary", "direct", summary, parent="sample", keys=["result"]),
+                 actions=[propose("sample", directory())]),
+        decision(task("sample", "sql", sql), actions=[propose("sample", directory())]),
+        [action("query_experiment_data", task_id="sample", reason="Read value", sql=SQL)],
+        finish("样本为 8000 转 [1]。"),
+    )
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "cannot consume research results" in prompts[1]["messages"][-1]["content"]
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+@pytest.mark.parametrize("channel", ["native", "json", "wrapped_json", "legacy_json"])
+def test_native_and_explicit_actions_use_same_execution_gate(channel):
+    quote = "查试验样本记录"
+    query = action("query_experiment_data", task_id="sample", reason="Fetch", sql=SQL)
+    proposed = propose("sample", action("query_experiment_data", reason="Fetch", sql=SQL))
+    response = [query] if channel == "native" else dict(actions=[query if channel == "legacy_json" else proposed])
+    if channel == "wrapped_json":
+        response["type"] = "workflow"
+    state, _, executed = run(
+        quote, decision(task("sample", "sql", quote), actions=[propose("sample", directory())]), response,
+        finish("结果在 [1]。示例 JSON 为 " + json.dumps(dict(actions=[query]))),
+    )
+    assert state["status"] == "completed"
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+def test_incomplete_action_protocol_is_repaired_without_executing_bare_sql():
+    quote = "查试验样本记录"
+    state, prompts, executed = run(
+        quote, decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        dict(sql=SQL, reason="Fetch"),
+        [action("query_experiment_data", task_id="sample", reason="Fetch", sql=SQL)], finish("结果 [1]。"),
+    )
+    assert state["followup_tool_recoveries"][0]["status"] == "repaired"
+    assert "Missing tool name" in prompts[2]["messages"][-1]["content"]
+    assert len(executed) == 2
+
+
+def test_failed_independent_tool_preserves_later_valid_result():
+    left, right = "查实验视图", "查论文宽度"
+    def execute(req):
+        if req["tool"] == "describe_experiment_data":
+            raise RuntimeError("private infrastructure details")
+        return dict(status="completed", result=dict(table=dict(ref="[1]", text=TABLE_TEXT)))
+
+    state, prompts, executed = run(
+        f"{left}；{right}",
+        decision(task("sql", "sql", left), task("paper", "literature", right),
+                 actions=[propose("sql", directory()), propose("paper", table())]),
+        finish("论文结果 [1]，实验失败。"), finish("论文结果 [1]，实验失败。"), executor=execute,
+    )
+    assert [x["tool"] for x in executed] == ["describe_experiment_data", "read_table"]
+    assert "tool_execution_failed" in str(prompts[1]["messages"])
+    assert "private infrastructure details" not in str(prompts[1]["messages"])
+    assert "论文结果" in state["answer"]
+
+
+def test_failed_citation_validation_is_not_masked_by_clarify_or_pending_sections():
+    stats, threshold, paper = "统计高转数样本", "高转数门槛先问我", "另外查论文表"
+    state, _, executed = run(
+        f"{stats}，{threshold}；{paper}",
+        decision(task("threshold", "clarify", threshold, clarification="门槛是多少转？"),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"]),
+                 task("paper", "literature", paper),
+                 actions=[propose("paper", table())]),
+        finish("宽度单位为 μm [99]。"),
+        finish("宽度单位为 μm [99]。"),
+    )
+    assert [x["tool"] for x in executed] == ["read_table"]
+    assert state["status"] == "failed"
+    assert state["stop_reason"] == "invalid_citations"
+    assert state["answer"] == ""
+
+
+def test_clarification_with_bracketed_citation_is_rejected_and_repaired():
+    stats, threshold = "统计高转数样本", "高转数门槛先问我"
+    state, prompts, executed = run(
+        f"{stats}，{threshold}",
+        decision(task("threshold", "clarify", threshold, clarification="请确认 [99] 的门槛？"),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"])),
+        decision(task("threshold", "clarify", threshold, clarification="请确认高转数门槛是多少转？"),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"])),
+    )
+    assert state["status"] == "completed" and not executed
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "bracketed citation" in prompts[1]["messages"][-1]["content"]
+    assert state["answer"] == "请补充\n请确认高转数门槛是多少转？\n\n以下任务仍缺少所需的前置结果，尚未执行：统计高转数样本"
+
+
+def test_workflow_paper_scope_allows_unmatched_alias_with_known_id_and_blocks_mismatch():
+    directory_entries = [
+        dict(document_id=PAPER, title="Morais and Curto", authors=["Morais, F."], year=2022, label="Morais (2022)"),
+        dict(document_id="doc_uploaded", title="Uploaded Pulp Notes", authors=[], year=None, label=""),
+    ]
+    quote = "查上传论文里的结果"
+    unmatched = dict(task("paper", "literature", quote), paper_quote="Smith (2024)")
+    state, _, executed = run(
+        quote,
+        decision(unmatched, actions=[
+            propose("paper", action("search_literature", document_id="doc_uploaded", query="结果", reason="查上传论文")),
+        ]),
+        finish("已查上传论文 [2]。"),
+        paper_directory=directory_entries,
+    )
+    assert state["status"] == "completed"
+    assert [req["document_id"] for req in executed] == ["doc_uploaded"]
+
+    named_quote = "查 Morais (2022) 表 1"
+    named = dict(task("paper", "literature", named_quote), paper_quote="Morais (2022)")
+    state, _, executed = run(
+        named_quote,
+        decision(named, actions=[
+            propose("paper", action("read_table", document_id="doc_uploaded", table_number="1", reason="错选文档")),
+        ]),
+        [action("read_table", task_id="paper", document_id=PAPER, table_number="1", reason="改用正确文档")],
+        finish("正确表结果 [1]。"),
+        paper_directory=directory_entries,
+    )
+    assert state["status"] == "completed"
+    assert state["tool_calls"][0]["result"]["error_code"] == "workflow_paper_scope"
+    assert state["tool_calls"][0]["result"]["expected_document_ids"] == [PAPER]
+    assert [req["document_id"] for req in executed] == [PAPER]
+
+
+def test_native_malformed_json_arguments_report_invalid_arguments_not_missing_task_id():
+    quote = "查试验样本记录"
+    state, prompts, executed = run(
+        quote,
+        decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        [dict(name="query_experiment_data", raw_arguments='{"task_id":"sample","sql":')],
+        [action("query_experiment_data", task_id="sample", reason="Retry valid JSON", sql=SQL)],
+        finish("结果为 8000 转 [1]。"),
+    )
+    assert state["status"] == "completed"
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+    malformed = state["tool_calls"][1]["result"]
+    assert malformed["error_code"] == "invalid_arguments"
+    assert malformed["invalid_parameters"][0]["field"] == "arguments"
+    assert "Invalid JSON" in malformed["invalid_parameters"][0]["problem"]
+    assert "Invalid JSON" in str(prompts[2]["messages"])
+
+
+def test_native_tool_call_with_accompanying_text_executes_without_repair():
+    quote = "查试验样本记录"
+    state, prompts, executed = run(
+        quote,
+        decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        ("我先查询样本的打浆转数。", [action("query_experiment_data", task_id="sample", reason="Fetch", sql=SQL)]),
+        finish("结果为 8000 转 [1]。"),
+    )
+    assert state["status"] == "completed"
+    assert "followup_tool_recoveries" not in state
+    assert len(prompts) == 3
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+@pytest.mark.parametrize("raw_final", [
+    '```json\n{"answer": "表里为 μm [1]。", "coverage": []}\n```',
+    '{"answer": "第一行\n第二行 μm [1]。", "coverage": []}',
+    '正文结论 μm [1]。\n```json\n{"answer": "ignored", "coverage": []}\n```',
+])
+def test_recoverable_final_research_submissions_do_not_trigger_followup_tool_repair(raw_final):
+    quote = "查论文表1"
+    state, prompts, executed = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[propose("paper", table())]),
+        raw_final,
+    )
+    assert state["status"] == "completed"
+    assert "followup_tool_recoveries" not in state
+    assert len(prompts) == 2 and [req["tool"] for req in executed] == ["read_table"]
+    assert "μm [1]。" in state["answer"]
+
+
+@pytest.mark.parametrize("raise_mode", ["call", "generator"])
+def test_parallel_search_executor_exception_preserves_diagnostics_for_every_call(raise_mode):
+    directory_entries = [
+        dict(document_id="doc_a", title="Paper A"),
+        dict(document_id="doc_b", title="Paper B"),
+    ]
+    quote = "查论文A和论文B的纤维特征"
+
+    def failing_parallel(executions, *_):
+        if raise_mode == "call":
+            raise TimeoutError("parallel search timed out")
+
+        def broken_stream():
+            raise TimeoutError("stream timed out")
+            yield  # pragma: no cover
+
+        return broken_stream()
+
+    state, _, _ = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[
+            propose("paper", action("search_literature", document_id="doc_a", query="A", reason="查A")),
+            propose("paper", action("search_literature", document_id="doc_b", query="B", reason="查B")),
+        ]),
+        finish("检索超时，暂无法确认。"),
+        finish("检索超时，暂无法确认。"),
+        paper_directory=directory_entries,
+        parallel_search_executor=failing_parallel,
+    )
+    assert len(state["tool_calls"]) == 2
+    for call in state["tool_calls"]:
+        assert call["status"] == "failed"
+        assert call["result"]["error_code"] == "TimeoutError"
+        assert call["result"]["worker_diagnostic"]["kind"] == "executor_exception"
+
+
+def test_publish_task_output_keeps_parallel_tool_calls_and_supports_view_image():
+    paper, local = "查看图3趋势", "按图3趋势查本地记录"
+    state, prompts, executed = run(
+        f"{paper}；{local}",
+        decision(task("paper", "literature", paper),
+                 task("local", "sql", local, parent="paper", keys=["trend"]),
+                 actions=[propose("paper", action("view_image", document_id=PAPER, asset_id="fig_3", reason="看图3"))]),
+        [action(PUBLISH_TOOL, task_id="paper", output="trend", ref="[1]", quote="棉浆在50%后趋于平缓")],
+        [action("describe_experiment_data", task_id="local", reason="查字段", views=[VIEW])],
+        [action("query_experiment_data", task_id="local", reason="查本地数据", sql=SQL)],
+        finish("图 3 趋势已确认 [1]，本地记录已查询 [1]。"),
+    )
+    assert state["status"] == "completed", state
+    assert prompts[1]["parallel_tool_calls"] is True
+    assert any(t["function"]["name"] == PUBLISH_TOOL for t in prompts[1]["tools"])
+    assert [req["tool"] for req in executed] == ["view_image", "describe_experiment_data", "query_experiment_data"]
+    published = state["question_intent"]["tasks"][0]["outputs"]["trend"]
+    assert published == {
+        "ref": "[1]", "value": "棉浆在50%后趋于平缓",
+        "source_kind": "visual_interpretation", "asset_id": "fig_3", "label": "Figure 3",
+    }
+
+
+def test_failed_followup_repair_does_not_leave_dangling_repair_prompt_before_finalize():
+    quote = "查试验样本记录"
+    state, prompts, _ = run(
+        quote,
+        decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        dict(sql=SQL, reason="Fetch"),
+        "still not valid json",
+        finish("仅获取目录信息，未完成取数。"),
+    )
+    assert state["status"] == "completed"
+    assert state["stop_reason"] == "followup_tool_format_unresolved"
+    assert state["followup_tool_recoveries"][0]["status"] == "repair_failed"
+    finalize_messages = prompts[3]["messages"]
+    assert not any("Correct this decision once." in str(msg.get("content", "")) for msg in finalize_messages)
+    assert finalize_messages[-1]["role"] == "user"
+    assert "Evidence collection has ended." in finalize_messages[-1]["content"]

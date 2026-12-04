@@ -22,11 +22,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PAPERS = ROOT / "fiberscope-eval-8papers-v1"
 SQL = ROOT / "data/text-to-sql-evaluation/cases-v1.json"
 MIXED = ROOT / "data/mixed-agent-evaluation"
+DEVELOPMENT_ANNOTATIONS = ROOT / "data/agent-intent-evaluation/development-annotations-v1.json"
 GROUPS = {"literature": "文献题", "sql": "SQL 题", "mixed": "综合题", "non_paper": "日常题",
           "intent": "意图与工具边界"}
 Suite = Literal["regression", "holdout"]
 RUBRICS = {"literature": "FS8-rubric-v2-20261106", "sql": "sql-web-v1",
-           "mixed": "mixed-v1", "non_paper": "daily-web-v1", "intent": "intent-boundary-v1"}
+           "mixed": "mixed-v1", "non_paper": "daily-web-v1", "intent": "workflow-v1"}
 
 
 def read_json(path):
@@ -62,16 +63,18 @@ def chroma_sqlite_fingerprint(path):
 
 
 def cases():
+    annotations = read_json(DEVELOPMENT_ANNOTATIONS)
     questions = {row["id"]: row for row in map(json.loads, (PAPERS / "questions.jsonl").read_text(encoding="utf-8-sig").splitlines())}
     for gold in map(json.loads, (PAPERS / "gold.jsonl").read_text(encoding="utf-8-sig").splitlines()):
         group = "non_paper" if gold["group"] == "no_paper" else "literature"
         prompt = (PAPERS / "tasks" / (gold["id"] + ".md")).read_text(encoding="utf-8-sig")
         yield dict(id=gold["id"], group=group, category=gold["group"],
-                   question=questions[gold["id"]]["question"], prompt=prompt, reference=gold)
+                   question=questions[gold["id"]]["question"], prompt=prompt,
+                   reference=dict(gold, intent_requirements=annotations[gold["id"]]))
     for group, path in [("sql", SQL), ("mixed", MIXED / "cases-v1.json")]:
         for row in read_json(path):
             yield dict(id=row["id"], group=group, category=row["category"], question=row["question"],
-                       prompt=row["question"], reference=row)
+                       prompt=row["question"], reference=dict(row, intent_requirements=annotations[row["id"]]))
     yield from intent_cases()
 
 
@@ -120,7 +123,8 @@ def runtime_manifest(config):
     runtime_paths = [ROOT / "scripts/run_literature_agent.py", *sorted((ROOT / "backend/literature_rag").rglob("*.py")),
                      *sorted((ROOT / "backend/app").glob("*.py")), ROOT / "backend/literature_worker.py",
                      ROOT / "scripts/evaluation_web_grade.py", ROOT / "scripts/grade_agent_eightpapers_20261105.py",
-                     PAPERS / "rubric.json", PAPERS / "sources.json", MIXED / "rubric-v1.json", *INTENT_FILES]
+                     PAPERS / "rubric.json", PAPERS / "sources.json", MIXED / "rubric-v1.json",
+                     DEVELOPMENT_ANNOTATIONS, *INTENT_FILES]
     for path in runtime_paths:
         digest.update(path.relative_to(ROOT).as_posix().encode())
         digest.update(path.read_bytes())
