@@ -18,6 +18,7 @@ import {
   extractionRequest,
   currentReview,
   groups,
+  parseReviewNumber,
   waffleLayout,
   reviewStates,
   scanReasonNames,
@@ -27,6 +28,7 @@ import {
   type Review,
 } from "../extraction";
 import { apiPath } from "../urls";
+import { createUuid } from "../uuid";
 
 const route = useRoute(),
   router = useRouter();
@@ -347,33 +349,33 @@ async function submit() {
     return;
   }
   const table = `Table ${tableNo.value.trim()}`;
-  if (
-    !pending ||
-    pending.file !== selected ||
-    pending.page !== pdfPage.value ||
-    pending.table !== table ||
-    pending.mode !== extractionMode.value
-  )
-    pending = {
-      file: selected,
-      page: pdfPage.value,
-      table,
-      mode: extractionMode.value,
-      requestId: crypto.randomUUID(),
-    };
-  const query = new URLSearchParams({
-    mode: extractionMode.value,
-    request_id: pending.requestId,
-    filename: selected.name,
-  });
-  if (extractionMode.value === "table") {
-    query.set("page", String(pdfPage.value));
-    query.set("table", table);
-  }
   uploading.value = true;
   error.value = "";
   notice.value = "";
   try {
+    if (
+      !pending ||
+      pending.file !== selected ||
+      pending.page !== pdfPage.value ||
+      pending.table !== table ||
+      pending.mode !== extractionMode.value
+    )
+      pending = {
+        file: selected,
+        page: pdfPage.value,
+        table,
+        mode: extractionMode.value,
+        requestId: createUuid(),
+      };
+    const query = new URLSearchParams({
+      mode: extractionMode.value,
+      request_id: pending.requestId,
+      filename: selected.name,
+    });
+    if (extractionMode.value === "table") {
+      query.set("page", String(pdfPage.value));
+      query.set("table", table);
+    }
     const value = await request<ExtractionTask>(`?${query}`, {
       method: "POST",
       headers: { "Content-Type": "application/pdf" },
@@ -423,15 +425,9 @@ function setStatus(value: Review["status"]) {
 async function saveReview() {
   if (!task.value || !chosen.value || !draft.value || saving.value || !canReview.value) return;
   const d = draft.value;
-  const numeric = Number(d.raw_value.replaceAll(",", ""));
-  if (
-    !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(
-      d.raw_value.replaceAll(",", ""),
-    ) ||
-    !Number.isFinite(numeric) ||
-    Math.abs(numeric) > 1e100
-  ) {
-    error.value = "请输入有效数值，不包含单位或误差范围。";
+  const parsed = parseReviewNumber(d.raw_value);
+  if (!parsed.ok) {
+    error.value = parsed.error;
     return;
   }
   if (!d.raw_material.trim() || !d.metric) {

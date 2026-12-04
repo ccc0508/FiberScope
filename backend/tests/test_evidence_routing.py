@@ -1,5 +1,7 @@
 import json
-from literature_rag.application.paper_directory import routing_catalog, routing_catalog_prompt
+from literature_rag.application.paper_directory import (
+    matching_paper_ids, paper_scope_conflict, routing_catalog, routing_catalog_prompt,
+)
 from literature_rag.application.task_coverage import CoverageItem, coverage_report, completion_feedback
 from literature_rag.application.specialist_agent import SpecialistCoordinator
 from tests.test_specialist_agent import Fake, route, answer, tool
@@ -92,3 +94,95 @@ def test_facet_evidence_must_have_been_delivered():
     assert not report['complete']
     item.checks[0].refs = ['[1]']
     assert coverage_report(needs, [item], {'tool_calls':[event]})['complete']
+
+
+def test_matching_paper_ids_supports_partial_titles_authors_chinese_and_new_imports():
+    directory = [
+        dict(document_id='doc_li2020', filename='li_pfi.pdf',
+             title='Probing Effect of Papirindustriens Forskningsinstitut (PFI) Refining on Aggregation Structure of Cellulose: Crystal Packing and Hydrogen-Bonding Network',
+             authors=['Kunpeng Li', 'Lihong Zhao', 'Beihai He'], year=2020, label='Li、Zhao与He（2020）'),
+        dict(document_id='doc_li2023', filename='li_ml.pdf',
+             title='Tensile strength estimation of paper sheets made from recycled wood and non-wood fibers using machine learning',
+             authors=['Ming Li', 'Kaitang Hu', 'Suying Shao'], year=2023, label='Li、Hu与Shao（2023）'),
+        dict(document_id='doc_morais', filename='morais.pdf',
+             title='Challenges in computational materials modelling and simulation: A case-study to predict tissue paper properties',
+             authors=['Morais, F.', 'Joana M.R. Curto'], year=2022, label='Morais与Curto（2022）'),
+        dict(document_id='doc_uddin', filename='uddin.pdf',
+             title='Effect of fibre-quality parameters on pulp properties by using multiple linear regression and artificial neural network',
+             authors=['Mohammad Nashir Uddin'], year=2024, label='Uddin等（2024）'),
+        dict(document_id='doc_cn', filename='clsm.pdf',
+             title='纸张三维结构的CLSM表征及纸张特性研究',
+             authors=['李嘉庆', '沈文浩', '郭启'], year=2020, label='李嘉庆等（2020）'),
+        dict(document_id='doc_new_en', filename='Zhang_2025_Cellulose_Refining.pdf',
+             title='Cellulose Refining Kinetics / 纤维素打浆动力学研究',
+             authors=[], year=None, label=''),
+        dict(document_id='doc_new_cn', filename='王明2024_纤维素纳米纤丝.pdf',
+             title='纤维素纳米纤丝的制备与表征',
+             authors=[], year=None, label=''),
+        dict(document_id='doc_uploaded', filename='notes.pdf',
+             title='Uploaded Pulp Notes', authors=[], year=None, label=''),
+    ]
+
+    # Partial English, Chinese, mixed, bilingual, and US/UK spelling titles.
+    assert matching_paper_ids(directory, 'Probing Effect of PFI Refining') == {'doc_li2020'}
+    assert matching_paper_ids(directory, 'Probing Effect of PFI Refining (2020)') == {'doc_li2020'}
+    assert matching_paper_ids(directory, 'predict tissue paper properties') == {'doc_morais'}
+    assert matching_paper_ids(directory, 'Effect of fiber-quality parameters on pulp properties') == {'doc_uddin'}
+    assert matching_paper_ids(directory, '纸张三维结构的CLSM表征') == {'doc_cn'}
+    assert matching_paper_ids(directory, 'CLSM表征') == {'doc_cn'}
+    assert matching_paper_ids(directory, '纸张三维结构的CLSM表征（2020）') == {'doc_cn'}
+    assert matching_paper_ids(directory, 'Cellulose Refining Kinetics') == {'doc_new_en'}
+    assert matching_paper_ids(directory, '纤维素打浆动力学') == {'doc_new_en'}
+    assert matching_paper_ids(directory, '纤维素纳米纤丝') == {'doc_new_cn'}
+    assert matching_paper_ids(directory, 'Uploaded Pulp') == {'doc_uploaded'}
+
+    # Author + year (including Lastname-first, Chinese names, year suffixes, and dynamic new-import filenames).
+    assert matching_paper_ids(directory, 'Morais et al. (2022)') == {'doc_morais'}
+    assert matching_paper_ids(directory, 'Morais (2022a)') == {'doc_morais'}
+    assert matching_paper_ids(directory, 'Morais & Curto (2022)') == {'doc_morais'}
+    assert matching_paper_ids(directory, 'Li, Zhao & He (2020)') == {'doc_li2020'}
+    assert matching_paper_ids(directory, '李嘉庆（2020）') == {'doc_cn'}
+    assert matching_paper_ids(directory, '李嘉庆、沈文浩（2020）') == {'doc_cn'}
+    assert matching_paper_ids(directory, '李嘉庆等（2020）的论文') == {'doc_cn'}
+    assert matching_paper_ids(directory, 'Zhang (2025)') == {'doc_new_en'}
+    assert matching_paper_ids(directory, '王明等（2024）') == {'doc_new_cn'}
+
+    # Author without year, initials, and co-author / given-name disambiguation.
+    full_morais_dir = [
+        dict(document_id='doc_morais_full', filename='morais.pdf',
+             title='Challenges in computational materials modelling and simulation',
+             authors=['Flávia P. Morais', 'Joana M.R. Curto'], year=2022, label='Morais与Curto（2022）'),
+    ]
+    assert matching_paper_ids(directory, 'Morais') == {'doc_morais'}
+    assert matching_paper_ids(directory, 'Morais, F.') == {'doc_morais'}
+    assert matching_paper_ids(full_morais_dir, 'Flávia P. Morais') == {'doc_morais_full'}
+    assert matching_paper_ids(full_morais_dir, 'Morais, F.') == {'doc_morais_full'}
+    assert matching_paper_ids(full_morais_dir, 'F. P. Morais') == {'doc_morais_full'}
+    assert matching_paper_ids(full_morais_dir, 'Flávia P. Morais and Joana M.R. Curto') == {'doc_morais_full'}
+    assert matching_paper_ids(full_morais_dir, 'Morais, X.') == set()
+    assert matching_paper_ids(full_morais_dir, 'Morais, M.') == set()
+    assert matching_paper_ids(directory, '李嘉庆等') == {'doc_cn'}
+    assert matching_paper_ids(directory, 'Li、Zhao与He') == {'doc_li2020'}
+    assert matching_paper_ids(directory, 'Li、Hu与Shao') == {'doc_li2023'}
+    assert matching_paper_ids(directory, 'Kunpeng Li') == {'doc_li2020'}
+    assert matching_paper_ids(directory, 'K. Li') == {'doc_li2020'}
+    assert matching_paper_ids(directory, 'Ming Li') == {'doc_li2023'}
+    assert matching_paper_ids(directory, 'Li') == {'doc_li2020', 'doc_li2023'}
+
+    # Guardrails against false positives, year conflicts, and conflicting co-authors with years.
+    for unmatched in (
+        'Smith (2024)', 'J. Smith (2024)', 'F. Smith (2024)', 'F. P. Smith (2024)', 'Smith (2024a)',
+        'Li (2025)', 'Morais (2018)', '李嘉庆（2023）',
+        'Li & Smith', 'Li & Smith (2020)', 'Zhang & Li (2020)', 'Smith & Morais (2022)', '陈伟、李嘉庆（2020）',
+        'Morais, X.', 'Morais, X. (2022)', 'He', 'Paper', 'the paper', '2020', '纸张', '这篇论文', 'Paper C',
+    ):
+        assert matching_paper_ids(directory, unmatched) == set(), unmatched
+
+    # Conflict check blocks substituting verified papers for unmatched explicit citations, not unverified uploads.
+    for citation in ('Smith (2024)', 'J. Smith (2024)', 'F. Smith (2024)', 'F. P. Smith (2024)',
+                     'Smith (2024a)', 'Morais (2018)', 'Smith & Morais (2022)', '王五（2024a）'):
+        assert paper_scope_conflict(directory, citation, 'doc_morais') is True, citation
+        assert paper_scope_conflict(directory, citation, 'doc_uploaded') is False, citation
+    assert paper_scope_conflict(directory, 'Li & Smith (2020)', 'doc_li2020') is True
+    assert paper_scope_conflict(directory, '陈伟、李嘉庆（2020）', 'doc_cn') is True
+    assert paper_scope_conflict(directory, '生活用纸性能预测那篇论文', 'doc_morais') is False

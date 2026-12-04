@@ -47,6 +47,169 @@ jobs:
           # MinerU tests use pypdf to generate PDF fixtures.
           pip install -r backend/requirements.txt -r backend/requirements-parsing-review.txt -r database/importer/requirements.txt pypdf==6.21.3
 
+      - name: Verify dependency lockfile completeness
+        run: |
+          python - <<'PY'
+          import ast
+          import importlib.metadata as meta
+          import pathlib
+          import sys
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+          from packaging.version import Version
+
+          backend = pathlib.Path("backend").resolve()
+          sys.path.insert(0, str(backend))
+
+          def parse_lock(path: pathlib.Path) -> dict[str, Version]:
+              locked: dict[str, Version] = {}
+              for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  req = Requirement(line)
+                  specs = list(req.specifier)
+                  if len(specs) != 1 or specs[0].operator != "==":
+                      raise SystemExit(f"{path.name}:{lineno} must be an exact == pin: {line}")
+                  name = canonicalize_name(req.name)
+                  if name in locked:
+                      raise SystemExit(f"{path.name}:{lineno} duplicate pin for {name}")
+                  locked[name] = Version(specs[0].version)
+              return locked
+
+          def parse_requirements(path: pathlib.Path) -> list[Requirement]:
+              reqs: list[Requirement] = []
+              for raw in path.read_text(encoding="utf-8").splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith("#") or line.startswith("-r"):
+                      continue
+                  reqs.append(Requirement(line))
+              return reqs
+
+          base_reqs = parse_requirements(backend / "requirements.txt")
+          lit_reqs = parse_requirements(backend / "requirements-literature.txt")
+          base_lock = parse_lock(backend / "requirements-lock.txt")
+          lit_lock = parse_lock(backend / "requirements-literature-lock.txt")
+
+          errors: list[str] = []
+
+          for lock_name, lock in (
+              ("requirements-lock.txt", base_lock),
+              ("requirements-literature-lock.txt", lit_lock),
+          ):
+              for req in base_reqs:
+                  name = canonicalize_name(req.name)
+                  if name not in lock:
+                      errors.append(f"{lock_name} is missing {name} (from requirements.txt)")
+                  elif not req.specifier.contains(lock[name], prereleases=True):
+                      errors.append(f"{lock_name} pins {name}=={lock[name]} which does not satisfy {req}")
+
+          for req in lit_reqs:
+              name = canonicalize_name(req.name)
+              if name not in lit_lock:
+                  errors.append(f"requirements-literature-lock.txt is missing {name} (from requirements-literature.txt)")
+              elif not req.specifier.contains(lit_lock[name], prereleases=True):
+                  errors.append(f"requirements-literature-lock.txt pins {name}=={lit_lock[name]} which does not satisfy {req}")
+
+          for name, ver in base_lock.items():
+              if name not in lit_lock:
+                  errors.append(f"requirements-literature-lock.txt is missing {name}=={ver} from requirements-lock.txt")
+              elif lit_lock[name] != ver:
+                  errors.append(
+                      f"version mismatch for {name}: requirements-lock.txt has {ver}, "
+                      f"requirements-literature-lock.txt has {lit_lock[name]}"
+                  )
+
+          req_closure: set[str] = set()
+          queue: list[tuple[str, set[str]]] = [
+              (canonicalize_name(req.name), set(req.extras)) for req in base_reqs
+          ]
+          visited_states: set[tuple[str, str]] = set()
+          while queue:
+              dist_name, extras = queue.pop()
+              req_closure.add(dist_name)
+              try:
+                  raw_deps = meta.requires(dist_name) or []
+              except meta.PackageNotFoundError:
+                  errors.append(f"installed environment is missing {dist_name} (from requirements.txt)")
+                  continue
+              for extra in ("", *sorted(extras)):
+                  state = (dist_name, extra)
+                  if state in visited_states:
+                      continue
+                  visited_states.add(state)
+                  env = {"extra": extra}
+                  for dep_str in raw_deps:
+                      dep = Requirement(dep_str)
+                      if dep.marker and not dep.marker.evaluate(env):
+                          continue
+                      dep_name = canonicalize_name(dep.name)
+                      if dep_name not in req_closure or any((dep_name, ex) not in visited_states for ex in dep.extras):
+                          queue.append((dep_name, set(dep.extras)))
+
+          import app.main  # noqa: F401
+          stdlib = set(sys.stdlib_module_names)
+          local_tops = {p.stem for p in backend.glob("*.py")} | {
+              p.name for p in backend.iterdir() if p.is_dir()
+          }
+          pkg_to_dists = meta.packages_distributions()
+
+          startup_files = set((backend / "app").glob("*.py"))
+          for mod in list(sys.modules.values()):
+              mod_file = getattr(mod, "__file__", None)
+              if mod_file:
+                  path = pathlib.Path(mod_file).resolve()
+                  if path.is_file() and backend in path.parents:
+                      startup_files.add(path)
+
+          startup_imports: set[tuple[str, str]] = set()
+          for file_path in sorted(startup_files):
+              tree = ast.parse(file_path.read_text(encoding="utf-8"))
+              for node in tree.body:
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          top = alias.name.split(".")[0]
+                          if top not in stdlib and top not in local_tops:
+                              startup_imports.add((top, file_path.relative_to(backend).as_posix()))
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      top = node.module.split(".")[0]
+                      if top not in stdlib and top not in local_tops:
+                          startup_imports.add((top, file_path.relative_to(backend).as_posix()))
+
+          for top, rel in sorted(startup_imports):
+              dists = [canonicalize_name(d) for d in pkg_to_dists.get(top, [])]
+              if not dists:
+                  errors.append(f"cannot resolve distribution for top-level import {top!r} in {rel}")
+                  continue
+              if not any(d in req_closure for d in dists):
+                  errors.append(
+                      f"requirements.txt closure is missing {dists} required by top-level import {top!r} in {rel}"
+                  )
+              if not any(d in base_lock for d in dists):
+                  errors.append(
+                      f"requirements-lock.txt is missing {dists} required by top-level import {top!r} in {rel}"
+                  )
+              if not any(d in lit_lock for d in dists):
+                  errors.append(
+                      f"requirements-literature-lock.txt is missing {dists} required by top-level import {top!r} in {rel}"
+                  )
+
+          if errors:
+              for err in errors:
+                  print("LOCKFILE CHECK FAILED:", err, file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              f"Lockfile check passed: {len(base_reqs)} base reqs, {len(base_lock)} base pins, "
+              f"{len(lit_lock)} literature pins, {len(startup_imports)} startup imports verified."
+          )
+          PY
+          lock_venv="$(mktemp -d)"
+          trap 'rm -rf "$lock_venv"' EXIT
+          python -m venv "$lock_venv"
+          "$lock_venv/bin/pip" install --quiet --no-deps -r backend/requirements-lock.txt
+          "$lock_venv/bin/pip" check
+          PYTHONPATH=backend "$lock_venv/bin/python" -c "import app.main"
+
       - name: Initialize PostgreSQL schema, migrations, and Excel imports
         run: |
           python scripts/ci_setup_postgres.py \

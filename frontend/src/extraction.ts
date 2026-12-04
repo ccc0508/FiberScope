@@ -163,6 +163,39 @@ export function groups(records: Measurement[]) {
   }
   return [...result].map(([name, records]) => ({ name, records }));
 }
+
+const STRICT_NUMERIC_PATTERN =
+  /^[+-]?(?:[1-9]\d{0,2}(?:,\d{3})+(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+export type ParsedNumericValue =
+  | { ok: true; value: number }
+  | { ok: false; error: string };
+
+/**
+ * Strictly validate and parse a review numeric string.
+ * Commas are accepted only as valid thousands grouping (e.g. "1,200", "1,234.56");
+ * European decimal commas such as "1,36" or malformed commas are rejected.
+ */
+export function parseReviewNumber(raw: string): ParsedNumericValue {
+  const normalized = raw.trim().replaceAll("−", "-");
+  if (!normalized) {
+    return { ok: false, error: "请输入有效数值，不包含单位或误差范围。" };
+  }
+  if (!STRICT_NUMERIC_PATTERN.test(normalized)) {
+    if (normalized.includes(",")) {
+      return {
+        ok: false,
+        error: "数值格式无效：小数请使用英文小数点“.”，逗号仅用于规范千分位（如 1,234.56），且不包含单位或误差范围。",
+      };
+    }
+    return { ok: false, error: "请输入有效数值，不包含单位或误差范围。" };
+  }
+  const numeric = Number(normalized.replaceAll(",", ""));
+  if (!Number.isFinite(numeric) || Math.abs(numeric) > 1e100) {
+    return { ok: false, error: "请输入有效数值，不包含单位或误差范围。" };
+  }
+  return { ok: true, value: numeric };
+}
 export async function extractionRequest<T>(
   path = "",
   options: RequestInit = {},

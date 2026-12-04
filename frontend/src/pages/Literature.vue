@@ -17,6 +17,7 @@ import {
   type HistoryItem,
   type HistoryRecord,
 } from "../literature";
+import { createUuid } from "../uuid";
 
 const documents = ref<LibraryDocument[]>([]);
 const enabled = ref(false);
@@ -137,16 +138,16 @@ async function ask(fresh = false) {
   answerController?.abort();
   const version = polling.nextVersion();
   const req = polling.createAbortable(15000);
-  answerController = req.controller;
-  asking.value = true;
-  error.value = "";
-  answer.value = null;
-  selected.value = null;
-  submitted.value = question.value.trim();
-  if (fresh || !pendingSubmission || pendingSubmission.question !== submitted.value) {
-    pendingSubmission = { question: submitted.value, request_id: crypto.randomUUID() };
-  }
   try {
+    answerController = req.controller;
+    asking.value = true;
+    error.value = "";
+    answer.value = null;
+    selected.value = null;
+    submitted.value = question.value.trim();
+    if (fresh || !pendingSubmission || pendingSubmission.question !== submitted.value) {
+      pendingSubmission = { question: submitted.value, request_id: createUuid() };
+    }
     const record = await literatureRequest<HistoryRecord>("ask", pendingSubmission, req.signal);
     if (!polling.isCurrent(version)) return;
     showRecord(record);

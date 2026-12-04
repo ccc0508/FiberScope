@@ -110,12 +110,17 @@ def snapshot(path: Path, page_number: int, crop: list[float] | None, x_tolerance
         raise ExtractionError('invalid_pdf') from None
 
 
+NUMERIC_LITERAL_PATTERN = r'[+-]?(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]*)?|[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?'
+
+
 def number(raw: str):
-    value = raw.replace('−', '-').replace(',', '')
-    if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?', value):
+    if not isinstance(raw, str):
+        raise ExtractionError('unsupported_numeric_cell')
+    value = raw.strip().replace('−', '-')
+    if not re.fullmatch(NUMERIC_LITERAL_PATTERN, value):
         raise ExtractionError('unsupported_numeric_cell')
     try:
-        d = Decimal(value)
+        d = Decimal(value.replace(',', ''))
         if not d.is_finite() or abs(d) > Decimal('1e100'):
             raise ExtractionError('unsupported_numeric_cell')
         return float(d)
@@ -133,12 +138,13 @@ def unit_text(text: str):
 
 def literal_numeric_parts(text):
     """Split a literal scalar/unit token; never split ranges or mean±SD."""
-    pattern = r'([~≈∼]?)([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)([A-Za-zµμ°℃%][A-Za-z0-9µμ°℃%·⋅*/^²³−-]*)?'
-    match = re.fullmatch(pattern, text.replace('−', '-'))
+    cleaned = text.strip().replace('−', '-')
+    pattern = rf'([~≈∼]?)({NUMERIC_LITERAL_PATTERN})([A-Za-zµμ°℃%][A-Za-z0-9µμ°℃%·⋅*/^²³−-]*)?'
+    match = re.fullmatch(pattern, cleaned)
     if not match:
-        # Keep commas and other supported plain numeric spelling unchanged.
+        # Keep commas and other supported plain numeric spelling checked by the same strict parser.
         number(text)
-        return text, '', 'unspecified'
+        return text.strip(), '', 'unspecified'
     qualifier, raw, unit = match.groups()
     number(raw)
     return raw, unit or '', 'approximate' if qualifier else 'unspecified'

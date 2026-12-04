@@ -352,7 +352,10 @@ def router(config, check_origin):
         path = runner.root / 'pdfs' / (item['source']['pdf_sha256'] + '.pdf')
         if not path.is_file():
             raise HTTPException(404, '原文PDF暂不可用。')
-        response_headers = {k: v for k, v in headers.headers.items() if k != 'content-length'}
+        response_headers = {
+            **{k: v for k, v in headers.headers.items() if k != 'content-length'},
+            'X-Content-Type-Options': 'nosniff',
+        }
         return FileResponse(path, media_type='application/pdf', headers=response_headers,
                             filename=item['source']['filename'], content_disposition_type='inline')
 

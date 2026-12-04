@@ -509,6 +509,7 @@ class AgentLoop:
         format_repair_requested = False
         registration_retry = False
         research_submitted = False
+        clarify_only_workflow = False
         # Unified research reserves a closing slot for output repair.
         closing_calls = 2 if research or self.review_enabled or self.output_schema else 1
         if research and self.evidence_judge and model_limit > closing_calls + 1:
@@ -877,8 +878,9 @@ class AgentLoop:
                             return state
                         if plan is not None:
                             if not any(research.intent_scopes.values()) and not calls:
-                                research_submitted = not any(task.kind == 'direct' and not workflow.missing(task)
-                                                             for task in plan.tasks)
+                                clarify_only_workflow = not any(task.kind == 'direct' and not workflow.missing(task)
+                                                                for task in plan.tasks)
+                                research_submitted = clarify_only_workflow
                                 break
                             if not calls and any(research.intent_scopes.values()):
                                 continue
@@ -1108,25 +1110,48 @@ class AgentLoop:
                             )
                         if task.kind == 'literature' and task.paper_quote and c.name in {
                             'search_literature', 'read_table', 'find_figure', 'view_image',
+                            'list_sections', 'read_section',
                         }:
-                            document = request.get('document_id')
-                            known_document = (isinstance(document, str) and bool(document.strip())
-                                              and (document_ids is None or document in document_ids))
-                            if not known_document:
+                            if c.name == 'list_sections' and isinstance(request.get('document_ids'), list):
+                                target_docs = (
+                                    ([request['document_id']] if request.get('document_id') is not None else [])
+                                    + request['document_ids']
+                                )
+                            elif c.name == 'read_section' and isinstance(request.get('targets'), list):
+                                target_docs = (
+                                    ([request['document_id']] if request.get('document_id') is not None else [])
+                                    + [item.get('document_id') if isinstance(item, dict) else None
+                                       for item in request['targets']]
+                                )
+                            else:
+                                target_docs = [request.get('document_id')]
+                            if not target_docs or any(
+                                not isinstance(document, str) or not document.strip()
+                                or (document_ids is not None and document not in document_ids)
+                                for document in target_docs
+                            ):
                                 return request, None, event, None, failure(
                                     'workflow_paper_scope', 'Use a verified document_id for the named paper from the directory. '
                                     'If it is unavailable, report that gap.',
                                 )
-                            from .paper_directory import matching_paper_ids
+                            from .paper_directory import matching_paper_ids, paper_scope_conflict
                             matching = matching_paper_ids(self.paper_directory, task.paper_quote)
-                            if matching and document not in matching:
-                                return request, None, event, None, dict(
-                                    failure(
-                                        'workflow_paper_scope',
-                                        f'Replace document_id with a verified ID matching {task.paper_quote}: '
-                                        + ', '.join(sorted(matching)) + '.',
-                                    ),
-                                    expected_document_ids=sorted(matching),
+                            if matching:
+                                if any(document not in matching for document in target_docs):
+                                    return request, None, event, None, dict(
+                                        failure(
+                                            'workflow_paper_scope',
+                                            f'Replace document_id with a verified ID matching {task.paper_quote}: '
+                                            + ', '.join(sorted(matching)) + '.',
+                                        ),
+                                        expected_document_ids=sorted(matching),
+                                    )
+                            elif any(paper_scope_conflict(self.paper_directory, task.paper_quote, document)
+                                     for document in target_docs):
+                                return request, None, event, None, failure(
+                                    'workflow_paper_scope',
+                                    f'The named paper {task.paper_quote} does not match the selected verified '
+                                    'document in the directory. If it is unavailable, report that gap.',
                                 )
                         if request.keys() & {'requirements', 'initial_targets', 'target_requirements'}:
                             return request, None, event, None, failure(
@@ -1371,9 +1396,8 @@ class AgentLoop:
                 else:
                     raise ValueError('Invalid draft')
 
-            if research and (workflow or state['tool_calls'] or research.requirements) and not state['draft'] and not (
-                    workflow and research_submitted and not any(research.intent_scopes.values())
-            ):
+            if (research and (workflow or state['tool_calls'] or research.requirements)
+                    and not state['draft'] and not clarify_only_workflow):
                 state['draft'] = repair_research_draft()
                 if state['draft']:
                     check_evidence()
@@ -1382,7 +1406,7 @@ class AgentLoop:
 
             state['answer']=state['draft'];save()
             if research:
-                state['review_status'] = ('not_required' if workflow is not None and not any(research.intent_scopes.values())
+                state['review_status'] = ('not_required' if clarify_only_workflow
                                           else 'incomplete' if not state['answer']
                                           else 'disabled' if state['tool_calls'] else 'not_required')
             elif not self.review_enabled:
@@ -1483,7 +1507,7 @@ class AgentLoop:
             validation['status'] = 'passed' if state['answer'] else 'not_applicable'
         if workflow:
             sync_workflow(final=True)
-            if state['status'] == 'completed':
+            if state['status'] == 'completed' and validation.get('status') != 'failed':
                 rows = state['question_intent']['tasks']
                 sections = ['请补充\n' + row['clarification'] for row in rows if row['status'] == 'ask']
                 pending = [row['source_quote'] for row in rows if row['status'] == 'unresolved' and row['missing_inputs']]

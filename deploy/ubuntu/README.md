@@ -32,7 +32,14 @@ npm run build -- --base=/fiberscope/
 Cookie路径必须随代理改写，才能在子路径下保存提交会话、幂等状态和问答评价权限。
 代理覆盖Host及转发头，保证Origin检查正确；后端端口不得直接开放公网。
 
-本配置复用已有HTTP入口。HTTPS需要域名和可用TLS入口；若443已有服务，应另行协调，不能直接覆盖。
+安全头与缓存配置说明：
+- `/fiberscope`与`/fiberscope/`均开启`absolute_redirect off;`，避免前置TLS代理下`301`或目录重定向降级为`http://`。
+- Nginx在`location`中使用`add_header`会清空父级`server`块的`add_header`继承，因此片段内每个`location`均显式补齐`X-Content-Type-Options "nosniff" always`、`X-Frame-Options "SAMEORIGIN" always`与`Referrer-Policy "strict-origin-when-cross-origin" always`。
+- `/fiberscope/api/v1/literature/images/`单独配置`location`，透传后端的`Cache-Control: private, max-age=86400`，避免被通用API的`Cache-Control: no-store`叠加冲突；其余`/fiberscope/api/`响应统一返回`Cache-Control: no-store`。
+
+HTTPS/TLS与HSTS部署要求：
+- 本片段保持`include`兼容，可复用已有HTTP入口，但生产环境应配置域名并通过HTTPS（443 TLS入口或可信前置TLS代理，并将HTTP跳转至HTTPS）对外服务，以保障会话Cookie的`Secure`属性、评测管理令牌传输与浏览器安全上下文；若443已有服务，应协调虚拟主机/SNI配置而不能直接覆盖。
+- 将本片段`include`到HTTPS `server`块时，需取消每个`location`内`add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;`的注释（同样因为`location`级`add_header`会覆盖`server`级HSTS头）；切勿在纯HTTP `server`块中启用HSTS。若TLS由前置可信代理终结，需确保仅由可信代理传递正确的`X-Forwarded-Proto: https`。
 
 ## 数据迁移与验收
 
