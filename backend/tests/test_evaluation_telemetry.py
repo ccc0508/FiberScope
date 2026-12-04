@@ -28,6 +28,33 @@ def test_plan_counts_deduplicates_tasks_but_keeps_partially_covered_requirements
     )
 
 
+def test_plan_counts_matches_any_intent_within_a_task_group_regardless_of_order():
+    case = next(case for case in intent_cases() if case["id"] == "FLOW03")
+    second_only = {"kind": "literature", "source_quote": "引用原表"}
+    initial = {"stage": "decide", "status": "completed", "calls": [
+        {"name": "declare_question_tasks", "arguments": {"type": "workflow", "tasks": [second_only]}},
+    ]}
+    result = {"model_calls": [initial], "question_intent": {"status": "locked", "tasks": [second_only]}}
+    assert plan_counts(result, case["reference"]) == dict(
+        matched_tasks=1, recalled_tasks=1, proposed_tasks=1, expected_tasks=2, covered_intents=1, expected_intents=3,
+    )
+
+
+def test_tokens_classify_fenced_and_newline_recovered_answers_as_answer_phase():
+    calls = [
+        dict(stage="decide", usage={"prompt_tokens": 10, "completion_tokens": 5}),
+        dict(stage="decide", usage={"prompt_tokens": 30, "completion_tokens": 12},
+             text='```json\n{"answer": "结果 [1]", "coverage": []}\n```'),
+        dict(stage="decide", usage={"prompt_tokens": 20, "completion_tokens": 8},
+             text='{"answer": "第一行\n第二行 [1]", "coverage": []}'),
+    ]
+    assert token_usage(calls) == {
+        "planning": dict(calls=1, input=10, output=5, missing_input=0, missing_output=0),
+        "execution": dict(calls=0, input=0, output=0, missing_input=0, missing_output=0),
+        "answer": dict(calls=2, input=50, output=20, missing_input=0, missing_output=0),
+    }
+
+
 def test_all_development_cases_have_grounded_intent_annotations():
     catalog = list(cases())
     assert Counter(item["group"] for item in catalog if item["reference"].get("intent_requirements")) == {

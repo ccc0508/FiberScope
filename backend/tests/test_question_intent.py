@@ -53,13 +53,15 @@ def finish(text, coverage=()):
 class NativeCall:
     def __init__(self, index, item):
         self.id = f"native-{index}"
-        self.function = SimpleNamespace(name=item["name"], arguments=json.dumps(item["arguments"], ensure_ascii=False))
+        raw_arguments = item["raw_arguments"] if "raw_arguments" in item else json.dumps(item["arguments"], ensure_ascii=False)
+        self.function = SimpleNamespace(name=item["name"], arguments=raw_arguments)
 
     def model_dump(self, **_):
         return dict(id=self.id, type="function", function=vars(self.function))
 
 
-def run(question, *responses, executor=None, budget=None, first_round_only=False):
+def run(question, *responses, executor=None, budget=None, first_round_only=False,
+        paper_directory=None, parallel_search_executor=None):
     pending = iter(responses)
     prompts = []
     executed = []
@@ -67,8 +69,15 @@ def run(question, *responses, executor=None, budget=None, first_round_only=False
     def create(**kwargs):
         prompts.append(dict(kwargs, messages=list(kwargs["messages"])))
         value = next(pending)
-        native = [NativeCall(f"{len(prompts)}-{i}", item) for i, item in enumerate(value)] if isinstance(value, list) else None
-        content = None if native else value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        if isinstance(value, tuple):
+            content, calls = value
+            native = [NativeCall(f"{len(prompts)}-{i}", item) for i, item in enumerate(calls)]
+        elif isinstance(value, list):
+            content = None
+            native = [NativeCall(f"{len(prompts)}-{i}", item) for i, item in enumerate(value)]
+        else:
+            native = None
+            content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         message = SimpleNamespace(content=content, tool_calls=native)
         return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if native else "stop")],
                                usage=None)
@@ -85,6 +94,8 @@ def run(question, *responses, executor=None, budget=None, first_round_only=False
             result = dict(table=dict(ref="[1]", text=TABLE_TEXT))
         elif request["tool"] == "search_literature":
             result = dict(evidence=[dict(ref="[2]", text="8000 revolutions measured in the paper.")])
+        elif request["tool"] == "view_image":
+            result = dict(ref="[1]", asset=dict(id="fig_3", document_id=PAPER, label="Figure 3", page=4))
         else:
             pytest.fail(f"unexpected tool: {request['tool']}")
         return dict(status="completed", result=result)
@@ -92,9 +103,11 @@ def run(question, *responses, executor=None, budget=None, first_round_only=False
     adapter = ChatAgentAdapter(SimpleNamespace(
         llm_provider="deepseek", llm_model="deepseek-flash", llm_thinking_enabled=False, llm_reasoning_effort=None,
     ), client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    directory_entries = [dict(document_id=PAPER, title="Morais")] if paper_directory is None else paper_directory
+    parallel = parallel_search_executor or (lambda *_: pytest.fail("unexpected parallel executor"))
     loop = AgentLoop(adapter, execute, lambda _: None, budget=budget, unified_research=True, first_turn_intent=True,
-                     evidence_supplement_enabled=False, paper_directory=[dict(document_id=PAPER, title="Morais")],
-                     parallel_search_executor=lambda *_: pytest.fail("unexpected parallel executor"))
+                     evidence_supplement_enabled=False, paper_directory=directory_entries,
+                     parallel_search_executor=parallel)
     state = loop.run(question, "workflow-test", first_round_only=first_round_only)
     return state, prompts, executed
 
@@ -405,3 +418,197 @@ def test_failed_independent_tool_preserves_later_valid_result():
     assert "tool_execution_failed" in str(prompts[1]["messages"])
     assert "private infrastructure details" not in str(prompts[1]["messages"])
     assert "论文结果" in state["answer"]
+
+
+def test_failed_citation_validation_is_not_masked_by_clarify_or_pending_sections():
+    stats, threshold, paper = "统计高转数样本", "高转数门槛先问我", "另外查论文表"
+    state, _, executed = run(
+        f"{stats}，{threshold}；{paper}",
+        decision(task("threshold", "clarify", threshold, clarification="门槛是多少转？"),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"]),
+                 task("paper", "literature", paper),
+                 actions=[propose("paper", table())]),
+        finish("宽度单位为 μm [99]。"),
+        finish("宽度单位为 μm [99]。"),
+    )
+    assert [x["tool"] for x in executed] == ["read_table"]
+    assert state["status"] == "failed"
+    assert state["stop_reason"] == "invalid_citations"
+    assert state["answer"] == ""
+
+
+def test_clarification_with_bracketed_citation_is_rejected_and_repaired():
+    stats, threshold = "统计高转数样本", "高转数门槛先问我"
+    state, prompts, executed = run(
+        f"{stats}，{threshold}",
+        decision(task("threshold", "clarify", threshold, clarification="请确认 [99] 的门槛？"),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"])),
+        decision(task("threshold", "clarify", threshold, clarification="请确认高转数门槛是多少转？"),
+                 task("stats", "sql", stats, parent="threshold", keys=["threshold"])),
+    )
+    assert state["status"] == "completed" and not executed
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "bracketed citation" in prompts[1]["messages"][-1]["content"]
+    assert state["answer"] == "请补充\n请确认高转数门槛是多少转？\n\n以下任务仍缺少所需的前置结果，尚未执行：统计高转数样本"
+
+
+def test_workflow_paper_scope_allows_unmatched_alias_with_known_id_and_blocks_mismatch():
+    directory_entries = [
+        dict(document_id=PAPER, title="Morais and Curto", authors=["Morais, F."], year=2022, label="Morais (2022)"),
+        dict(document_id="doc_uploaded", title="Uploaded Pulp Notes", authors=[], year=None, label=""),
+    ]
+    quote = "查上传论文里的结果"
+    unmatched = dict(task("paper", "literature", quote), paper_quote="Smith (2024)")
+    state, _, executed = run(
+        quote,
+        decision(unmatched, actions=[
+            propose("paper", action("search_literature", document_id="doc_uploaded", query="结果", reason="查上传论文")),
+        ]),
+        finish("已查上传论文 [2]。"),
+        paper_directory=directory_entries,
+    )
+    assert state["status"] == "completed"
+    assert [req["document_id"] for req in executed] == ["doc_uploaded"]
+
+    named_quote = "查 Morais (2022) 表 1"
+    named = dict(task("paper", "literature", named_quote), paper_quote="Morais (2022)")
+    state, _, executed = run(
+        named_quote,
+        decision(named, actions=[
+            propose("paper", action("read_table", document_id="doc_uploaded", table_number="1", reason="错选文档")),
+        ]),
+        [action("read_table", task_id="paper", document_id=PAPER, table_number="1", reason="改用正确文档")],
+        finish("正确表结果 [1]。"),
+        paper_directory=directory_entries,
+    )
+    assert state["status"] == "completed"
+    assert state["tool_calls"][0]["result"]["error_code"] == "workflow_paper_scope"
+    assert state["tool_calls"][0]["result"]["expected_document_ids"] == [PAPER]
+    assert [req["document_id"] for req in executed] == [PAPER]
+
+
+def test_native_malformed_json_arguments_report_invalid_arguments_not_missing_task_id():
+    quote = "查试验样本记录"
+    state, prompts, executed = run(
+        quote,
+        decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        [dict(name="query_experiment_data", raw_arguments='{"task_id":"sample","sql":')],
+        [action("query_experiment_data", task_id="sample", reason="Retry valid JSON", sql=SQL)],
+        finish("结果为 8000 转 [1]。"),
+    )
+    assert state["status"] == "completed"
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+    malformed = state["tool_calls"][1]["result"]
+    assert malformed["error_code"] == "invalid_arguments"
+    assert malformed["invalid_parameters"][0]["field"] == "arguments"
+    assert "Invalid JSON" in malformed["invalid_parameters"][0]["problem"]
+    assert "Invalid JSON" in str(prompts[2]["messages"])
+
+
+def test_native_tool_call_with_accompanying_text_executes_without_repair():
+    quote = "查试验样本记录"
+    state, prompts, executed = run(
+        quote,
+        decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        ("我先查询样本的打浆转数。", [action("query_experiment_data", task_id="sample", reason="Fetch", sql=SQL)]),
+        finish("结果为 8000 转 [1]。"),
+    )
+    assert state["status"] == "completed"
+    assert "followup_tool_recoveries" not in state
+    assert len(prompts) == 3
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+@pytest.mark.parametrize("raw_final", [
+    '```json\n{"answer": "表里为 μm [1]。", "coverage": []}\n```',
+    '{"answer": "第一行\n第二行 μm [1]。", "coverage": []}',
+    '正文结论 μm [1]。\n```json\n{"answer": "ignored", "coverage": []}\n```',
+])
+def test_recoverable_final_research_submissions_do_not_trigger_followup_tool_repair(raw_final):
+    quote = "查论文表1"
+    state, prompts, executed = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[propose("paper", table())]),
+        raw_final,
+    )
+    assert state["status"] == "completed"
+    assert "followup_tool_recoveries" not in state
+    assert len(prompts) == 2 and [req["tool"] for req in executed] == ["read_table"]
+    assert "μm [1]。" in state["answer"]
+
+
+@pytest.mark.parametrize("raise_mode", ["call", "generator"])
+def test_parallel_search_executor_exception_preserves_diagnostics_for_every_call(raise_mode):
+    directory_entries = [
+        dict(document_id="doc_a", title="Paper A"),
+        dict(document_id="doc_b", title="Paper B"),
+    ]
+    quote = "查论文A和论文B的纤维特征"
+
+    def failing_parallel(executions, *_):
+        if raise_mode == "call":
+            raise TimeoutError("parallel search timed out")
+
+        def broken_stream():
+            raise TimeoutError("stream timed out")
+            yield  # pragma: no cover
+
+        return broken_stream()
+
+    state, _, _ = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[
+            propose("paper", action("search_literature", document_id="doc_a", query="A", reason="查A")),
+            propose("paper", action("search_literature", document_id="doc_b", query="B", reason="查B")),
+        ]),
+        finish("检索超时，暂无法确认。"),
+        finish("检索超时，暂无法确认。"),
+        paper_directory=directory_entries,
+        parallel_search_executor=failing_parallel,
+    )
+    assert len(state["tool_calls"]) == 2
+    for call in state["tool_calls"]:
+        assert call["status"] == "failed"
+        assert call["result"]["error_code"] == "TimeoutError"
+        assert call["result"]["worker_diagnostic"]["kind"] == "executor_exception"
+
+
+def test_publish_task_output_keeps_parallel_tool_calls_and_supports_view_image():
+    paper, local = "查看图3趋势", "按图3趋势查本地记录"
+    state, prompts, executed = run(
+        f"{paper}；{local}",
+        decision(task("paper", "literature", paper),
+                 task("local", "sql", local, parent="paper", keys=["trend"]),
+                 actions=[propose("paper", action("view_image", document_id=PAPER, asset_id="fig_3", reason="看图3"))]),
+        [action(PUBLISH_TOOL, task_id="paper", output="trend", ref="[1]", quote="棉浆在50%后趋于平缓")],
+        [action("describe_experiment_data", task_id="local", reason="查字段", views=[VIEW])],
+        [action("query_experiment_data", task_id="local", reason="查本地数据", sql=SQL)],
+        finish("图 3 趋势已确认 [1]，本地记录已查询 [1]。"),
+    )
+    assert state["status"] == "completed", state
+    assert prompts[1]["parallel_tool_calls"] is True
+    assert any(t["function"]["name"] == PUBLISH_TOOL for t in prompts[1]["tools"])
+    assert [req["tool"] for req in executed] == ["view_image", "describe_experiment_data", "query_experiment_data"]
+    published = state["question_intent"]["tasks"][0]["outputs"]["trend"]
+    assert published == {
+        "ref": "[1]", "value": "棉浆在50%后趋于平缓",
+        "source_kind": "visual_interpretation", "asset_id": "fig_3", "label": "Figure 3",
+    }
+
+
+def test_failed_followup_repair_does_not_leave_dangling_repair_prompt_before_finalize():
+    quote = "查试验样本记录"
+    state, prompts, _ = run(
+        quote,
+        decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        dict(sql=SQL, reason="Fetch"),
+        "still not valid json",
+        finish("仅获取目录信息，未完成取数。"),
+    )
+    assert state["status"] == "completed"
+    assert state["stop_reason"] == "followup_tool_format_unresolved"
+    assert state["followup_tool_recoveries"][0]["status"] == "repair_failed"
+    finalize_messages = prompts[3]["messages"]
+    assert not any("Correct this decision once." in str(msg.get("content", "")) for msg in finalize_messages)
+    assert finalize_messages[-1]["role"] == "user"
+    assert "Evidence collection has ended." in finalize_messages[-1]["content"]

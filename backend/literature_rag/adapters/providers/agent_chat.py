@@ -6,8 +6,8 @@ from openai import OpenAI
 from pydantic import ValidationError
 from literature_rag.application.followup_tool_output import decode_workflow_action
 from literature_rag.application.question_intent import (
-    FIRST_DECISION, FIRST_DECISION_GUIDANCE, DirectAnswer, InitialDecisionFormatError, PLAN_TOOL, WorkflowAction,
-    validation_message,
+    FIRST_DECISION, FIRST_DECISION_GUIDANCE, DirectAnswer, InitialDecisionFormatError, PLAN_TOOL, PUBLISH_TOOL,
+    WorkflowAction, validation_message,
 )
 from literature_rag.application.tools import SCHEMAS
 from literature_rag.diagnostics import provider_usage
@@ -145,13 +145,16 @@ class ChatAgentAdapter:
             schema=json.loads(json.dumps(schema))
             schema['properties'].pop('tool',None)
             schema['required']=[k for k in schema.get('required',[]) if k!='tool']
-            description = ('Declare separate user tasks and prerequisites; no external action.'
-                           if name == PLAN_TOOL else 'Read-only literature operation: '+name)
+            description = (
+                'Declare separate user tasks and prerequisites; no external action.' if name == PLAN_TOOL
+                else 'Publish a verified output value from delivered evidence to unlock dependent tasks.' if name == PUBLISH_TOOL
+                else 'Read-only literature operation: ' + name
+            )
             tools.append(dict(type='function',function=dict(name=name,parameters=schema,
                 description=description)))
         response=self.client.chat.completions.create(model=self.settings.llm_model,messages=messages,
             **({'tools':tools,'tool_choice':'auto',
-                'parallel_tool_calls':schemas.keys() <= (SCHEMAS.keys() | {PLAN_TOOL})} if tools else {}),
+                'parallel_tool_calls':schemas.keys() <= (SCHEMAS.keys() | {PLAN_TOOL, PUBLISH_TOOL})} if tools else {}),
             max_tokens=max_tokens,timeout=timeout,**self._model_options())
         choice=response.choices[0];m=choice.message
         calls=[]

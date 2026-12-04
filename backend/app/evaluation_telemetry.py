@@ -6,9 +6,10 @@ from math import ceil
 
 from literature_rag.application.evidence_acceptance import EVIDENCE_LOOKUP_TOOLS
 from literature_rag.application.question_intent import PLAN_TOOL, PUBLISH_TOOL, usable
+from literature_rag.application.unified_research import extract_research_submission
 
 PHASES = ("planning", "execution", "answer")
-TELEMETRY_VERSION = 2
+TELEMETRY_VERSION = 3
 FINAL_STAGES = {"finalize", "review", "citation_repair", "result_repair", "research_format_repair", "synthesis_review",
                 "synthesis_review_format_repair", "synthesis"}
 TOOL_ROLES = {tool: role for role, tools in EVIDENCE_LOOKUP_TOOLS.items() for tool in tools}
@@ -29,10 +30,11 @@ def token_usage(calls):
         if stage in FINAL_STAGES or call.get("phase") == "answer":
             phase = "answer"
         elif index and stage in {"decide", "followup_tool_format_repair"} and not call.get("calls"):
+            text = call.get("text") or ""
             try:
-                payload = json.loads(call.get("text") or "")
+                payload = json.loads(text)
             except (ValueError, TypeError):
-                payload = None
+                payload, _ = extract_research_submission(text)
             if isinstance(payload, dict) and isinstance(payload.get("answer"), str) and "actions" not in payload:
                 phase = "answer"
         target = totals[phase]
@@ -52,9 +54,9 @@ def plan_counts(result, reference, *, accepted=False):
     calls = result.get("model_calls") or []
     if not expected or not calls:
         return None
-    primary_requirements = {}
+    task_requirements = defaultdict(list)
     for need in expected:
-        primary_requirements.setdefault(need["task"], need)
+        task_requirements[need["task"]].append(need)
     selected = next((item for item in calls if item.get("stage") == "initial_format_repair"), calls[0]) if accepted else calls[0]
     if selected.get("stage") not in {"decide", "initial_format_repair"}:
         return None
@@ -97,8 +99,9 @@ def plan_counts(result, reference, *, accepted=False):
         return task.get("kind") == need["kind"] and all(anchor in scope for anchor in need["anchors"])
 
     def match(need_id, visited):
+        needs = task_requirements[need_id]
         for index, task in enumerate(tasks):
-            if index in visited or not covers(task, primary_requirements[need_id]):
+            if index in visited or not any(covers(task, need) for need in needs):
                 continue
             visited.add(index)
             if index not in assigned or match(assigned[index], visited):
@@ -107,12 +110,12 @@ def plan_counts(result, reference, *, accepted=False):
         return False
 
     assigned = {}
-    required = [need_id for need_id, need in primary_requirements.items() if not need.get("optional")]
+    required = [need_id for need_id, needs in task_requirements.items() if not all(need.get("optional") for need in needs)]
     for need_id in required:
         match(need_id, set())
     matched_required = len(assigned)
-    for need_id, need in primary_requirements.items():
-        if not need.get("optional"):
+    for need_id, needs in task_requirements.items():
+        if not all(need.get("optional") for need in needs):
             continue
         match(need_id, set())
     required_intents = [need for need in expected if not need.get("optional")]

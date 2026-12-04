@@ -1,6 +1,7 @@
 """Separate a workflow tool request from an explicit final submission."""
 
 import json
+import re
 
 from pydantic import ValidationError
 
@@ -42,19 +43,37 @@ def _unique_keys(items):
 
 
 def workflow_tool_output(text, *, native=False):
+    raw = text or ""
+    wrapped = re.fullmatch(r"\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*", raw, re.I | re.S)
+    body = wrapped[1] if wrapped else raw
     try:
-        payload = json.loads(text, object_pairs_hook=_unique_keys)
-    except (ValueError, TypeError, RecursionError):
-        if native and not text.strip():
+        payload = json.loads(body, object_pairs_hook=_unique_keys)
+    except json.JSONDecodeError:
+        if native:
+            return [], None
+        from .unified_research import extract_research_submission
+
+        recovered, _ = extract_research_submission(raw)
+        if (isinstance(recovered, dict) and recovered.get("plan") is None and "tasks" not in recovered
+                and "actions" not in recovered
+                and isinstance(recovered.get("answer"), str) and recovered["answer"].strip()):
             return [], None
         return [], "Use native Function Calling or one JSON object with top-level actions, or submit answer and coverage."
+    except (ValueError, TypeError, RecursionError):
+        return [], "Use native Function Calling or one JSON object with top-level actions, or submit answer and coverage."
     if not isinstance(payload, dict):
+        if native:
+            return [], None
         return [], "The decision must be a JSON object."
     if payload.get("plan") is not None or "tasks" in payload:
         return [], "The plan is already locked. Submit actions for its ready tasks or finalize the answer."
     if "actions" not in payload:
         if not native and isinstance(payload.get("answer"), str) and payload["answer"].strip():
             return [], None
+        if native and not payload.get("answer"):
+            return [], None
+        if native:
+            return [], "Submit either tool requests or an answer, using one tool-call channel."
         if "sql" in payload:
             return [], ("Missing tool name. Put the SQL and reason in query_experiment_data.arguments "
                         "and include the ready task_id.")

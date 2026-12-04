@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS
-from .citation_policy import citation_records
+from .citation_policy import citation_records, invalid_references
 
 
 PLAN_TOOL = "declare_question_tasks"
@@ -79,7 +79,7 @@ class PublishOutput(StrictModel):
     output: TaskID
     ref: str = Field(pattern=r"^\[[1-9][0-9]*\]$")
     quote: str | None = Field(default=None, min_length=1, max_length=2400,
-                              description="An exact excerpt from the source text, for literature output.")
+                              description="An exact excerpt from the source text, or a concise visual observation for a viewed figure.")
     column: str | None = Field(default=None, min_length=1, max_length=200,
                                description="The exact returned column name, for SQL output.")
     row_index: int | None = Field(default=None, ge=0, description="Zero-based result row, for SQL output.")
@@ -142,6 +142,8 @@ def validate_workflow(workflow, question):
         if start < 0 or question.find(task.source_quote, start + 1) >= 0:
             raise ValueError(f"{task.id}.source_quote must be one exact, uniquely occurring span of the user question.")
         parents = visit(task.id, set())
+        if task.kind == "clarify" and invalid_references(task.clarification, {}):
+            raise ValueError(f"{task.id}.clarification must not contain bracketed citation references.")
         if task.kind == "direct" and any(tasks[parent].kind in LOCAL_ROLES for parent in parents):
             raise ValueError(f"{task.id} is direct and cannot consume research results. Put prerequisites on the "
                              "actual research lookup that needs them; summarize results in the final answer.")
@@ -227,12 +229,23 @@ class WorkflowSchedule:
         if not source:
             return failure("output_source_unavailable", "Use evidence already delivered for this exact task in an earlier turn.")
         tool, data = source
+        extra = {}
         if tool == "query_experiment_data":
             cols, rows = data.get("columns", []), data.get("rows", [])
             if (proof.quote is not None or cols.count(proof.column) != 1 or proof.row_index is None
                     or proof.row_index >= len(rows) or data.get("truncated")):
                 return failure("invalid_output_cell", "Select an exact column and row_index from a complete SQL result.")
             value = rows[proof.row_index][cols.index(proof.column)]
+        elif tool == "view_image":
+            value = proof.quote
+            if not value or proof.column is not None or proof.row_index is not None or data.get("ref") != proof.ref:
+                return failure("invalid_output_quote", "Provide a concise visual observation from the viewed figure.")
+            extra = {"source_kind": "visual_interpretation"}
+            asset = data.get("asset") or {}
+            if asset.get("id"):
+                extra["asset_id"] = asset["id"]
+            if asset.get("label"):
+                extra["label"] = asset["label"]
         else:
             entries = {"search_literature": data.get("evidence", []), "read_section": data.get("sources", []),
                        "read_table": [data.get("table", {})]}.get(tool, [])
@@ -244,7 +257,7 @@ class WorkflowSchedule:
         if not usable(value):
             return failure("empty_output", "The selected value is empty or NULL. Obtain usable evidence before publishing this output.")
         saved = proof.model_dump(exclude={"task_id", "output", "quote"}, exclude_none=True)
-        self.outputs[proof.task_id][proof.output] = dict(saved, value=value)
+        self.outputs[proof.task_id][proof.output] = dict(saved, value=value, **extra)
         return dict(status="completed", result=dict(task_id=proof.task_id, output=proof.output, **self.outputs[proof.task_id][proof.output]))
 
 

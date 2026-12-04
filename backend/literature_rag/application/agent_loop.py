@@ -788,9 +788,8 @@ class AgentLoop:
                 event['status'] = 'repair_unavailable'
                 return decision, [], True
             event.update(status='repair_started', repair_model_call=len(state['model_calls']) + 1)
-            messages.append(repair)
             try:
-                corrected = model('followup_tool_format_repair', schemas)
+                corrected = model('followup_tool_format_repair', schemas, context=[*messages, repair])
                 calls, issue = decode(corrected)
             except Exception as error:
                 event.update(status='repair_failed', repair_error=type(error).__name__)
@@ -1056,8 +1055,14 @@ class AgentLoop:
                     if c.id in batch_calls:
                         event.update(dispatch='evidence_goal_search', parent_provider_call_id=batch_calls[c.id][0])
                     issue = getattr(c, 'arguments_error', None)
-                    if workflow and issue and not getattr(c, 'native', True):
-                        return request, None, event, None, failure('invalid_workflow_action', issue)
+                    if issue:
+                        if workflow and not getattr(c, 'native', True):
+                            return request, None, event, None, failure('invalid_workflow_action', issue)
+                        tool_count += 1
+                        return request, None, event, None, dict(
+                            status='invalid_arguments', error_code='invalid_arguments',
+                            invalid_parameters=[dict(field='arguments', problem=issue)], notice='This tool did not run.',
+                        )
                     if workflow and c.name == PUBLISH_TOOL and c.name in schemas:
                         if tool_count >= tool_limit or deadline-self.clock() <= b.reserve_seconds:
                             return request, None, event, None, failure('tool_budget', 'The tool budget is exhausted.')
@@ -1101,21 +1106,35 @@ class AgentLoop:
                             return request, None, event, None, failure(
                                 'workflow_directory_required', 'Call describe_experiment_data for this task first and use its real fields.',
                             )
-                        if task.kind == 'literature' and task.paper_quote and c.name == 'search_literature':
-                            from .paper_directory import matching_paper_ids
-                            matching = matching_paper_ids(self.paper_directory, task.paper_quote)
-                            if request.get('document_id') not in matching:
+                        if task.kind == 'literature' and task.paper_quote and c.name in {
+                            'search_literature', 'read_table', 'find_figure', 'view_image',
+                        }:
+                            document = request.get('document_id')
+                            known_document = (isinstance(document, str) and bool(document.strip())
+                                              and (document_ids is None or document in document_ids))
+                            if not known_document:
                                 return request, None, event, None, failure(
                                     'workflow_paper_scope', 'Use a verified document_id for the named paper from the directory. '
                                     'If it is unavailable, report that gap.',
+                                )
+                            from .paper_directory import matching_paper_ids
+                            matching = matching_paper_ids(self.paper_directory, task.paper_quote)
+                            if matching and document not in matching:
+                                return request, None, event, None, dict(
+                                    failure(
+                                        'workflow_paper_scope',
+                                        f'Replace document_id with a verified ID matching {task.paper_quote}: '
+                                        + ', '.join(sorted(matching)) + '.',
+                                    ),
+                                    expected_document_ids=sorted(matching),
                                 )
                         if request.keys() & {'requirements', 'initial_targets', 'target_requirements'}:
                             return request, None, event, None, failure(
                                 'workflow_binding_is_fixed', 'Bind this lookup with task_id only. The workflow already owns its requirements.',
                             )
                         request['target_requirements'] = [workflow.requirements[task_id]]
-                    fields = [dict(field='arguments', problem=issue)] if issue else []
-                    if not fields and self.first_turn_intent:
+                    fields = []
+                    if self.first_turn_intent:
                         scheduling_fields = {'requirements', 'initial_targets', 'target_requirements',
                                              'coverage_updates', 'revisit_reason'}
                         fields = invalid_parameters({k: v for k, v in request.items() if k not in scheduling_fields})
@@ -1215,7 +1234,7 @@ class AgentLoop:
                             return iter([self.executor(executions[0][0], run_id, timeout)])
                         return iter(self.parallel_search_executor(executions, run_id, timeout))
                     except Exception as error:
-                        return iter([executor_failure(error)])
+                        return iter([executor_failure(error) for _ in executions])
 
                 directory_ready_ids = frozenset(workflow.directories) if workflow else frozenset()
                 for group in tool_groups(calls, parallel_search=self.parallel_search_executor is not None):
@@ -1249,12 +1268,17 @@ class AgentLoop:
                         results = execute_group(executions, timeout)
                     else:
                         results = iter(())
+                    group_error = None
                     for c, request, schedule, event, semantic, result in pending:
                         if result is None:
-                            try:
-                                result = next(results, None)
-                            except Exception as error:
-                                result = executor_failure(error)
+                            if group_error is not None:
+                                result = executor_failure(group_error)
+                            else:
+                                try:
+                                    result = next(results, None)
+                                except Exception as error:
+                                    group_error = error
+                                    result = executor_failure(error)
                             if not isinstance(result, dict) or 'status' not in result:
                                 result = dict(status='failed', error_code='tool_result_unavailable')
                             if result.get('status') == 'completed':
@@ -1459,14 +1483,18 @@ class AgentLoop:
             validation['status'] = 'passed' if state['answer'] else 'not_applicable'
         if workflow:
             sync_workflow(final=True)
-            rows = state['question_intent']['tasks']
-            sections = ['请补充\n' + row['clarification'] for row in rows if row['status'] == 'ask']
-            pending = [row['source_quote'] for row in rows if row['status'] == 'unresolved' and row['missing_inputs']]
-            if pending:
-                sections.append('以下任务仍缺少所需的前置结果，尚未执行：' + '；'.join(pending))
-            if sections:
-                state['answer'] = '\n\n'.join(part for part in [state['answer'], *sections] if part)
-                state['status'] = 'completed'
+            if state['status'] == 'completed':
+                rows = state['question_intent']['tasks']
+                sections = ['请补充\n' + row['clarification'] for row in rows if row['status'] == 'ask']
+                pending = [row['source_quote'] for row in rows if row['status'] == 'unresolved' and row['missing_inputs']]
+                if pending:
+                    sections.append('以下任务仍缺少所需的前置结果，尚未执行：' + '；'.join(pending))
+                if sections:
+                    extra = '\n\n'.join(sections)
+                    if not invalid_references(extra, {}):
+                        state['answer'] = '\n\n'.join(part for part in [state['answer'], extra] if part)
+                    elif not state['answer']:
+                        state.update(status='failed', stop_reason='invalid_citations')
         state['tool_attempts']=tool_count
         if research:
             state['budget_usage'] = dict(model=len(state['model_calls']),tools=tool_count,search=search_count)
