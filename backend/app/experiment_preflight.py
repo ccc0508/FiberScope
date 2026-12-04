@@ -18,8 +18,9 @@ def preflight(db, normalized):
         nodes.append(node)
         for child in node.get('Plans',[]):visit(child)
     visit(root)
-    summary=dict(status='passed',analyze=False,total_cost=float(root.get('Total Cost',0)),
-        max_node_rows=max(int(n.get('Plan Rows',0)) for n in nodes),
+    summary=dict(status='passed',analyze=False,
+        total_cost=max((float(n.get('Total Cost',0)) for n in nodes), default=0.0),
+        max_node_rows=max((int(n.get('Plan Rows',0)) for n in nodes), default=0),
         node_count=len(nodes),node_types=sorted({n['Node Type'] for n in nodes}),
         limits=dict(total_cost=MAX_TOTAL_COST,max_node_rows=MAX_NODE_ROWS),
         notice='仅优化器估计，不是实际行数或耗时；顺序扫描不单独拒绝，预检不证明统计口径正确。')

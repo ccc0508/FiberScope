@@ -27,6 +27,18 @@ CAST_TYPES = set(
     'SMALLINT INT BIGINT DECIMAL FLOAT DOUBLE TEXT CHAR VARCHAR BOOLEAN DATE TIME TIMETZ '
     'TIMESTAMP TIMESTAMPTZ INTERVAL UUID'.split()
 )
+MAX_CHAR_LENGTH = 1000
+MAX_DPIPE_DEPTH = 8
+MAX_DPIPE_COUNT = 12
+MAX_ROWS = 100
+MAX_RESULT_CHARS = 24000
+
+
+def _max_dpipe_depth(tree):
+    def depth(node):
+        child_depth = max((depth(child) for child in node.iter_expressions()), default=0)
+        return child_depth + (1 if isinstance(node, exp.DPipe) else 0)
+    return depth(tree)
 
 
 def physical_tables(tree):
@@ -34,9 +46,9 @@ def physical_tables(tree):
     cte_references = {
         id(node)
         for scope in traverse_scope(tree)
-        for name, (node, source) in scope.selected_sources.items()
+        for _, (node, source) in scope.selected_sources.items()
         if isinstance(node, exp.Table) and not (node.db or node.catalog)
-        and name in scope.cte_sources and source is scope.cte_sources[name]
+        and node.name in scope.cte_sources and source is scope.cte_sources[node.name]
     }
     return [table for table in tree.find_all(exp.Table) if id(table) not in cte_references]
 
@@ -60,6 +72,22 @@ def validate_sql(text):
     if any(node.this.value not in CAST_TYPES or node.args.get('kind')
            for node in tree.find_all(exp.DataType)):
         raise ValueError('CAST targets must be allowlisted built-in PostgreSQL scalar types')
+    for node in tree.find_all(exp.DataType):
+        if node.this.value in ('CHAR', 'VARCHAR') and node.expressions:
+            if len(node.expressions) != 1:
+                raise ValueError(f'CHAR/VARCHAR length must be an integer between 1 and {MAX_CHAR_LENGTH}')
+            param = node.expressions[0]
+            if (not isinstance(param, exp.DataTypeParam)
+                    or not isinstance(param.this, exp.Literal)
+                    or not param.this.is_int
+                    or not 1 <= int(param.this.this) <= MAX_CHAR_LENGTH):
+                raise ValueError(f'CHAR/VARCHAR length must be an integer between 1 and {MAX_CHAR_LENGTH}')
+    dpipes = list(tree.find_all(exp.DPipe))
+    if len(dpipes) > MAX_DPIPE_COUNT or (dpipes and _max_dpipe_depth(tree) > MAX_DPIPE_DEPTH):
+        raise ValueError(
+            f'String concatenation (||) nesting depth must be at most {MAX_DPIPE_DEPTH} '
+            f'and total count at most {MAX_DPIPE_COUNT}'
+        )
     tables = physical_tables(tree) if tree.find(exp.With) else list(tree.find_all(exp.Table))
     if not tables:
         raise ValueError('This SELECT has no source view. Replace the placeholder with a query over an allowed fiber analysis view, using fields from describe_experiment_data')
@@ -67,13 +95,10 @@ def validate_sql(text):
         raise ValueError('Every relation, including inside subqueries, must be an allowed fiber analysis view; call describe_experiment_data')
     for table in tables:
         table.set('db', exp.to_identifier('fiber'))
-    for select in tree.find_all(exp.Select, exp.Union):
-        for key in ('limit', 'offset'):
-            node = select.args.get(key)
-            if not node: continue
-            value = node.expression
-            if not isinstance(value, exp.Literal) or not value.is_int or not 0 <= int(value.this) <= 10000:
-                raise ValueError('LIMIT/OFFSET must be an integer between 0 and 10000')
+    for node in tree.find_all(exp.Limit, exp.Offset):
+        value = node.expression
+        if not isinstance(value, exp.Literal) or not value.is_int or not 0 <= int(value.this) <= 10000:
+            raise ValueError('LIMIT/OFFSET must be an integer between 0 and 10000')
     # Execute regenerated AST, never the unchecked original SQL text.
     return tree.sql(dialect='postgres', comments=False), sorted({t.name for t in tables})
 
@@ -113,21 +138,28 @@ def execute(request, run_id, store):
                     plan=preflight(db,normalized)
                     trace.update(plan)
                 stage='execute'
+                data=[]; size=0; fetched_rows=0; truncated=False
                 with db.cursor(name='agent_experiment_rows') as cur:
                     with trace_stage('sql.execute', sql=normalized):
                         cur.execute(normalized)
-                    with trace_stage('sql.fetch', limit=101) as trace:
-                        rows=cur.fetchmany(101)
-                        trace['fetched_rows']=len(rows)
-                    columns=[c.name for c in cur.description]
+                    with trace_stage('sql.fetch', limit=MAX_ROWS + 1, max_chars=MAX_RESULT_CHARS) as trace:
+                        for _ in range(MAX_ROWS + 1):
+                            row=cur.fetchone()
+                            if row is None:
+                                break
+                            fetched_rows += 1
+                            if fetched_rows > MAX_ROWS:
+                                truncated=True
+                                break
+                            encoded_row=encode(list(row))
+                            size += len(encoded_row)
+                            if size > MAX_RESULT_CHARS:
+                                truncated=True
+                                break
+                            data.append(json.loads(encoded_row))
+                        trace['fetched_rows']=fetched_rows
+                    columns=[c.name for c in (cur.description or ())]
                 with trace_stage('sql.result_processing') as trace:
-                    data=[]; size=0; truncated=len(rows)>100
-                    for row in rows[:100]:
-                        values=json.loads(encode(list(row)))
-                        size += len(encode(values))
-                        if size>24000:
-                            truncated=True; break
-                        data.append(values)
                     trace.update(returned_rows=len(data), truncated=truncated, serialized_chars=size)
                 views=['fiber.'+name for name in view]
                 from app.experiment_result_metadata import describe_outputs
@@ -136,12 +168,12 @@ def execute(request, run_id, store):
                 result=dict(sql=normalized, view=', '.join(views), views=views, columns=columns, rows=data,
                     column_metadata=column_metadata,
                     preflight=plan,
-                    row_count=len(data), truncated=truncated, row_limit=100,
+                    row_count=len(data), truncated=truncated, row_limit=MAX_ROWS,
                     queried_at=datetime.now(timezone.utc).isoformat(),
                     notice='Database result snapshot, not paper text. Decimal values may be strings. Missing values are null. A truncated result cannot support population-wide conclusions; use SQL aggregates.')
                 result['result_state']='truncated' if truncated else 'empty' if not data else 'rows_returned'
-                if not data:result['result_notice']='当前精确筛选未匹配记录；不代表整个数据库无相关数据，不得自动放宽条件。'
-                elif truncated:result['result_notice']='仅返回部分行，不可据此计算总体统计；保持原筛选条件在SQL中聚合。'
+                if truncated:result['result_notice']='仅返回部分行，不可据此计算总体统计；保持原筛选条件在SQL中聚合。'
+                elif not data:result['result_notice']='当前精确筛选未匹配记录；不代表整个数据库无相关数据，不得自动放宽条件。'
                 if data and any(value is None for row in data for value in row):
                     result['null_notice']='结果含NULL，不等于0。空集聚合可能返回一行NULL，不能把返回一行当成存在一个观测。'
         record.update(status='completed',result=result,internal_steps=trace_records())

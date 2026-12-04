@@ -30,6 +30,37 @@ def test_large_cost_rejected():
     with pytest.raises(QueryPlanRejected):preflight(db,'SELECT 1')
 
 
+def test_outer_limit_does_not_mask_expensive_child_cost():
+    db=PlanDB({'Node Type':'Limit','Total Cost':12.5,'Plan Rows':1,
+        'Plans':[{'Node Type':'Subquery Scan','Total Cost':500.0,'Plan Rows':50,
+            'Plans':[{'Node Type':'Nested Loop','Total Cost':2_500_000.0,'Plan Rows':500_000}]}]})
+    with pytest.raises(QueryPlanRejected) as exc:
+        preflight(db,'SELECT 1')
+    assert exc.value.summary['status']=='rejected'
+    assert exc.value.summary['total_cost']==2_500_000.0
+
+
+def test_preflight_reports_max_node_total_cost_when_within_limit():
+    db=PlanDB({'Node Type':'Limit','Total Cost':15.0,'Plan Rows':1,
+        'Plans':[{'Node Type':'Seq Scan','Total Cost':420.5,'Plan Rows':500}]})
+    r=preflight(db,'SELECT 1')
+    assert r['status']=='passed' and r['total_cost']==420.5
+
+
+def test_outer_limit_expensive_child_never_executes_select(tmp_path,monkeypatch):
+    class DB(PlanDB):
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def cursor(self,*args,**kwargs):pytest.fail('SELECT must not execute')
+    db=DB({'Node Type':'Limit','Total Cost':10.0,'Plan Rows':1,
+        'Plans':[{'Node Type':'Nested Loop','Total Cost':2_000_000.0,'Plan Rows':100}]})
+    monkeypatch.setattr('app.experiment_sql.connect',lambda:db)
+    store=ToolTraceStore(tmp_path/'trace.db')
+    r=execute(dict(tool='query_experiment_data',sql='SELECT * FROM v_sample_overview LIMIT 1',reason='test'),'run',store)
+    assert r['error_code']=='query_plan_rejected' and r['failure_stage']=='explain'
+    assert r['diagnostic']['preflight']['total_cost']==2_000_000.0
+
+
 def test_preflight_rejection_never_executes_select(tmp_path,monkeypatch):
     class DB(PlanDB):
         def __enter__(self):return self
