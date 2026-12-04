@@ -33,11 +33,18 @@ export function useAbortablePolling() {
 
   function createAbortable(timeoutMs = 15000) {
     const controller = new AbortController();
+    let didTimeout = false;
     controllers.add(controller);
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const timer = window.setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, timeoutMs);
     return {
       controller,
       signal: controller.signal,
+      timedOut() {
+        return didTimeout;
+      },
       cleanup() {
         clearTimeout(timer);
         controllers.delete(controller);
@@ -45,12 +52,16 @@ export function useAbortablePolling() {
     };
   }
 
+  function abortAll() {
+    controllers.forEach((c) => c.abort());
+    controllers.clear();
+  }
+
   onBeforeUnmount(() => {
     disposed = true;
     selectionVersion++;
     clearPoll();
-    controllers.forEach((c) => c.abort());
-    controllers.clear();
+    abortAll();
   });
 
   return {
@@ -60,5 +71,6 @@ export function useAbortablePolling() {
     isCurrent,
     isDisposed,
     createAbortable,
+    abortAll,
   };
 }

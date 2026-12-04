@@ -196,6 +196,89 @@ export function parseReviewNumber(raw: string): ParsedNumericValue {
   }
   return { ok: true, value: numeric };
 }
+export class ExtractionRequestError extends Error {
+  readonly status?: number;
+  readonly requestId?: string;
+  readonly code?: string;
+  readonly transient: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      status?: number;
+      requestId?: string;
+      code?: string;
+      transient?: boolean;
+    } = {},
+  ) {
+    super(message);
+    this.name = "ExtractionRequestError";
+    this.status = options.status;
+    this.requestId = options.requestId;
+    this.code = options.code;
+    this.transient = options.transient ?? false;
+  }
+}
+
+export function formatExtractionError(
+  error: unknown,
+  fallback = "文献数据服务暂时不可用。",
+): string {
+  if (error instanceof ExtractionRequestError) {
+    const message = error.message.trim() || fallback;
+    const requestId = error.requestId?.trim();
+    if (requestId && !message.includes(requestId)) {
+      return `${message}（请求编号：${requestId}）`;
+    }
+    return message;
+  }
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
+  }
+  return fallback;
+}
+
+export const MAX_EXTRACTION_FILENAME_LENGTH = 200;
+
+/**
+ * Strip path segments and truncate an uploaded filename to at most `maxLength`
+ * Unicode code points (matching FastAPI's `max_length=200` constraint) while
+ * preserving a short file extension such as `.pdf`.
+ */
+export function truncateExtractionFilename(
+  filename: string,
+  maxLength = MAX_EXTRACTION_FILENAME_LENGTH,
+): string {
+  const base = (filename.replace(/\\/g, "/").split("/").pop() ?? "").trim();
+  if (!base) return "paper.pdf";
+  const chars = Array.from(base);
+  if (chars.length <= maxLength) return base;
+  const dotIndex = base.lastIndexOf(".");
+  if (dotIndex > 0) {
+    const ext = base.slice(dotIndex);
+    const extChars = Array.from(ext);
+    if (extChars.length > 1 && extChars.length <= 16 && extChars.length < maxLength) {
+      const stemBudget = maxLength - extChars.length;
+      const stem = Array.from(base.slice(0, dotIndex)).slice(0, stemBudget).join("");
+      if (stem) return stem + ext;
+    }
+  }
+  return chars.slice(0, Math.max(1, maxLength)).join("");
+}
+
+/**
+ * Only synchronize `tableNo` from `source.table` when the task used table mode;
+ * document-mode tasks store placeholders such as "全文自动" that must not overwrite `tableNo`.
+ */
+export function syncTableNoFromSource(
+  source: Pick<ExtractionTask["source"], "mode" | "table">,
+  currentTableNo: string,
+): string {
+  if ((source.mode ?? "table") !== "table") return currentTableNo;
+  const cleaned = source.table.replace(/^table\s+/i, "").trim();
+  return cleaned || currentTableNo;
+}
+
 export async function extractionRequest<T>(
   path = "",
   options: RequestInit = {},
@@ -205,11 +288,29 @@ export async function extractionRequest<T>(
     ...options,
   });
   const body = await response.json().catch(() => null);
-  if (!response.ok)
-    throw new Error(
-      body?.error?.message ?? body?.detail ?? "文献数据服务暂时不可用。",
+  const requestId =
+    (typeof body?.error?.request_id === "string" && body.error.request_id.trim()) ||
+    response.headers?.get?.("X-Request-ID") ||
+    undefined;
+  if (!response.ok) {
+    throw new ExtractionRequestError(
+      body?.error?.message ??
+        body?.detail ??
+        `文献数据服务暂时不可用（HTTP ${response.status}）。`,
+      {
+        status: response.status,
+        requestId,
+        code: typeof body?.error?.code === "string" ? body.error.code : undefined,
+      },
     );
-  if (!body) throw new Error("无法读取服务响应，请刷新任务列表重试。");
+  }
+  if (!body) {
+    throw new ExtractionRequestError("无法读取服务响应，请刷新任务列表重试。", {
+      status: response.status,
+      requestId,
+      transient: true,
+    });
+  }
   return body as T;
 }
 

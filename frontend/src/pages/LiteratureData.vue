@@ -15,10 +15,14 @@ import PageHeader from "../components/PageHeader.vue";
 import { useAbortablePolling } from "../composables/useAbortablePolling";
 import { isGarden, isPolarized } from "../mode";
 import {
+  ExtractionRequestError,
   extractionRequest,
+  formatExtractionError,
   currentReview,
   groups,
   parseReviewNumber,
+  syncTableNoFromSource,
+  truncateExtractionFilename,
   waffleLayout,
   reviewStates,
   scanReasonNames,
@@ -27,6 +31,12 @@ import {
   type Measurement,
   type Review,
 } from "../extraction";
+import {
+  classifyPollingError,
+  computeBackoffDelay,
+  DEFAULT_POLL_MAX_RETRIES,
+  isAbortError,
+} from "../pollingBackoff";
 import { apiPath } from "../urls";
 import { createUuid } from "../uuid";
 
@@ -40,7 +50,8 @@ const file = ref<File>(),
   pdfPage = ref(1),
   tableNo = ref("3"),
   uploadOpen = ref(true),
-  uploading = ref(false);
+  uploading = ref(false),
+  reextracting = ref(false);
 const list = ref<ExtractionTask[]>([]),
   listPage = ref(1),
   totalPages = ref(0),
@@ -49,7 +60,8 @@ const list = ref<ExtractionTask[]>([]),
 const loading = ref(false),
   sessionReady = ref(false),
   error = ref(""),
-  notice = ref("");
+  notice = ref(""),
+  reviewConflict = ref(false);
 const task = ref<ExtractionTask>(),
   selectedId = ref(""),
   groupName = ref(""),
@@ -174,20 +186,44 @@ const groupOptions = computed(() =>
 let pending:
   | { file: File; page: number; table: string; mode: string; requestId: string }
   | undefined;
+let listVersion = 0;
+let listController: AbortController | undefined;
+let taskController: AbortController | undefined;
+let eventsVersion = 0;
+let eventsController: AbortController | undefined;
 
-async function request<T>(path: string, options: RequestInit = {}) {
-  const { signal, cleanup } = createAbortable(20000);
+async function request<T>(path: string, options: RequestInit = {}, timeoutMs = 20000) {
+  const req = createAbortable(timeoutMs);
+  const onExternalAbort = () => req.controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) req.controller.abort();
+    else options.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   try {
     return await extractionRequest<T>(path, {
       ...options,
-      signal,
+      signal: req.signal,
     });
+  } catch (e) {
+    if (req.timedOut() && !(e instanceof ExtractionRequestError)) {
+      throw new ExtractionRequestError("请求超时，请稍后重试。", { transient: true });
+    }
+    throw e;
   } finally {
-    cleanup();
+    req.cleanup();
+    options.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
+function cancelEventsLoad() {
+  eventsVersion++;
+  eventsController?.abort();
+  eventsController = undefined;
+  eventsLoading.value = false;
+}
+
 function resetDraft() {
+  reviewConflict.value = false;
   if (!review.value) {
     draft.value = undefined;
     baseline.value = "";
@@ -205,7 +241,7 @@ function resetDraft() {
 }
 
 function canSwitch() {
-  if (saving.value || uploading.value) return false;
+  if (saving.value || uploading.value || reextracting.value) return false;
   if (dirty.value) {
     error.value = "当前修改尚未保存，请先保存或取消修改，再切换记录。";
     return false;
@@ -215,6 +251,7 @@ function canSwitch() {
 
 function selectMeasurement(r: Measurement) {
   if (!canSwitch()) return;
+  cancelEventsLoad();
   selectedId.value = r.record_id;
   eventsOpen.value = false;
   events.value = [];
@@ -226,33 +263,46 @@ function selectMeasurement(r: Measurement) {
 
 function chooseGroup(value: string) {
   if (!canSwitch()) return;
+  cancelEventsLoad();
   groupName.value = value;
   const first = visible.value[0];
   selectedId.value = first?.record_id ?? "";
   eventsOpen.value = false;
+  events.value = [];
+  eventsError.value = "";
   resetDraft();
 }
 
 function chooseFilter(value: string) {
   if (!canSwitch()) return;
+  cancelEventsLoad();
   statusFilter.value = value;
   const first = visible.value[0];
   selectedId.value = first?.record_id ?? "";
   eventsOpen.value = false;
+  events.value = [];
+  eventsError.value = "";
   resetDraft();
 }
 
 function chooseSource(value: string) {
   if (!canSwitch()) return;
+  cancelEventsLoad();
   sourceFilter.value = value;
   if (!groupOptions.value.some((g) => g.value === groupName.value))
     groupName.value = groupOptions.value[0]?.value ?? "";
   selectedId.value = visible.value[0]?.record_id ?? "";
   eventsOpen.value = false;
+  events.value = [];
+  eventsError.value = "";
   resetDraft();
 }
 
 async function loadList(initial = false) {
+  listController?.abort();
+  const version = ++listVersion;
+  const req = createAbortable(20000);
+  listController = req.controller;
   loading.value = true;
   try {
     const query = new URLSearchParams({
@@ -260,11 +310,11 @@ async function loadList(initial = false) {
       page_size: "5",
       q: search.value,
     });
-    const result = await request<{
+    const result = await extractionRequest<{
       data: ExtractionTask[];
       pagination: { total: number; total_pages: number };
-    }>(`?${query}`);
-    if (isDisposed()) return;
+    }>(`?${query}`, { signal: req.signal });
+    if (isDisposed() || version !== listVersion) return;
     list.value = result.data;
     total.value = result.pagination.total;
     totalPages.value = result.pagination.total_pages;
@@ -277,51 +327,161 @@ async function loadList(initial = false) {
       if (id) await openTask(id);
     }
   } catch (e) {
-    if (!isDisposed())
-      error.value = e instanceof Error ? e.message : "任务列表读取失败。";
+    if (isDisposed() || version !== listVersion) return;
+    if (!req.timedOut() && isAbortError(e)) return;
+    error.value = req.timedOut()
+      ? "任务列表读取超时，请重试。"
+      : formatExtractionError(e, "任务列表读取失败。");
   } finally {
-    if (!isDisposed()) loading.value = false;
+    req.cleanup();
+    if (listController === req.controller) listController = undefined;
+    if (!isDisposed() && version === listVersion) loading.value = false;
   }
 }
 
-async function openTask(id: string, polling = false) {
-  if (!polling && !canSwitch()) return;
+interface OpenTaskOptions {
+  polling?: boolean;
+  force?: boolean;
+  conflictReload?: boolean;
+  retryCount?: number;
+}
+
+async function openTask(id: string, optionsOrPolling: boolean | OpenTaskOptions = false) {
+  const opts: OpenTaskOptions =
+    typeof optionsOrPolling === "boolean"
+      ? { polling: optionsOrPolling }
+      : optionsOrPolling;
+  const polling = opts.polling === true;
+  const force = opts.force === true;
+  const conflictReload = opts.conflictReload === true;
+  const retryCount = opts.retryCount ?? 0;
+
+  if (force) {
+    if (saving.value || uploading.value || reextracting.value) return;
+  } else if (!polling && !canSwitch()) {
+    return;
+  }
+
   clearPoll();
+  taskController?.abort();
   const version = nextVersion();
+  const req = createAbortable(20000);
+  taskController = req.controller;
   try {
-    const value = await request<ExtractionTask>(`/${encodeURIComponent(id)}`);
+    const value = await extractionRequest<ExtractionTask>(
+      `/${encodeURIComponent(id)}`,
+      { signal: req.signal },
+    );
     if (isDisposed() || !isCurrent(version)) return;
     const changed = task.value?.id !== id;
     task.value = value;
     if (changed) {
+      cancelEventsLoad();
       groupName.value = "";
       selectedId.value = "";
       statusFilter.value = "all";
       sourceFilter.value = "all";
       eventsOpen.value = false;
+      events.value = [];
+      eventsError.value = "";
       error.value = "";
       notice.value = "";
+      reviewConflict.value = false;
       draft.value = undefined;
       baseline.value = "";
+    } else if (force) {
+      reviewConflict.value = false;
+      error.value = "";
+    } else if (polling && error.value) {
+      error.value = "";
     }
     if (value.status === "completed" || value.has_reviewable_result) {
       if (!grouped.value.some((g) => g.name === groupName.value))
         groupName.value = grouped.value[0]?.name ?? "";
       if (!chosen.value) selectedId.value = visible.value[0]?.record_id ?? "";
-      if (!dirty.value) resetDraft();
+      if (force || !dirty.value) resetDraft();
+      if (conflictReload) {
+        notice.value = "已重新加载最新版本，请核对后再保存。";
+      }
+      if (force && eventsOpen.value) void loadEvents();
       if (singleColumn()) uploadOpen.value = false;
     }
-    await router.replace({ query: { ...route.query, task: id } });
-    if (value.status === "processing")
-      schedulePoll(() => openTask(id, true), 1500);
-    else if (polling) loadList();
+    if (route.query.task !== id) {
+      await router.replace({ query: { ...route.query, task: id } });
+      if (isDisposed() || !isCurrent(version)) return;
+    }
+    if (value.status === "processing") {
+      schedulePoll(
+        () => void openTask(id, { polling: true, retryCount: 0 }),
+        1500,
+      );
+    } else if (polling) {
+      void loadList();
+    }
   } catch (e) {
-    if (!isDisposed() && isCurrent(version))
+    if (isDisposed() || !isCurrent(version)) return;
+    const classified = classifyPollingError(e, { timedOut: req.timedOut() });
+    if (classified.kind === "abort") return;
+    const isProcessingPoll =
+      polling || (task.value?.id === id && task.value?.status === "processing");
+    if (
+      classified.kind === "transient" &&
+      isProcessingPoll &&
+      retryCount < DEFAULT_POLL_MAX_RETRIES
+    ) {
+      const nextRetry = retryCount + 1;
+      schedulePoll(
+        () => void openTask(id, { polling: true, retryCount: nextRetry }),
+        computeBackoffDelay(nextRetry, { baseMs: 1500, maxMs: 15000 }),
+      );
+      return;
+    }
+    clearPoll();
+    if (classified.kind === "http") {
+      error.value = formatExtractionError(
+        e,
+        "读取失败，已接收的任务会继续在后台处理。",
+      );
+    } else if (isProcessingPoll) {
       error.value =
-        e instanceof Error
-          ? e.message
-          : "读取失败，已接收的任务会继续在后台处理。";
+        "网络连接多次中断，暂时无法同步提取进度，请点击重新加载重试。已接收的任务会继续在后台处理。";
+    } else if (req.timedOut()) {
+      error.value = "读取任务超时，请重试。已接收的任务会继续在后台处理。";
+    } else {
+      error.value = formatExtractionError(
+        e,
+        "读取失败，已接收的任务会继续在后台处理。",
+      );
+    }
+  } finally {
+    req.cleanup();
+    if (taskController === req.controller) taskController = undefined;
   }
+}
+
+async function reloadCurrentTask(conflictReload = false) {
+  if (!task.value) {
+    error.value = "";
+    await loadList();
+    return;
+  }
+  const force = conflictReload || reviewConflict.value;
+  await openTask(task.value.id, { force, conflictReload: force });
+  if (!isDisposed()) void loadList();
+}
+
+async function refreshFromAlert() {
+  if (reviewConflict.value && task.value) {
+    await reloadCurrentTask(true);
+    return;
+  }
+  error.value = "";
+  if (task.value && !dirty.value) {
+    await openTask(task.value.id);
+    if (!isDisposed()) void loadList();
+    return;
+  }
+  await loadList();
 }
 
 function selectFile(selected: File | undefined) {
@@ -349,9 +509,11 @@ async function submit() {
     return;
   }
   const table = `Table ${tableNo.value.trim()}`;
+  const safeFilename = truncateExtractionFilename(selected.name);
   uploading.value = true;
   error.value = "";
   notice.value = "";
+  reviewConflict.value = false;
   try {
     if (
       !pending ||
@@ -370,7 +532,7 @@ async function submit() {
     const query = new URLSearchParams({
       mode: extractionMode.value,
       request_id: pending.requestId,
-      filename: selected.name,
+      filename: safeFilename,
     });
     if (extractionMode.value === "table") {
       query.set("page", String(pdfPage.value));
@@ -387,32 +549,58 @@ async function submit() {
     await openTask(value.id);
     await loadList();
   } catch (e) {
-    if (!isDisposed())
-      error.value = `${e instanceof Error ? e.message : "提交失败。"} 若提交响应中断，请先刷新任务列表确认；重试会沿用本次提交编号。`;
+    if (!isDisposed() && !isAbortError(e))
+      error.value = `${formatExtractionError(e, "提交失败。")} 若提交响应中断，请先刷新任务列表确认；重试会沿用本次提交编号。`;
   } finally {
     uploading.value = false;
   }
 }
 
 async function reextract() {
-  if (!task.value || !canSwitch()) return;
-  const source = task.value.source;
+  if (!task.value || reextracting.value || !canSwitch()) return;
+  const targetTask = task.value;
+  const source = targetTask.source;
+  const req = createAbortable(20000);
+  reextracting.value = true;
+  error.value = "";
+  notice.value = "";
   try {
     const response = await fetch(
-      apiPath(`literature/extractions/${task.value.id}/pdf`),
+      apiPath(`literature/extractions/${encodeURIComponent(targetTask.id)}/pdf`),
+      { credentials: "same-origin", signal: req.signal },
     );
-    if (!response.ok) throw new Error("原文读取失败，请重新选择PDF。");
-    file.value = new File([await response.blob()], source.filename, {
+    if (isDisposed()) return;
+    if (!response.ok) {
+      throw new ExtractionRequestError("原文读取失败，请重新选择PDF。", {
+        status: response.status,
+        requestId: response.headers?.get?.("X-Request-ID") || undefined,
+      });
+    }
+    const blob = await response.blob();
+    if (isDisposed()) return;
+    const mode = source.mode ?? "table";
+    file.value = new File([blob], truncateExtractionFilename(source.filename), {
       type: "application/pdf",
     });
-    extractionMode.value = source.mode ?? "table";
-    pdfPage.value = source.page ?? 1;
-    tableNo.value = source.table.replace(/^table\s+/i, "");
+    extractionMode.value = mode;
+    if (mode === "table") {
+      pdfPage.value = source.page ?? 1;
+      tableNo.value = syncTableNoFromSource(source, tableNo.value);
+    }
     pending = undefined;
     uploadOpen.value = true;
+    reextracting.value = false;
     await submit();
   } catch (e) {
-    error.value = e instanceof Error ? e.message : "重新提取失败。";
+    if (isDisposed()) return;
+    if (req.timedOut()) {
+      error.value = "原文读取超时，请重试或重新选择PDF。";
+    } else if (!isAbortError(e)) {
+      error.value = formatExtractionError(e, "重新提取失败。");
+    }
+  } finally {
+    req.cleanup();
+    reextracting.value = false;
   }
 }
 
@@ -463,9 +651,10 @@ async function saveReview() {
   saving.value = true;
   error.value = "";
   notice.value = "";
+  reviewConflict.value = false;
   try {
     const saved = await request<Review>(
-      `/${taskId}/reviews/${encodeURIComponent(recordId)}`,
+      `/${encodeURIComponent(taskId)}/reviews/${encodeURIComponent(recordId)}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -475,14 +664,18 @@ async function saveReview() {
         }),
       },
     );
-    if (isDisposed()) return;
+    if (isDisposed() || task.value?.id !== taskId) return;
     task.value.reviews = { ...task.value.reviews, [recordId]: saved };
     resetDraft();
     notice.value = `已保存，当前状态：${reviewStates[saved.status]}。`;
-    if (eventsOpen.value) loadEvents();
+    if (eventsOpen.value) void loadEvents();
   } catch (e) {
-    if (!isDisposed())
-      error.value = e instanceof Error ? e.message : "审核保存失败。";
+    if (!isDisposed() && !isAbortError(e)) {
+      if (e instanceof ExtractionRequestError && e.status === 409) {
+        reviewConflict.value = true;
+      }
+      error.value = formatExtractionError(e, "审核保存失败。");
+    }
   } finally {
     saving.value = false;
   }
@@ -492,28 +685,41 @@ async function loadEvents() {
   if (!task.value || !chosen.value) return;
   const taskId = task.value.id,
     recordId = chosen.value.record_id;
+  eventsController?.abort();
+  const version = ++eventsVersion;
+  const req = createAbortable(20000);
+  eventsController = req.controller;
   eventsError.value = "";
   eventsLoading.value = true;
+  const isStale = () =>
+    isDisposed() ||
+    version !== eventsVersion ||
+    task.value?.id !== taskId ||
+    chosen.value?.record_id !== recordId;
   try {
-    const result = await request<{ data: typeof events.value }>(
-      `/${taskId}/reviews/${encodeURIComponent(recordId)}/events`,
+    const result = await extractionRequest<{ data: typeof events.value }>(
+      `/${encodeURIComponent(taskId)}/reviews/${encodeURIComponent(recordId)}/events`,
+      { signal: req.signal },
     );
-    if (
-      !isDisposed() &&
-      task.value?.id === taskId &&
-      chosen.value?.record_id === recordId
-    )
-      events.value = result.data;
+    if (isStale()) return;
+    events.value = result.data;
   } catch (e) {
-    eventsError.value = e instanceof Error ? e.message : "审核历史读取失败。";
+    if (isStale()) return;
+    if (!req.timedOut() && isAbortError(e)) return;
+    eventsError.value = req.timedOut()
+      ? "审核历史读取超时，请重试。"
+      : formatExtractionError(e, "审核历史读取失败。");
   } finally {
-    eventsLoading.value = false;
+    req.cleanup();
+    if (eventsController === req.controller) eventsController = undefined;
+    if (!isStale()) eventsLoading.value = false;
   }
 }
 
 function toggleEvents() {
   eventsOpen.value = !eventsOpen.value;
-  if (eventsOpen.value) loadEvents();
+  if (eventsOpen.value) void loadEvents();
+  else cancelEventsLoad();
 }
 
 async function download(format: "jsonl" | "csv") {
@@ -574,13 +780,11 @@ onBeforeUnmount(() => {
       <p>{{ error }}</p>
       <button
         type="button"
-        class="button"
-        @click="
-          error = '';
-          loadList();
-        "
+        :class="['button', { primary: reviewConflict }]"
+        :disabled="saving || uploading || reextracting"
+        @click="refreshFromAlert"
       >
-        刷新任务
+        {{ reviewConflict && task ? "重新加载最新版本" : task ? "重新加载任务" : "刷新任务" }}
       </button>
     </div>
     <p v-if="notice" class="ld-notice" role="status">
@@ -594,7 +798,7 @@ onBeforeUnmount(() => {
       v-model:table-no="tableNo"
       :file="file"
       :session-ready="sessionReady"
-      :uploading="uploading"
+      :uploading="uploading || reextracting"
       :saving="saving"
       @select-file="selectFile"
       @invalid-file="error = $event"
@@ -608,7 +812,7 @@ onBeforeUnmount(() => {
       :list-page="listPage"
       :total-pages="totalPages"
       :loading="loading"
-      :uploading="uploading"
+      :uploading="uploading || reextracting"
       :saving="saving"
       :selected-task-id="task?.id"
       @search-submit="listPage = 1; loadList()"
@@ -647,8 +851,8 @@ onBeforeUnmount(() => {
           <p>{{ task.message }}</p>
           <p v-if="task.has_reviewable_result">下方保留了已通过原文证据校验的部分候选，可继续核对；本次整篇提取未完成。</p>
         </div>
-        <button type="button" class="button" :disabled="uploading" @click="reextract">
-          重新提取
+        <button type="button" class="button" :disabled="uploading || reextracting || saving" @click="reextract">
+          {{ reextracting ? "正在准备…" : "重新提取" }}
         </button>
       </section>
 
@@ -681,6 +885,7 @@ onBeforeUnmount(() => {
             :can-review="canReview"
             :saving="saving"
             :dirty="dirty"
+            :conflict="reviewConflict"
             :draft="draft"
             :events="events"
             :events-open="eventsOpen"
@@ -693,7 +898,7 @@ onBeforeUnmount(() => {
             @set-status="setStatus"
             @save-review="saveReview"
             @cancel-edit="resetDraft(); error = ''; notice = ''"
-            @reload-task="task && openTask(task.id)"
+            @reload-task="reloadCurrentTask(reviewConflict)"
             @toggle-events="toggleEvents"
           />
         </div>

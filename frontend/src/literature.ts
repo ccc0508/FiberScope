@@ -56,7 +56,72 @@ export interface HistoryRecord extends HistoryItem {
 export const stateNames: Record<HistoryItem["status"], string> = {
   processing: "处理中", answered: "已回答", refused: "未能可靠回答", failed: "处理失败", interrupted: "处理中断",
 };
-export const timeLabel = (value: string) => new Date(value).toLocaleString("zh-CN", { hour12: false });
+export const failureReasonMessages: Record<string, string> = {
+  timeout: "本次问答超时，记录已保存，可以重新提问。",
+  provider_error: "模型服务暂不可用，本次失败记录已保存。",
+  provider_response_error: "模型服务返回异常响应，本次失败记录已保存，可以稍后重新提问。",
+  retrieval_error: "文献检索失败，本次失败记录已保存。",
+  initial_decision_format_failed: "首轮任务计划无法读取，本次失败记录已保存。",
+  invalid_citations: "生成的回答包含无效引用编号，未能通过引用校验，本次失败记录已保存，可以重新提问。",
+  missing_literature_citations: "科研问题缺少必要的文献原文引用，未能通过证据校验，本次失败记录已保存，可以重新提问。",
+  invalid_research_output: "回答未包含有效科研证据或输出格式未通过校验，本次失败记录已保存，可以重新提问。",
+  agent_incomplete: "智能体未能在限定步骤或时间内完成作答，本次失败记录已保存，可以重新提问。",
+  worker_error: "文献问答处理失败，本次失败记录已保存。",
+  service_restarted: "服务在处理期间中断，本次记录已保存，可以重新提问。",
+};
+
+export function failureReasonMessage(reasonCode?: string | null): string {
+  if (!reasonCode) return "本次处理失败，可以重新提问。";
+  return failureReasonMessages[reasonCode] ?? "本次处理失败，可以重新提问。";
+}
+
+export const timeLabel = (value: string) => {
+  if (!value) return "—";
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString("zh-CN", { hour12: false });
+};
+
+export class LiteratureRequestError extends Error {
+  readonly status?: number;
+  readonly requestId?: string;
+  readonly code?: string;
+  readonly transient: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      status?: number;
+      requestId?: string;
+      code?: string;
+      transient?: boolean;
+    } = {},
+  ) {
+    super(message);
+    this.name = "LiteratureRequestError";
+    this.status = options.status;
+    this.requestId = options.requestId;
+    this.code = options.code;
+    this.transient = options.transient ?? false;
+  }
+}
+
+export function formatLiteratureError(
+  error: unknown,
+  fallback = "文献问答暂不可用，请稍后重试。",
+): string {
+  if (error instanceof LiteratureRequestError) {
+    const message = error.message.trim() || fallback;
+    const requestId = error.requestId?.trim();
+    if (requestId && !message.includes(requestId)) {
+      return `${message}（请求编号：${requestId}）`;
+    }
+    return message;
+  }
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
+  }
+  return fallback;
+}
 
 export async function literatureRequest<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(apiPath(`literature/${path}`), {
@@ -67,8 +132,29 @@ export async function literatureRequest<T>(path: string, body?: unknown, signal?
     signal,
   });
   const result = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(result?.error?.message ?? result?.detail ?? "问答记录服务暂不可用，请稍后重试。");
-  if (!result) throw new Error("问答记录响应无法读取，请重试。");
+  const requestId =
+    (typeof result?.error?.request_id === "string" && result.error.request_id.trim()) ||
+    response.headers?.get?.("X-Request-ID") ||
+    undefined;
+  if (!response.ok) {
+    throw new LiteratureRequestError(
+      result?.error?.message ??
+        result?.detail ??
+        `问答记录服务暂不可用（HTTP ${response.status}），请稍后重试。`,
+      {
+        status: response.status,
+        requestId,
+        code: typeof result?.error?.code === "string" ? result.error.code : undefined,
+      },
+    );
+  }
+  if (!result) {
+    throw new LiteratureRequestError("问答记录响应无法读取，请重试。", {
+      status: response.status,
+      requestId,
+      transient: true,
+    });
+  }
   return result as T;
 }
 

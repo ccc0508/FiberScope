@@ -44,6 +44,7 @@ const props = defineProps<{
   canReview: boolean;
   saving: boolean;
   dirty: boolean;
+  conflict?: boolean;
   draft?: ReviewDraft;
   events: ReviewEventItem[];
   eventsOpen: boolean;
@@ -359,12 +360,12 @@ function changes(event: { previous: Review; current: Review }) {
         >
           取消修改</button
         ><button
-          class="button"
+          :class="['button', { primary: conflict }]"
           type="button"
-          :disabled="saving || dirty"
+          :disabled="saving || (dirty && !conflict)"
           @click="emit('reloadTask')"
         >
-          重新读取</button
+          {{ conflict ? "重新加载最新版本" : "重新读取" }}</button
         ><button
           class="button audit-toggle"
           type="button"
