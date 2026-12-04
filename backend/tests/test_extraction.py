@@ -359,3 +359,206 @@ def test_eval_detects_missing_duplicate_unit_position_and_wrong_version(tmp_path
     assert evaluate(task,folder)['missing_count']==1
     task['source']['pdf_sha256']='b'*64
     with pytest.raises(ValueError): evaluate(task,folder)
+
+
+def test_post_rejects_429_before_buffering_and_sanitizes_empty_filename(configured, monkeypatch):
+    entered, release = Event(), Event()
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        return success(*args)
+
+    monkeypatch.setattr(extraction, 'run_worker', blocked)
+    with TestClient(app_for(configured)) as client:
+        first = submit(client, filename='foo/')
+        assert first.status_code in (200, 202) and entered.wait(5)
+        try:
+            # While the single slot is held, even an oversized (>12MB) upload for a new request_id
+            # is rejected immediately with 429 before buffering the body.
+            busy = client.post(
+                BASE,
+                params={'page': 1, 'table': 'Table 3', 'request_id': str(uuid4())},
+                content=b'%PDF-' + b'0' * (extraction.MAX_PDF_BYTES + 1024),
+                headers={'Content-Type': 'application/pdf'},
+            )
+            assert busy.status_code == 429
+        finally:
+            release.set()
+        record = finish(client, first.json()['id'])
+        assert record['source']['filename'] == 'document.pdf'
+
+
+def test_invalid_pdf_cleanup_respects_other_references(configured, monkeypatch):
+    monkeypatch.setattr(extraction, 'run_worker', lambda *a: {'ok': False, 'reason': 'invalid_pdf'})
+    with TestClient(app_for(configured)) as client:
+        rec = finish(client, submit(client).json()['id'])
+        assert rec['status'] == 'failed' and rec['reason_code'] == 'invalid_pdf'
+        pdf_file = configured.root / 'extraction/pdfs' / (rec['source']['pdf_sha256'] + '.pdf')
+        assert not pdf_file.exists()
+
+    # When another non-invalid_pdf task references the same PDF hash, keep the file on disk.
+    monkeypatch.setattr(extraction, 'run_worker', success)
+    with TestClient(app_for(configured)) as client:
+        good = finish(client, submit(client).json()['id'])
+        assert good['status'] == 'completed'
+        pdf_file = configured.root / 'extraction/pdfs' / (good['source']['pdf_sha256'] + '.pdf')
+        assert pdf_file.is_file()
+        monkeypatch.setattr(extraction, 'run_worker', lambda *a: {'ok': False, 'reason': 'invalid_pdf'})
+        bad = finish(client, submit(client).json()['id'])
+        assert bad['status'] == 'failed' and bad['reason_code'] == 'invalid_pdf'
+        assert pdf_file.is_file()
+
+
+def test_perform_retries_completed_finish_without_overwriting_and_guards_status(configured, monkeypatch):
+    runner = extraction.ExtractionRunner(configured)
+    runner.ensure()
+    try:
+        owner, _ = runner.store.session(None)
+        calls = []
+        real_finish = runner.store.finish
+
+        def flaky_finish(record_id, state, reason, snapshot, latency):
+            calls.append((state, reason, bool(snapshot)))
+            if len(calls) < 3:
+                raise extraction.sqlite3.OperationalError('database is locked')
+            return real_finish(record_id, state, reason, snapshot, latency)
+
+        monkeypatch.setattr(runner.store, 'finish', flaky_finish)
+        monkeypatch.setattr(extraction, 'run_worker', success)
+        monkeypatch.setattr(extraction, 'FINISH_RETRY_DELAYS', (0.001, 0.001, 0.001))
+        source = {'filename': 'paper.pdf', 'pdf_sha256': 'a' * 64, 'page': 1, 'table': 'Table 3', 'crop': None}
+        record_id = runner.submit(owner, str(uuid4()), source, b'%PDF-1.4', monotonic())
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            item = runner.store.get(owner, record_id)
+            if item['status'] != 'processing':
+                break
+            sleep(0.01)
+        assert item['status'] == 'completed'
+        assert item['snapshot']['result']['measurement_count'] == 2
+        assert calls == [('completed', None, True)] * 3
+        assert not runner.has_save_error(record_id)
+        # SQL guard: completed records cannot be overwritten back to failed.
+        real_finish(record_id, 'failed', 'worker_error', {}, 1)
+        still = runner.store.get(owner, record_id)
+        assert still['status'] == 'completed'
+        assert still['snapshot']['result']['measurement_count'] == 2
+    finally:
+        runner.close()
+
+
+def test_list_omits_snapshot_and_get_uses_single_connection(configured, monkeypatch):
+    monkeypatch.setattr(extraction, 'run_worker', success)
+    runner = extraction.ExtractionRunner(configured)
+    runner.ensure()
+    try:
+        owner, _ = runner.store.session(None)
+        source = {'filename': 'paper.pdf', 'pdf_sha256': 'a' * 64, 'page': 1, 'table': 'Table 3', 'crop': None}
+        record_id = runner.submit(owner, str(uuid4()), source, b'%PDF-1.4', monotonic())
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            item = runner.store.get(owner, record_id)
+            if item['status'] != 'processing':
+                break
+            sleep(0.01)
+        assert item['status'] == 'completed'
+
+        connections_opened = 0
+        real_connection = runner.store.connection
+
+        def counted_connection():
+            nonlocal connections_opened
+            connections_opened += 1
+            return real_connection()
+
+        monkeypatch.setattr(runner.store, 'connection', counted_connection)
+        fetched = runner.store.get(owner, record_id)
+        assert fetched['id'] == record_id
+        assert connections_opened == 1
+
+        listed = runner.store.list(owner, 1, 10)
+        assert len(listed['data']) == 1
+        assert 'snapshot' not in listed['data'][0]
+    finally:
+        runner.close()
+
+
+def test_close_terminates_active_extraction_worker(configured, monkeypatch):
+    import subprocess
+    import sys
+
+    started = Event()
+    real_popen = subprocess.Popen
+    spawned = []
+
+    def sleeping_popen(args, **kwargs):
+        if not any('extraction_worker.py' in str(part) for part in args):
+            return real_popen(args, **kwargs)
+        proc = real_popen(
+            [sys.executable, '-c', 'import time; time.sleep(30)'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        spawned.append(proc)
+        started.set()
+        return proc
+
+    monkeypatch.setattr(extraction.subprocess, 'Popen', sleeping_popen)
+    runner = extraction.ExtractionRunner(configured)
+    runner.ensure()
+    owner, _ = runner.store.session(None)
+    source = {'filename': 'paper.pdf', 'pdf_sha256': 'b' * 64, 'page': 1, 'table': 'Table 3', 'crop': None}
+    runner.submit(owner, str(uuid4()), source, b'%PDF-1.4', monotonic())
+    assert started.wait(5)
+    t0 = monotonic()
+    runner.close()
+    assert monotonic() - t0 < 5
+    assert spawned and spawned[0].poll() is not None
+
+
+def test_page_render_single_flight_and_concurrency_cap(configured, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+
+    monkeypatch.setattr(extraction, 'run_worker', success)
+    app = app_for(configured)
+    with TestClient(app) as client:
+        rec = finish(client, submit(client).json()['id'])
+        guard = Lock()
+        calls_by_page = {}
+        active = 0
+        peak = 0
+
+        def fake_render(pdf, page_no, image):
+            nonlocal active, peak
+            with guard:
+                active += 1
+                peak = max(peak, active)
+                calls_by_page[page_no] = calls_by_page.get(page_no, 0) + 1
+            sleep(0.08)
+            image.parent.mkdir(parents=True, exist_ok=True)
+            image.write_bytes(b'\x89PNG-page-' + str(page_no).encode())
+            with guard:
+                active -= 1
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(extraction, 'render_page_worker', fake_render)
+
+        # Single-flight: 5 concurrent requests for page 1 invoke the worker only once.
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            responses = list(pool.map(lambda _: client.get(f"{BASE}/{rec['id']}/page", params={'page': 1}), range(5)))
+        assert all(r.status_code == 200 for r in responses)
+        assert calls_by_page[1] == 1
+
+        # Concurrency cap: 4 distinct pages run with at most MAX_CONCURRENT_PAGE_RENDERS simultaneously.
+        active = 0
+        peak = 0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(lambda p: client.get(f"{BASE}/{rec['id']}/page", params={'page': p}), [2, 3, 4, 5]))
+        assert all(r.status_code == 200 for r in responses)
+        assert peak <= extraction.MAX_CONCURRENT_PAGE_RENDERS
