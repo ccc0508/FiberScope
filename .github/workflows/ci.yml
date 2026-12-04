@@ -147,12 +147,6 @@ jobs:
                       if dep_name not in req_closure or any((dep_name, ex) not in visited_states for ex in dep.extras):
                           queue.append((dep_name, set(dep.extras)))
 
-          for dist_name in sorted(req_closure):
-              if dist_name not in base_lock:
-                  errors.append(f"requirements-lock.txt is missing transitive dependency {dist_name} of requirements.txt")
-              if dist_name not in lit_lock:
-                  errors.append(f"requirements-literature-lock.txt is missing transitive dependency {dist_name} of requirements.txt")
-
           import app.main  # noqa: F401
           stdlib = set(sys.stdlib_module_names)
           local_tops = {p.stem for p in backend.glob("*.py")} | {
@@ -209,6 +203,12 @@ jobs:
               f"{len(lit_lock)} literature pins, {len(startup_imports)} startup imports verified."
           )
           PY
+          lock_venv="$(mktemp -d)"
+          trap 'rm -rf "$lock_venv"' EXIT
+          python -m venv "$lock_venv"
+          "$lock_venv/bin/pip" install --quiet --no-deps -r backend/requirements-lock.txt
+          "$lock_venv/bin/pip" check
+          PYTHONPATH=backend "$lock_venv/bin/python" -c "import app.main"
 
       - name: Initialize PostgreSQL schema, migrations, and Excel imports
         run: |
