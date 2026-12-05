@@ -61,7 +61,8 @@ class QATraceMiddleware:
 
     async def __call__(self, scope, receive, send):
         path=scope.get('path','')
-        if scope['type']!='http' or not (path=='/api/v1/literature/ask' or path.startswith('/api/v1/literature/history/')):
+        if scope['type']!='http' or scope.get('method')=='OPTIONS' or not (path=='/api/v1/literature/ask' or path.startswith('/api/v1/literature/history/')):
+            # CORS preflights carry no work worth tracing.
             return await self.app(scope,receive,send)
         node=None
         try:

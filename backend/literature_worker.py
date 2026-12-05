@@ -9,6 +9,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ['ANONYMIZED_TELEMETRY'] = 'False'
 
 
+# Tools that never touch retrieval vectors: skip loading heavy sidecars for them.
+# list/read/find directory tools use only the body-section catalog; read_table also
+# lists asset handles, which come from a light manifest read (no PNG hashing).
+CATALOG_ONLY_TOOLS = frozenset({'list_sections', 'read_section', 'find_documents', 'find_table'})
+ASSET_HANDLE_TOOLS = frozenset({'read_table'})
+REQUEST_TIMEOUT_DEFAULT = 370
+REQUEST_TIMEOUT_MAX = 600  # Matches LiteratureSettings.timeout_seconds (5..600).
+
+
+def sidecar_needs(body):
+    """Return (tables, visual) where visual is 'full', 'assets' or None."""
+    tool_call = body.get('tool_call')
+    tool = tool_call.get('tool') if isinstance(tool_call, dict) else None
+    if 'assemble_scoped_search' in body or tool_call is None:
+        return True, 'full'
+    if tool in CATALOG_ONLY_TOOLS:
+        return False, None
+    if tool in ASSET_HANDLE_TOOLS:
+        return False, 'assets'
+    return True, 'full'
+
+
+def request_budget(body):
+    budget = body.get('request_timeout_seconds', REQUEST_TIMEOUT_DEFAULT)
+    return budget if type(budget) is int and 5 <= budget <= REQUEST_TIMEOUT_MAX else REQUEST_TIMEOUT_DEFAULT
+
+
 def main(body):
     from time import perf_counter
     worker_started=perf_counter()
@@ -59,18 +86,22 @@ def main(body):
                              settings.embedding_api_key.get_secret_value(), settings.embedding_base_url)
     vectors = ChromaVectorStore(root / 'chroma', settings.embedding_provider,
                                 settings.embedding_model, settings.embedding_dimensions)
+    need_tables, need_visual = sidecar_needs(body)
     table_relations = None
-    if settings.table_retrieval_enabled:
+    if settings.table_retrieval_enabled and need_tables:
         from literature_rag.application.table_evidence import TableRelations, TableVectorSearch
         table_relations = TableRelations.load(root, metadata, settings.embedding_provider,
                                              settings.embedding_model, settings.embedding_dimensions)
         vectors = TableVectorSearch(vectors, table_relations)
     visual_catalog=None
-    if settings.visual_retrieval_enabled:
+    if settings.visual_retrieval_enabled and need_visual == 'full':
         from literature_rag.application.visual_evidence import VisualCatalog,VisualVectorSearch
         visual_catalog=VisualCatalog.load(root,metadata,settings.embedding_provider,
             settings.embedding_model,settings.embedding_dimensions)
         vectors=VisualVectorSearch(vectors,visual_catalog)
+    elif settings.visual_retrieval_enabled and need_visual == 'assets':
+        from literature_rag.application.visual_evidence import VisualAssetDirectory
+        visual_catalog=VisualAssetDirectory.load(root)
     generator_type = DeepSeekGenerator if settings.llm_provider == 'deepseek' else OpenAIGenerator
     generation_options = ({'thinking_enabled': settings.llm_thinking_enabled,
                            'reasoning_effort': settings.llm_reasoning_effort}
@@ -96,8 +127,7 @@ def main(body):
             diagnosis_version=settings.corrective_review_version,
             diagnosis_policy=settings.diagnosis_policy(),
             diagnostics_dir=Path(__file__).resolve().parents[1]/'.rag-data'/'review-diagnostics')
-        budget=body.get('request_timeout_seconds',300)
-        budget=budget if type(budget) is int and 5<=budget<=300 else 300
+        budget=request_budget(body)
         evidence_reviewer=EvidenceReviewService(review_provider,visual_root=root if settings.visual_retrieval_enabled else None,
             deadline=worker_started+budget-5)
     query_rewriter=None
