@@ -1,3 +1,4 @@
+import { HttpError, httpJson, type HttpErrorOptions } from "./http";
 import { apiPath } from "./urls";
 
 export type SampleType = "softwood" | "hardwood" | "blend";
@@ -55,14 +56,30 @@ export type Lineage = {
 };
 export type Query = Record<string, string | number | undefined>;
 
-export class ApiError extends Error {
-  constructor(
-    message: string,
-    public requestId?: string,
-  ) {
-    super(message);
+/** Data-API error; shares status/code/requestId/transient with the HttpError core. */
+export class ApiError extends HttpError {
+  constructor(message: string, requestId?: string, options: Omit<HttpErrorOptions, "requestId"> = {}) {
+    super(message, { ...options, requestId });
+    this.name = "ApiError";
   }
 }
+
+const NETWORK_MESSAGE = "暂时无法连接数据服务，请检查连接后重试。";
+
+function toApiError(error: unknown): ApiError {
+  if (error instanceof ApiError) return error;
+  if (error instanceof HttpError) {
+    return new ApiError(error.message, error.requestId, {
+      status: error.status,
+      code: error.code,
+      transient: error.transient,
+      timedOut: error.timedOut,
+      cause: error,
+    });
+  }
+  return new ApiError(NETWORK_MESSAGE, undefined, { transient: true, cause: error });
+}
+
 export async function get<T>(
   path: string,
   query: Query = {},
@@ -73,33 +90,18 @@ export async function get<T>(
   Object.entries(query).forEach(([key, value]) => {
     if (value !== undefined && value !== "") params.set(key, String(value));
   });
-  const timeout = new AbortController();
-  const timer =
-    timeoutMs > 0
-      ? globalThis.setTimeout(() => timeout.abort(), timeoutMs)
-      : undefined;
-  const abort = () => timeout.abort();
-  signal?.addEventListener("abort", abort, { once: true });
-  if (signal?.aborted) timeout.abort();
   try {
-    const response = await fetch(`${apiPath(path)}?${params}`, {
-      signal: timeout.signal,
+    return await httpJson<T>(`${apiPath(path)}?${params}`, {
+      signal,
+      timeoutMs,
+      fallbackMessage: "数据服务暂时不可用，请稍后重试。",
+      unreadableMessage: "数据响应无法读取，请重试。",
+      timeoutMessage: "数据读取超时，请稍后重试。",
+      networkMessage: NETWORK_MESSAGE,
     });
-    const body = await response.json().catch(() => null);
-    if (!response.ok)
-      throw new ApiError(
-        body?.error?.message ?? "数据服务暂时不可用，请稍后重试。",
-        body?.error?.request_id,
-      );
-    if (!body) throw new ApiError("数据响应无法读取，请重试。");
-    return body as T;
   } catch (error) {
     if (signal?.aborted) throw error;
-    if (error instanceof ApiError) throw error;
-    throw new ApiError("暂时无法连接数据服务，请检查连接后重试。");
-  } finally {
-    if (timer !== undefined) globalThis.clearTimeout(timer);
-    signal?.removeEventListener("abort", abort);
+    throw toApiError(error);
   }
 }
 

@@ -22,6 +22,7 @@ import {
   groups,
   parseReviewNumber,
   syncTableNoFromSource,
+  toExtractionError,
   truncateExtractionFilename,
   waffleLayout,
   reviewStates,
@@ -37,6 +38,7 @@ import {
   DEFAULT_POLL_MAX_RETRIES,
   isAbortError,
 } from "../pollingBackoff";
+import { downloadBlob, httpArrayBuffer } from "../http";
 import { apiPath } from "../urls";
 import { createUuid } from "../uuid";
 
@@ -565,21 +567,17 @@ async function reextract() {
   error.value = "";
   notice.value = "";
   try {
-    const response = await fetch(
+    const buffer = await httpArrayBuffer(
       apiPath(`literature/extractions/${encodeURIComponent(targetTask.id)}/pdf`),
-      { credentials: "same-origin", signal: req.signal },
+      {
+        signal: req.signal,
+        timeoutMs: 0,
+        fallbackMessage: "原文读取失败，请重新选择PDF。",
+      },
     );
     if (isDisposed()) return;
-    if (!response.ok) {
-      throw new ExtractionRequestError("原文读取失败，请重新选择PDF。", {
-        status: response.status,
-        requestId: response.headers?.get?.("X-Request-ID") || undefined,
-      });
-    }
-    const blob = await response.blob();
-    if (isDisposed()) return;
     const mode = source.mode ?? "table";
-    file.value = new File([blob], truncateExtractionFilename(source.filename), {
+    file.value = new File([buffer], truncateExtractionFilename(source.filename), {
       type: "application/pdf",
     });
     extractionMode.value = mode;
@@ -596,7 +594,7 @@ async function reextract() {
     if (req.timedOut()) {
       error.value = "原文读取超时，请重试或重新选择PDF。";
     } else if (!isAbortError(e)) {
-      error.value = formatExtractionError(e, "重新提取失败。");
+      error.value = formatExtractionError(toExtractionError(e), "重新提取失败。");
     }
   } finally {
     req.cleanup();
@@ -723,9 +721,33 @@ function toggleEvents() {
 }
 
 async function download(format: "jsonl" | "csv") {
-  if (!task.value || !summary.value.confirmed) return;
-  // A server attachment works in both normal browsers and the in-app browser.
-  window.location.assign(apiPath(`literature/extractions/${task.value.id}/confirmed?format=${format}`));
+  if (!task.value || !summary.value.confirmed || exporting.value) return;
+  // fetch -> Blob -> <a download>: a 404/503 envelope stays on this page with its
+  // request_id instead of navigating the SPA to a bare JSON error document.
+  const req = createAbortable(60000);
+  exporting.value = true;
+  error.value = "";
+  notice.value = "";
+  reviewConflict.value = false;
+  try {
+    const result = await downloadBlob(
+      apiPath(`literature/extractions/${encodeURIComponent(task.value.id)}/confirmed?format=${format}`),
+      {
+        signal: req.signal,
+        timeoutMs: 0,
+        filename: `confirmed-literature-data.${format}`,
+        fallbackMessage: (status) => `导出失败（HTTP ${status}），请稍后重试。`,
+      },
+    );
+    if (!isDisposed()) notice.value = `已导出 ${result.filename}。`;
+  } catch (e) {
+    if (isDisposed()) return;
+    if (req.timedOut()) error.value = "导出超时，请稍后重试。";
+    else if (!isAbortError(e)) error.value = formatExtractionError(toExtractionError(e), "导出失败。");
+  } finally {
+    req.cleanup();
+    exporting.value = false;
+  }
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {

@@ -1,4 +1,5 @@
 import { ApiError } from "./api";
+import { HttpError, httpJson } from "./http";
 import { apiPath } from "./urls";
 
 export type Species = "softwood" | "hardwood";
@@ -98,29 +99,29 @@ export async function predict(
   input: { species: Species; degree: number } | { species: Species; features: Record<string, number> },
   signal: AbortSignal,
 ): Promise<PredictionResult> {
-  const timeout = new AbortController();
-  const timer = window.setTimeout(() => timeout.abort(), 15000);
-  const abort = () => timeout.abort();
-  signal.addEventListener("abort", abort, { once: true });
-  if (signal.aborted) timeout.abort();
   try {
-    const response = await fetch(apiPath(`prediction/${mode}`), {
+    return await httpJson<PredictionResult>(apiPath(`prediction/${mode}`), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
-      signal: timeout.signal,
+      json: input,
+      signal,
+      timeoutMs: 15000,
+      fallbackMessage: "预测失败，请检查输入后重试。",
+      unreadableMessage: "预测结果无法读取，请重试。",
+      timeoutMessage: "暂时无法连接预测服务，请稍后重试。",
+      networkMessage: "暂时无法连接预测服务，请稍后重试。",
     });
-    const body = await response.json().catch(() => null);
-    if (!response.ok)
-      throw new ApiError(body?.error?.message ?? "预测失败，请检查输入后重试。", body?.error?.request_id);
-    if (!body) throw new ApiError("预测结果无法读取，请重试。");
-    return body as PredictionResult;
   } catch (error) {
     if (signal.aborted || error instanceof ApiError) throw error;
+    if (error instanceof HttpError) {
+      throw new ApiError(error.message, error.requestId, {
+        status: error.status,
+        code: error.code,
+        transient: error.transient,
+        timedOut: error.timedOut,
+        cause: error,
+      });
+    }
     throw new ApiError("暂时无法连接预测服务，请稍后重试。");
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", abort);
   }
 }
 

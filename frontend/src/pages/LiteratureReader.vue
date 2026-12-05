@@ -13,6 +13,7 @@ import {
 } from "pdfjs-dist";
 import "pdfjs-dist/web/pdf_viewer.css";
 import { literatureRequest } from "../literature";
+import { describeHttpError, HttpError, httpArrayBuffer } from "../http";
 import { apiPath, appPath } from "../urls";
 
 interface CitationRegion {
@@ -29,6 +30,10 @@ interface CitationLocation {
 
 const pdfAssets = appPath(`pdfjs/${pdfVersion}/`);
 GlobalWorkerOptions.workerSrc = `${pdfAssets}pdf.worker.js`;
+const LOCATION_TIMEOUT_MS = 20000;
+const PDF_TIMEOUT_MS = 60000;
+const PDF_FAILED = "无法加载这份 PDF，请尝试直接打开原文件。";
+const LOCATION_FAILED = "无法读取引用位置。";
 const route = useRoute();
 const location = shallowRef<CitationLocation>();
 const pdfDocument = shallowRef<PDFDocumentProxy>();
@@ -41,9 +46,13 @@ const canvas = ref<HTMLCanvasElement>();
 const textLayer = ref<HTMLElement>();
 const sheet = ref<HTMLElement>();
 const loading = ref(true);
+const loadingStage = ref<"location" | "pdf">("location");
 const rendering = ref(false);
 const error = ref("");
 const renderError = ref("");
+let activeRequest: AbortController | undefined;
+const cancelled = ref(false);
+const reloadKey = ref(0);
 
 const pdfUrl = computed(() => location.value
   ? apiPath(`literature/documents/${encodeURIComponent(location.value.document_id)}/pdf`)
@@ -110,8 +119,9 @@ function releaseActivePage() {
   activePage = undefined;
 }
 
-watch(() => [String(route.params.recordId), reference.value] as const, async ([recordId, refNumber], _, onCleanup) => {
+watch(() => [String(route.params.recordId), reference.value, reloadKey.value] as const, async ([recordId, refNumber], _, onCleanup) => {
   const request = new AbortController();
+  activeRequest = request;
   let pdfLoad: ReturnType<typeof getDocument> | undefined;
   onCleanup(() => {
     request.abort();
@@ -119,6 +129,8 @@ watch(() => [String(route.params.recordId), reference.value] as const, async ([r
     void pdfLoad?.destroy().catch(() => undefined);
   });
   loading.value = true;
+  loadingStage.value = "location";
+  cancelled.value = false;
   rendering.value = false;
   renderError.value = "";
   location.value = undefined;
@@ -129,28 +141,58 @@ watch(() => [String(route.params.recordId), reference.value] as const, async ([r
   try {
     const cite = await literatureRequest<CitationLocation>(
       `history/${encodeURIComponent(recordId)}/citations/${encodeURIComponent(refNumber)}/location`,
-      undefined, request.signal,
+      undefined, request.signal, { timeoutMs: LOCATION_TIMEOUT_MS },
     );
     if (request.signal.aborted) return;
     location.value = cite;
     const initial = cite.regions[0]?.page ?? cite.page_start;
     page.value = Number.isFinite(initial) ? Math.max(1, Math.trunc(initial)) : 1;
+    loadingStage.value = "pdf";
+    // Fetch the bytes through the shared HTTP core so 404/503 envelopes keep their
+    // message + request_id, and timeout/cancel stay active while streaming the PDF body.
+    const buffer = await httpArrayBuffer(pdfUrl.value, {
+      signal: request.signal,
+      timeoutMs: PDF_TIMEOUT_MS,
+      fallbackMessage: (status) => `无法读取这份 PDF（HTTP ${status}）。`,
+      timeoutMessage: "原文 PDF 下载超时，请稍后重试或直接打开原文件。",
+      networkMessage: "暂时无法连接文献服务，请稍后重试。",
+    });
+    if (request.signal.aborted) return;
+    const data = new Uint8Array(buffer);
     pdfLoad = getDocument({
-      url: pdfUrl.value, cMapUrl: `${pdfAssets}cmaps/`, cMapPacked: true, isEvalSupported: false,
+      data, cMapUrl: `${pdfAssets}cmaps/`, cMapPacked: true, isEvalSupported: false,
     });
     const pdf = await pdfLoad.promise;
     if (request.signal.aborted) return;
     page.value = clampPage(page.value, pdf.numPages);
     pdfDocument.value = pdf;
   } catch (failure) {
-    if (!request.signal.aborted) {
-      error.value = location.value ? "无法加载这份 PDF，请尝试直接打开原文件。"
-        : failure instanceof Error ? failure.message : "无法读取引用位置。";
+    if (request.signal.aborted) {
+      if (cancelled.value) error.value = "已取消打开原文，可以点击重新加载。";
+    } else if (failure instanceof HttpError) {
+      // Includes literature location errors (LiteratureRequestError) and PDF 404/503
+      // envelopes: message + “（请求编号：…）”.
+      error.value = describeHttpError(failure, location.value ? PDF_FAILED : LOCATION_FAILED);
+    } else {
+      // pdf.js parse failures carry no useful text for readers.
+      error.value = location.value ? PDF_FAILED
+        : failure instanceof Error && failure.message ? failure.message : LOCATION_FAILED;
     }
   } finally {
-    if (!request.signal.aborted) loading.value = false;
+    if (activeRequest === request) activeRequest = undefined;
+    if (!request.signal.aborted || cancelled.value) loading.value = false;
   }
 }, { immediate: true });
+
+function cancelLoad() {
+  if (!activeRequest) return;
+  cancelled.value = true;
+  activeRequest.abort();
+}
+
+function retryLoad() {
+  reloadKey.value += 1;
+}
 
 watch([pdfDocument, page, zoom, surfaceWidth], async ([pdf, number, magnification, available], previous, onCleanup) => {
   if (!pdf || !available) {
@@ -268,8 +310,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div ref="surface" class="reader-surface" aria-label="PDF 原文" :aria-busy="loading || rendering" tabindex="0">
-      <p v-if="loading" class="reader-status" role="status">正在打开原文…</p>
-      <p v-else-if="error || renderError" class="reader-status" role="alert">{{ error || renderError }}</p>
+      <p v-if="loading" class="reader-status" role="status">
+        {{ loadingStage === "pdf" ? "正在下载原文 PDF…" : "正在定位引用…" }}
+        <button type="button" class="reader-inline-action" @click="cancelLoad">取消</button>
+      </p>
+      <p v-else-if="error || renderError" class="reader-status" role="alert">
+        {{ error || renderError }}
+        <button v-if="error" type="button" class="reader-inline-action" @click="retryLoad">重新加载</button>
+      </p>
       <div v-if="pdfDocument" v-show="!renderError" class="reader-sheet-wrap">
         <div ref="sheet" class="reader-sheet" :style="sheetStyle" v-show="sheetSize">
           <canvas ref="canvas" role="img" :aria-label="`PDF 第 ${page} 页`"></canvas>
@@ -345,6 +393,14 @@ onBeforeUnmount(() => {
   background: #e5ebe9;
 }
 .reader-status { padding: 1rem; text-align: center; }
+.reader-inline-action {
+  margin-left: .6rem;
+  padding: .2rem .7rem;
+  border: 1px solid var(--reader-line);
+  border-radius: .25rem;
+  background: #fff;
+  color: var(--reader-accent);
+}
 .reader-sheet-wrap { width: max-content; min-width: 100%; padding: 1rem; }
 .reader-sheet {
   position: relative;

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
+import { normalizeBasePath, normalizeBaseUrl, routeUrl } from "./smoke-helpers.mjs";
 
-const BASE_URL = (process.env.SMOKE_BASE_URL ?? "http://127.0.0.1:4173").replace(/\/+$/, "");
+const BASE_URL = normalizeBaseUrl();
+const BASE_PATH = normalizeBasePath();
+const urlFor = (route) => routeUrl(route, BASE_URL, BASE_PATH);
 
 async function run() {
   const browser = await chromium.launch({ headless: true });
@@ -19,7 +22,7 @@ async function run() {
 
   try {
     // 1. Overview + sample drawer + mode switch
-    await page.goto(`${BASE_URL}/?mode=polarized`, { waitUntil: "networkidle" });
+    await page.goto(urlFor("/?mode=polarized"), { waitUntil: "networkidle" });
     await page.locator("main .sample-code").first().waitFor();
     assert.equal(await page.locator("main [role=alert]").count(), 0, "Unexpected alert on /");
 
@@ -35,27 +38,27 @@ async function run() {
     await page.locator('html[data-mode="polarized"]').waitFor({ state: "attached" });
 
     // 2. Beating curve + table
-    await page.goto(`${BASE_URL}/beating`, { waitUntil: "networkidle" });
+    await page.goto(urlFor("/beating"), { waitUntil: "networkidle" });
     await page.locator(".beating-table tbody tr[data-code]").first().waitFor();
     await page.locator("svg.beating-plot").waitFor();
 
     // 3. Blends
-    await page.goto(`${BASE_URL}/blends`, { waitUntil: "networkidle" });
+    await page.goto(urlFor("/blends"), { waitUntil: "networkidle" });
     await page.locator("main table tbody tr").first().waitFor();
     assert.equal(await page.locator("main [role=alert]").count(), 0, "Unexpected alert on /blends");
 
     // 4. Association
-    await page.goto(`${BASE_URL}/association`, { waitUntil: "networkidle" });
+    await page.goto(urlFor("/association"), { waitUntil: "networkidle" });
     await page.locator("main table tbody tr").first().waitFor();
     assert.equal(await page.locator("main [role=alert]").count(), 0, "Unexpected alert on /association");
 
     // 5. Recycled
-    await page.goto(`${BASE_URL}/recycled`, { waitUntil: "networkidle" });
+    await page.goto(urlFor("/recycled"), { waitUntil: "networkidle" });
     await page.locator("main table tbody tr").first().waitFor();
     assert.equal(await page.locator("main [role=alert]").count(), 0, "Unexpected alert on /recycled");
 
     // 6. Sources
-    await page.goto(`${BASE_URL}/sources`, { waitUntil: "networkidle" });
+    await page.goto(urlFor("/sources"), { waitUntil: "networkidle" });
     await page.locator(".sources-table tbody tr").first().waitFor();
     assert.ok(
       (await page.locator(".sources-table tbody tr").count()) > 0,
@@ -63,7 +66,7 @@ async function run() {
     );
 
     // 7. Prediction: validation + fiber mode + degree mode
-    await page.goto(`${BASE_URL}/prediction`, { waitUntil: "networkidle" });
+    await page.goto(urlFor("/prediction"), { waitUntil: "networkidle" });
     await page.locator(".prediction-form").waitFor();
     await page.getByRole("button", { name: "开始预测" }).click();
     await page.locator("input[aria-invalid='true']").first().waitFor();
@@ -78,13 +81,13 @@ async function run() {
     await page.locator(".prediction-fibers tbody tr").first().waitFor();
 
     // 8. Glossary
-    await page.goto(`${BASE_URL}/glossary`, { waitUntil: "networkidle" });
+    await page.goto(urlFor("/glossary"), { waitUntil: "networkidle" });
     await page.locator(".glossary-index-item").first().waitFor();
 
     // 9. Mobile viewport overflow check
     await page.setViewportSize({ width: 390, height: 844 });
     for (const path of ["/", "/beating", "/prediction", "/sources"]) {
-      await page.goto(`${BASE_URL}${path}`, { waitUntil: "networkidle" });
+      await page.goto(urlFor(path), { waitUntil: "networkidle" });
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
       );
@@ -93,7 +96,9 @@ async function run() {
 
     assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join("; ")}`);
     assert.deepEqual(serverErrors, [], `HTTP 5xx errors: ${serverErrors.join("; ")}`);
-    console.log("Playwright smoke suite passed across all 8 non-LLM pages.");
+    console.log(
+      `Playwright smoke suite passed across all 8 core pages (BASE_PATH=${BASE_PATH}).`,
+    );
   } finally {
     await browser.close();
   }

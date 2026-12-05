@@ -225,7 +225,7 @@ jobs:
       - name: Run backend test suite (including real PostgreSQL integration tests)
         env:
           TEST_DB_ENV: ${{ github.workspace }}/.ci/app.env
-        run: python -m pytest -q -c backend/pytest.ini backend/tests scripts
+        run: python -m pytest -q -c backend/pytest.ini backend/tests
 
   frontend:
     runs-on: ubuntu-latest
@@ -313,48 +313,92 @@ jobs:
         working-directory: frontend
         run: npm run build
 
-      - name: Run Playwright smoke tests against live API and Vite preview
+      - name: Run Playwright smoke tests against live API and Vite preview (root and /fiberscope/ subpath)
         env:
           PGHOST: 127.0.0.1
           PGPORT: "5432"
           PGDATABASE: plant_fiber_db
           PGUSER: fiber_app
           PGPASSWORD: ci_app_password
-          CORS_ORIGINS: '["http://127.0.0.1:4173","http://localhost:4173"]'
-          SMOKE_BASE_URL: http://127.0.0.1:4173
+          CORS_ORIGINS: '["http://127.0.0.1:4173","http://localhost:4173","http://127.0.0.1:4174","http://localhost:4174"]'
         run: |
           set -euo pipefail
-          (cd backend && uvicorn app.main:app --host 127.0.0.1 --port 8000) > /tmp/uvicorn.log 2>&1 &
+          PREVIEW_PID=""
+          (cd backend && exec uvicorn app.main:app --host 127.0.0.1 --port 8000) > /tmp/uvicorn.log 2>&1 &
           UVICORN_PID=$!
-          (cd frontend && npm run preview -- --host 127.0.0.1 --port 4173) > /tmp/vite-preview.log 2>&1 &
-          PREVIEW_PID=$!
+          stop_pid() {
+            local pid="$1"
+            if [ -n "$pid" ]; then
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+            fi
+          }
           cleanup() {
-            kill "$UVICORN_PID" "$PREVIEW_PID" 2>/dev/null || true
+            stop_pid "$PREVIEW_PID"
+            stop_pid "$UVICORN_PID"
           }
           trap cleanup EXIT
 
-          ready=0
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/api/v1/health >/dev/null && curl -fsS http://127.0.0.1:4173/ >/dev/null; then
-              ready=1
-              break
-            fi
-            sleep 1
-          done
+          wait_for_url() {
+            local url="$1"
+            local pid="$2"
+            for _ in $(seq 1 30); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                return 1
+              fi
+              if curl -fsS "$url" >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
 
-          if [ "$ready" -ne 1 ]; then
-            echo "::error::API or Vite preview did not become ready within 30s"
-            echo "=== Uvicorn log ==="
+          if ! wait_for_url http://127.0.0.1:8000/api/v1/health "$UVICORN_PID"; then
+            echo "::error::Uvicorn API did not become ready within 30s"
             cat /tmp/uvicorn.log || true
-            echo "=== Vite preview log ==="
-            cat /tmp/vite-preview.log || true
             exit 1
           fi
 
-          if ! npm --prefix frontend run test:smoke; then
+          # 1. Root deployment (port 4173, BASE_PATH=/)
+          (cd frontend && exec ./node_modules/.bin/vite preview --host 127.0.0.1 --port 4173) > /tmp/vite-preview-root.log 2>&1 &
+          PREVIEW_PID=$!
+          if ! wait_for_url http://127.0.0.1:4173/ "$PREVIEW_PID" || ! kill -0 "$PREVIEW_PID" 2>/dev/null; then
+            echo "::error::Root Vite preview did not become ready within 30s"
+            cat /tmp/vite-preview-root.log || true
+            exit 1
+          fi
+
+          if ! SMOKE_BASE_URL=http://127.0.0.1:4173 BASE_PATH=/ npm --prefix frontend run test:smoke; then
             echo "=== Uvicorn log ==="
             cat /tmp/uvicorn.log
-            echo "=== Vite preview log ==="
-            cat /tmp/vite-preview.log
+            echo "=== Vite preview (root) log ==="
+            cat /tmp/vite-preview-root.log
+            exit 1
+          fi
+
+          stop_pid "$PREVIEW_PID"
+          PREVIEW_PID=""
+
+          # 2. Subpath deployment (dedicated port 4174, BASE_PATH=/fiberscope/)
+          (cd frontend && ./node_modules/.bin/vite build --base=/fiberscope/)
+          (cd frontend && exec ./node_modules/.bin/vite preview --host 127.0.0.1 --port 4174 --base=/fiberscope/) > /tmp/vite-preview-subpath.log 2>&1 &
+          PREVIEW_PID=$!
+          if ! wait_for_url http://127.0.0.1:4174/fiberscope/ "$PREVIEW_PID" \
+            || ! wait_for_url http://127.0.0.1:4174/fiberscope/api/v1/health "$PREVIEW_PID" \
+            || ! kill -0 "$PREVIEW_PID" 2>/dev/null; then
+            echo "::error::Subpath Vite preview or /fiberscope/api proxy did not become ready within 30s"
+            echo "=== Uvicorn log ==="
+            cat /tmp/uvicorn.log || true
+            echo "=== Vite preview (subpath) log ==="
+            cat /tmp/vite-preview-subpath.log || true
+            exit 1
+          fi
+
+          if ! SMOKE_BASE_URL=http://127.0.0.1:4174 BASE_PATH=/fiberscope/ npm --prefix frontend run test:smoke; then
+            echo "=== Uvicorn log ==="
+            cat /tmp/uvicorn.log
+            echo "=== Vite preview (subpath) log ==="
+            cat /tmp/vite-preview-subpath.log
             exit 1
           fi

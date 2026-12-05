@@ -2,13 +2,15 @@
 import { onBeforeUnmount, ref } from "vue";
 import { ChevronDown, Download, History, RefreshCw, Search } from "lucide-vue-next";
 import { literatureRequest, secondsLabel, stateNames, timeLabel, type HistoryItem } from "../literature";
+import { describeHttpError, downloadBlob, isAbortError } from "../http";
 import { apiPath } from "../urls";
 
 const props = defineProps<{ selected?: string }>();
 const emit = defineEmits<{ select: [id: string]; ready: [latest?: HistoryItem] }>();
 const items = ref<HistoryItem[]>([]), search = ref(""), page = ref(1), total = ref(0), pages = ref(0);
-const loading = ref(false), error = ref("");
+const loading = ref(false), error = ref(""), exporting = ref(false), exportError = ref(""), exportNotice = ref("");
 let controller: AbortController | undefined;
+let exportController: AbortController | undefined;
 let disposed = false;
 async function refresh(initial = false) {
   controller?.abort();
@@ -19,7 +21,7 @@ async function refresh(initial = false) {
   const timer = window.setTimeout(() => current.abort(), 15000);
   try {
     const query = new URLSearchParams({ page: String(page.value), page_size: "5", q: search.value });
-    const result = await literatureRequest<{ data: HistoryItem[]; pagination: { total: number; total_pages: number } }>(`history?${query}`, undefined, current.signal);
+    const result = await literatureRequest<{ data: HistoryItem[]; pagination: { total: number; total_pages: number } }>(`history?${query}`, undefined, current.signal, { timeoutMs: 0 });
     if (current.signal.aborted || disposed) return;
     items.value = result.data;
     total.value = result.pagination.total;
@@ -27,7 +29,7 @@ async function refresh(initial = false) {
     if (initial) emit("ready", items.value[0]);
   } catch (e) {
     if (disposed || controller !== current) return;
-    error.value = current.signal.aborted ? "历史读取超时，请重试。" : e instanceof Error ? e.message : "历史读取失败。";
+    error.value = current.signal.aborted ? "历史读取超时，请重试。" : describeHttpError(e, "历史读取失败。");
   } finally {
     clearTimeout(timer);
     if (controller === current) loading.value = false;
@@ -35,14 +37,33 @@ async function refresh(initial = false) {
 }
 function find() { page.value = 1; refresh(); }
 function move(offset: number) { page.value += offset; refresh(); }
-function download() {
-  error.value = "";
+/** fetch -> Blob -> <a download>; 404/503 stay in the panel with their request_id. */
+async function download() {
+  if (exporting.value) return;
+  exportController?.abort();
+  const current = new AbortController();
+  exportController = current;
+  exporting.value = true;
+  exportError.value = "";
+  exportNotice.value = "";
   try {
-    window.location.assign(apiPath("literature/history/export"));
-  } catch (e) { if (!disposed) error.value = e instanceof Error ? e.message : "导出失败。"; }
+    const result = await downloadBlob(apiPath("literature/history/export"), {
+      signal: current.signal,
+      timeoutMs: 60000,
+      filename: "literature-qa.jsonl",
+      fallbackMessage: (status) => `导出失败（HTTP ${status}），请稍后重试。`,
+    });
+    if (!disposed) exportNotice.value = `已导出 ${result.filename}。`;
+  } catch (e) {
+    if (disposed || isAbortError(e)) return;
+    exportError.value = describeHttpError(e, "导出失败。");
+  } finally {
+    if (exportController === current) exportController = undefined;
+    if (!disposed) exporting.value = false;
+  }
 }
 defineExpose({ refresh });
-onBeforeUnmount(() => { disposed = true; controller?.abort(); });
+onBeforeUnmount(() => { disposed = true; controller?.abort(); exportController?.abort(); });
 refresh(true);
 </script>
 
@@ -61,8 +82,10 @@ refresh(true);
         <input v-model="search" aria-label="搜索历史问题" placeholder="搜索问题" maxlength="200" />
         <button class="lh-go" :disabled="loading">搜索</button>
       </form>
-      <button class="button lh-export" :disabled="loading" @click="download"><Download :size="14" />导出全部记录</button>
+      <button class="button lh-export" :disabled="loading || exporting" @click="download"><Download :size="14" />{{ exporting ? "正在导出…" : "导出全部记录" }}</button>
     </div>
+    <div v-if="exportError" class="history-error history-export-error" role="alert"><p>{{ exportError }}</p> <button class="button" :disabled="exporting" @click="download">重新导出</button></div>
+    <p v-else-if="exportNotice" class="history-state history-export-notice" role="status">{{ exportNotice }}</p>
     <div v-if="error" class="history-error" role="alert"><p>{{ error }}</p> <button class="button" :disabled="loading" @click="refresh(true)">重试</button></div>
     <p v-else-if="loading && !items.length" class="history-state" role="status">正在读取历史…</p>
     <p v-else-if="!items.length" class="history-state">{{ search ? "没有匹配的问题。" : "暂无记录，开始提问后会自动保存。" }}</p>
