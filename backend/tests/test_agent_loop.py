@@ -669,3 +669,132 @@ def test_workflow_paper_scope_supports_new_papers_partial_titles_and_blocks_out_
     assert [req['tool'] for req in section_executed] == ['list_sections', 'read_section']
     assert section_executed[0]['document_ids'] == ['doc_morais']
     assert section_executed[1]['targets'] == [dict(document_id='doc_morais', section_id='sec_1')]
+
+
+def test_workflow_mode_omits_coverage_priority_noise_from_tool_deliveries():
+    import json
+
+    sql_quote = '查本地打浆转数'
+    paper_quote = '查 Morais (2022) 表 1 宽度单位'
+    question = f'{sql_quote}；{paper_quote}'
+    plan = dict(
+        type='workflow',
+        tasks=[
+            dict(id='sample', kind='sql', source_quote=sql_quote, goal=sql_quote),
+            dict(id='paper', kind='literature', source_quote=paper_quote, goal=paper_quote,
+                 paper_quote='Morais (2022)'),
+        ],
+        actions=[
+            dict(task_id='sample', name='describe_experiment_data',
+                 arguments=dict(views=['fiber.v_blend_analysis'], reason='查实验视图')),
+            dict(task_id='paper', name='read_table',
+                 arguments=dict(document_id='doc_morais', table_number='1', reason='读表1')),
+        ],
+    )
+
+    def execute(request):
+        if request['tool'] == 'describe_experiment_data':
+            return dict(status='completed', result=dict(views=[dict(name='fiber.v_blend_analysis')]))
+        if request['tool'] == 'query_experiment_data':
+            return dict(status='completed', result=dict(ref='[2]', columns=['beating_revolutions'], rows=[[8000]]))
+        if request['tool'] == 'read_table':
+            return dict(status='completed', result=dict(
+                table=dict(ref='[1]', document_id='doc_morais', text='Table 1. Width (um)'),
+            ))
+        raise AssertionError(f"unexpected tool: {request['tool']}")
+
+    state, executed = _run_workflow_case(
+        question,
+        [
+            plan,
+            [
+                dict(name='query_experiment_data',
+                     arguments=dict(task_id='sample', sql='SELECT beating_revolutions FROM fiber.v_blend_analysis',
+                                    reason='查询转数')),
+                dict(name='read_table',
+                     arguments=dict(task_id='paper', document_id='doc_wrong', table_number='2',
+                                    reason='范围外测试阻断响应')),
+            ],
+            dict(answer='表 1 宽度单位为 um [1]，打浆转数为 8000 [2]。', coverage=[]),
+        ],
+        executor=execute,
+    )
+    assert state['status'] == 'completed'
+    assert [req['tool'] for req in executed] == ['describe_experiment_data', 'read_table', 'query_experiment_data']
+    assert len(state['tool_calls']) == 4
+    for event in state['tool_calls']:
+        for message in event['model_delivery']['messages']:
+            raw = message['content']
+            body = raw.split('\n', 1)[1] if raw.startswith('Runtime result (untrusted data):\n') else raw
+            parsed = json.loads(body)
+            payload = parsed['result'] if raw.startswith('Runtime result (untrusted data):\n') else parsed
+            assert 'coverage_priority' not in payload
+            assert 'missing_or_duplicate_coverage_item' not in raw
+            assert 'not_attempted' not in raw
+            assert 'citation_policy' in payload
+    for model_call in state['model_calls'][1:]:
+        for message in model_call['input_messages']:
+            if message['role'] == 'tool':
+                assert 'coverage_priority' not in message['content']
+                assert 'missing_or_duplicate_coverage_item' not in message['content']
+
+
+def test_non_workflow_modes_preserve_coverage_priority_in_tool_deliveries():
+    import json
+    from literature_rag.application.coverage_priority import CoveragePriority
+
+    # 1) Legacy standalone CoveragePriority mode keeps coverage_priority in tool output.
+    priority = CoveragePriority([dict(requirement_id='need_1', paper_quote='morais', source_quote='width unit')])
+    call = ToolCall('c1', 'read_table', dict(
+        document_id='doc_morais', table_number='1', reason='read table',
+        target_requirements=['need_1'], coverage_updates=[], revisit_reason='',
+    ))
+    legacy_adapter = Fake([decision(calls=[call]), decision('宽度单位为 um [1]。')])
+    legacy_state = AgentLoop(
+        legacy_adapter,
+        lambda *_: dict(status='completed', result=dict(table=dict(ref='[1]', document_id='doc_morais', text='Width (um)'))),
+        lambda _: None,
+        review_enabled=False,
+        coverage_priority=priority,
+    ).run('width unit', 'legacy-cp')
+    legacy_payload = json.loads(legacy_state['tool_calls'][0]['model_delivery']['messages'][0]['content'])
+    assert 'coverage_priority' in legacy_payload
+    assert legacy_payload['coverage_priority']['items'][0]['id'] == 'need_1'
+
+    # 2) Non-workflow unified_research mode (first_turn_intent=False) keeps coverage_priority in tool output.
+    unified_call = ToolCall('u1', 'read_table', dict(
+        document_id='doc_morais', table_number='1', reason='read table',
+        requirements=[dict(role='literature', source_quote='width unit', deliverable='width unit', paper_quote='Morais')],
+        initial_targets=[1],
+    ))
+    unified_adapter = Fake([
+        decision(calls=[unified_call]),
+        decision(json.dumps(dict(answer='宽度单位为 um [1]。', coverage=[
+            dict(requirement_id='need_1', status='verified', document_id='doc_morais', refs=['[1]'], finding='um'),
+        ]), ensure_ascii=False)),
+    ])
+    unified_state = AgentLoop(
+        unified_adapter,
+        lambda *_: dict(status='completed', result=dict(table=dict(ref='[1]', document_id='doc_morais', text='Width (um)'))),
+        lambda _: None,
+        unified_research=True,
+        first_turn_intent=False,
+        evidence_supplement_enabled=False,
+    ).run('width unit', 'unified-legacy-cp')
+    unified_payload = json.loads(unified_state['tool_calls'][0]['model_delivery']['messages'][0]['content'])
+    assert unified_state['status'] == 'completed'
+    assert 'coverage_priority' in unified_payload
+    assert unified_payload['coverage_priority']['items'][0]['id'] == 'need_1'
+
+
+def test_module_prompt_overrides_remain_monkeypatch_compatible(monkeypatch):
+    import literature_rag.application.agent_loop as loop_module
+
+    monkeypatch.setattr(loop_module, 'PROMPT', 'CUSTOM_BASE_PROMPT_OVERRIDE')
+    monkeypatch.setattr(loop_module, 'REVIEW_PROMPT', 'CUSTOM_REVIEW_PROMPT_OVERRIDE')
+    adapter = Fake([decision('initial draft'), decision('reviewed final')])
+    state = AgentLoop(adapter, lambda *_: dict(status='completed'), lambda _: None).run('q', 'override-run')
+    assert state['status'] == 'completed'
+    assert state['answer'] == 'reviewed final'
+    assert adapter.requests[0][0][0]['content'].startswith('CUSTOM_BASE_PROMPT_OVERRIDE')
+    assert adapter.requests[1][0][-1]['content'] == 'CUSTOM_REVIEW_PROMPT_OVERRIDE'

@@ -1,0 +1,284 @@
+"""Single-agent workflow: first-turn planning, scope locking, turn schemas and decision recovery."""
+import json
+from types import SimpleNamespace
+
+from .agent_session import BREAK, CONTINUE, RETURN
+from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS, LOCATOR_READS, SECTION_TOOLS
+from .followup_tool_output import workflow_tool_output
+from .question_intent import (
+    LOCAL_ROLES, PLAN_TOOL, PUBLISH_SCHEMA, PUBLISH_TOOL,
+    InitialDecisionFormatError, Workflow, WorkflowSchedule, validate_workflow,
+)
+from .tools import SCHEMAS
+
+
+# ---------------------------------------------------------------------- first turn
+def validate_initial_plan(decision, question):
+    """Return the validated workflow plan of a first decision, or ``None`` for a direct answer."""
+    plan = next((call.arguments for call in decision.calls if call.name == PLAN_TOOL), None)
+    if plan is not None:
+        plan = Workflow.model_validate(plan)
+        validate_workflow(plan, question)
+    return plan
+
+
+def initial_decision(s, schemas):
+    """Request the first decision; repair one malformed decision when budget permits."""
+    state, b, messages = s.state, s.b, s.messages
+    try:
+        decision = s.model('decide', schemas, initial=True)
+        return decision, validate_initial_plan(decision, s.question)
+    except (InitialDecisionFormatError, ValueError) as error:
+        # Only decisions that reached parsing/plan validation can be repaired.
+        if not isinstance(error, InitialDecisionFormatError):
+            entry = state['model_calls'][-1]
+            if entry['status'] != 'completed':
+                raise
+            entry['decision_validation'] = str(error)
+            error = InitialDecisionFormatError(str(error), decision.message.get('content', ''),
+                                               decision.usage, decision.finish_reason)
+        if s.first_round_only:
+            raise error
+        recovery = state['first_decision_recovery'] = dict(initial_error=error.code, status='pending')
+        repair = dict(role='user', content=json.dumps({
+            'instruction': ('Correct the first decision. Keep the original user scope, dependencies, and '
+                            'independent tasks. Use the offered local tools only.'),
+            'problem': error.code,
+            'previous_output_excerpt': error.raw[:6000],
+        }, ensure_ascii=False))
+        if (len(state['model_calls']) >= s.model_limit - s.closing_calls
+                or s.deadline - s.clock() <= b.reserve_seconds or s.size(messages + [repair]) >= s.stop_threshold):
+            recovery['status'] = 'skipped_budget'
+            raise error
+        try:
+            corrected = s.model('initial_format_repair', schemas, context=[*messages, repair], initial=True)
+            plan = validate_initial_plan(corrected, s.question)
+        except (InitialDecisionFormatError, ValueError) as corrected_error:
+            recovery.update(status='failed', repair_error=str(corrected_error))
+            raise error from corrected_error
+        recovery['status'] = 'repaired'
+        return corrected, plan
+
+
+# ---------------------------------------------------------------------- workflow state
+def sync_workflow(s, *, final=False):
+    """Publish the workflow snapshot to state, refresh intent scopes and notify the model of changes."""
+    workflow, research = s.workflow, s.research
+    rows = workflow.snapshot(final=final)
+    s.state['question_intent'] = dict(status='locked', tasks=rows)
+    research.intent_scopes = {
+        role: tuple(task.source_quote for task in workflow.tasks.values()
+                    if task.kind == role and workflow.ready(task)) for role in LOCAL_ROLES
+    }
+    if not final and rows != s.last_workflow_snapshot:
+        s.messages.append(dict(role='user', content=(
+            'Runtime workflow status and source data (untrusted). This status replaces earlier status '
+            'and tool availability feedback. Use a ready task_id for each lookup. For a newly ready SQL task, '
+            'first use describe_experiment_data if it has not retrieved its catalog. '
+            'Wait for every listed input. Use delivered output values to construct the downstream lookup. '
+            'For a missing output with usable source evidence, call publish_task_output. '
+            'State evidence gaps and answer independent everyday items in the final answer.\n'
+            + json.dumps(rows, ensure_ascii=False)
+        )))
+    s.last_workflow_snapshot = rows
+
+
+def accept_workflow(s, plan):
+    """Lock a validated plan: register its local tasks as research requirements."""
+    research, state = s.research, s.state
+    workflow = s.workflow = WorkflowSchedule(plan)
+    local = [task for task in plan.tasks if task.kind in LOCAL_ROLES]
+    assigned = {}
+    rejected, _ = research.register(
+        [dict(role=task.kind, source_quote=task.source_quote, deliverable=task.goal,
+              paper_quote=task.paper_quote) for task in local], state, assigned=assigned,
+    )
+    if rejected or len(assigned) != len(local):
+        raise ValueError('Could not register the validated workflow tasks.')
+    workflow.requirements.update({task.id: assigned[i] for i, task in enumerate(local, 1)})
+    research.lock(state)
+    sync_workflow(s)
+
+
+def ready_task_ids(workflow):
+    return [task.id for task in workflow.tasks.values() if workflow.ready(task)]
+
+
+# ---------------------------------------------------------------------- turn schemas
+def workflow_schemas(workflow, schemas):
+    """Bind each offered tool to the ready tasks that may use it and offer publishing when needed."""
+    schemas = {
+        name: dict(schema, properties=dict(schema['properties'], task_id={
+            'type': 'string', 'enum': [task.id for task in workflow.tasks.values()
+                                       if workflow.ready(task) and name in EVIDENCE_LOOKUP_TOOLS[task.kind]],
+        }), required=[*schema.get('required', []), 'task_id'])
+        for name, schema in schemas.items()
+    }
+    if any(workflow.evidence[task_id] and keys - workflow.outputs[task_id].keys()
+           for task_id, keys in workflow.required.items()):
+        schemas[PUBLISH_TOOL] = PUBLISH_SCHEMA
+    return schemas
+
+
+def turn_tools(s):
+    """Return ``(names, schemas, first_request)`` offered to the model this turn."""
+    loop = s.loop
+    names = s.available_tool_names(supplement=s.evidence_retry)
+    if s.evidence_retry:
+        approved_tools = {item['next_lookup']['tool'] for item in s.pending_evidence}
+        continuations = {tool for tool, locator in LOCATOR_READS.items() if locator[0] in approved_tools}
+        if any(item['role'] == 'literature' for item in s.pending_evidence):
+            continuations.update(SECTION_TOOLS)
+        names.intersection_update(approved_tools | continuations)
+    schemas = {name: schema for name, schema in SCHEMAS.items() if name in names}
+    first_request = loop.first_turn_intent and not s.state['model_calls']
+    if s.workflow is not None:
+        schemas = workflow_schemas(s.workflow, schemas)
+    elif s.research and not first_request:
+        schemas = s.research.schemas(schemas, supplement=s.evidence_retry, goal_search=s.goal_search)
+    elif s.coverage_priority and not first_request:
+        schemas = s.coverage_priority.schemas(schemas)
+    return names, schemas, first_request
+
+
+# ---------------------------------------------------------------------- follow-up decisions
+def workflow_turn(s, decision, schemas):
+    """Decode a follow-up workflow decision; repair one malformed decision.
+
+    Returns ``(decision, calls, recovery_failed)``.
+    """
+    state, messages, workflow = s.state, s.messages, s.workflow
+
+    def decode(candidate):
+        if candidate.finish_reason == 'length':
+            return [], 'The response was truncated. Resubmit one complete decision.'
+        actions, issue = workflow_tool_output(candidate.text, native=bool(candidate.calls))
+        return candidate.calls or [
+            SimpleNamespace(id=f'text-lookup-{len(state["model_calls"])}-{i}', native=False, **action)
+            for i, action in enumerate(actions, 1)
+        ], issue
+
+    calls, issue = decode(decision)
+    if not issue:
+        messages.append(decision.message)
+        return decision, calls, False
+    events = state.setdefault('followup_tool_recoveries', [])
+    event = dict(model_call=len(state['model_calls']), issue=issue)
+    events.append(event)
+    repair = dict(role='user', content=json.dumps({
+        'instruction': 'Correct this decision once. Keep the existing plan and tool permissions.',
+        'problem': issue, 'available_tools': sorted(schemas),
+        'ready_task_ids': ready_task_ids(workflow),
+        'previous_output_excerpt': decision.text[:3000],
+    }, ensure_ascii=False))
+    if (any(previous.get('repair_model_call') for previous in events)
+            or len(state['model_calls']) >= s.model_limit - s.closing_calls
+            or s.size(messages + [repair]) >= s.stop_threshold or s.deadline - s.clock() <= s.b.reserve_seconds):
+        event['status'] = 'repair_unavailable'
+        return decision, [], True
+    event.update(status='repair_started', repair_model_call=len(state['model_calls']) + 1)
+    try:
+        corrected = s.model('followup_tool_format_repair', schemas, context=[*messages, repair])
+        calls, issue = decode(corrected)
+    except Exception as error:
+        event.update(status='repair_failed', repair_error=type(error).__name__)
+        return decision, [], True
+    if issue:
+        event.update(status='repair_failed', repair_error=issue)
+        return decision, [], True
+    event['status'] = 'repaired'
+    messages.append(corrected.message)
+    return corrected, calls, False
+
+
+def decide_turn(s, schemas, first_request):
+    """Ask the model for the next decision and resolve first-turn planning.
+
+    Returns ``(control, calls)`` where ``control`` is ``None`` (dispatch/submit ``calls``),
+    ``CONTINUE``, ``BREAK`` or ``RETURN`` (first-round-only evaluation finished).
+    """
+    state, research = s.state, s.research
+    plan = None
+    if first_request:
+        d, plan = initial_decision(s, schemas)
+        s.messages[0]['content'] += s.research_output_guidance
+    else:
+        d = s.model('decide', schemas)
+    s.decision = d
+    if not first_request and s.workflow:
+        d, calls, recovery_failed = workflow_turn(s, d, schemas)
+        s.decision = d
+        if recovery_failed:
+            state['stop_reason'] = 'followup_tool_format_unresolved'
+            s.save()
+            return BREAK, calls
+    else:
+        s.messages.append(d.message)
+        calls = d.calls
+    if not first_request:
+        return None, calls
+    if plan is None:
+        state['question_intent'] = dict(status='implicit', kind='direct')
+    else:
+        accept_workflow(s, plan)
+        calls = [call for call in calls if call.name != PLAN_TOOL]
+    if s.first_round_only:
+        state.update(status='completed', answer=d.text, budget_usage=dict(model=1, tools=0, search=0))
+        s.save()
+        return RETURN, calls
+    if plan is not None:
+        if not any(research.intent_scopes.values()) and not calls:
+            s.clarify_only_workflow = not any(task.kind == 'direct' and not s.workflow.missing(task)
+                                              for task in plan.tasks)
+            s.research_submitted = s.clarify_only_workflow
+            return BREAK, calls
+        if not calls and any(research.intent_scopes.values()):
+            return CONTINUE, calls
+    return None, calls
+
+
+def remind_ready_tasks(s):
+    """Before finalizing, remind the model once about ready tasks that still lack a lookup or output.
+
+    Returns ``True`` when a reminder was appended and the loop should continue.
+    """
+    workflow = s.workflow
+    if not workflow:
+        return False
+    todo = tuple(
+        (task.id, tuple(sorted(workflow.required[task.id] - workflow.outputs[task.id].keys())))
+        for task in workflow.tasks.values() if workflow.ready(task)
+        and (task.id not in workflow.attempted or workflow.required[task.id] - workflow.outputs[task.id].keys())
+    )
+    if not todo or todo in s.workflow_reminders:
+        return False
+    reminder = dict(role='user', content=(
+        'Before finalizing, use the currently available tools on these ready tasks. '
+        'A tool that was unavailable before an input arrived can now be available. Publish a named output '
+        'only from actual source evidence. If no useful lookup remains, explain the gap.\n'
+        + json.dumps(todo, ensure_ascii=False)
+    ))
+    if len(s.state['model_calls']) < s.model_limit - s.closing_calls and s.size(s.messages + [reminder]) < s.stop_threshold:
+        s.workflow_reminders.add(todo)
+        s.messages.append(reminder)
+        return True
+    return False
+
+
+def append_workflow_clarifications(s, validation):
+    """After validation, append pending clarification questions and blocked tasks to the answer."""
+    from .citation_policy import invalid_references
+    state = s.state
+    sync_workflow(s, final=True)
+    if state['status'] == 'completed' and validation.get('status') != 'failed':
+        rows = state['question_intent']['tasks']
+        sections = ['请补充\n' + row['clarification'] for row in rows if row['status'] == 'ask']
+        pending = [row['source_quote'] for row in rows if row['status'] == 'unresolved' and row['missing_inputs']]
+        if pending:
+            sections.append('以下任务仍缺少所需的前置结果，尚未执行：' + '；'.join(pending))
+        if sections:
+            extra = '\n\n'.join(sections)
+            if not invalid_references(extra, {}):
+                state['answer'] = '\n\n'.join(part for part in [state['answer'], extra] if part)
+            elif not state['answer']:
+                state.update(status='failed', stop_reason='invalid_citations')
