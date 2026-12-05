@@ -2,7 +2,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import { ArrowLeft, ChevronLeft, ChevronRight, ExternalLink, Minus, Plus } from "lucide-vue-next";
-import { getDocument, GlobalWorkerOptions, TextLayer, version as pdfVersion, type PDFDocumentProxy, type RenderTask } from "pdfjs-dist";
+import {
+  getDocument,
+  GlobalWorkerOptions,
+  TextLayer,
+  version as pdfVersion,
+  type PDFDocumentProxy,
+  type PDFPageProxy,
+  type RenderTask,
+} from "pdfjs-dist";
 import "pdfjs-dist/web/pdf_viewer.css";
 import { literatureRequest } from "../literature";
 import { apiPath, appPath } from "../urls";
@@ -42,11 +50,19 @@ const pdfUrl = computed(() => location.value
   : "");
 const reference = computed(() => String(route.params.reference));
 const marks = computed(() => location.value?.regions.filter((region) => region.page === page.value) ?? []);
+function clampPage(value: number, maxPages: number) {
+  const upper = Number.isFinite(maxPages) && maxPages >= 1 ? Math.trunc(maxPages) : 1;
+  if (!Number.isFinite(value)) return 1;
+  return Math.max(1, Math.min(Math.trunc(value), upper));
+}
+
 const citedPages = computed(() => {
   const cite = location.value;
   if (!cite) return [];
+  const maxPages = pdfDocument.value?.numPages ?? Number.POSITIVE_INFINITY;
   return [...new Set([cite.page_start, ...cite.regions.map((region) => region.page), cite.page_end])]
-    .filter((number) => number <= (pdfDocument.value?.numPages ?? Number.POSITIVE_INFINITY))
+    .filter((number) => Number.isFinite(number) && number >= 1 && number <= maxPages)
+    .map((number) => Math.trunc(number))
     .sort((a, b) => a - b);
 });
 const sheetStyle = computed(() => sheetSize.value && {
@@ -79,8 +95,19 @@ function scrollToCitation() {
 }
 
 function openCitedPage(number: number) {
-  if (number === page.value && !rendering.value) scrollToCitation();
-  else page.value = number;
+  const target = pdfDocument.value
+    ? clampPage(number, pdfDocument.value.numPages)
+    : Number.isFinite(number)
+      ? Math.max(1, Math.trunc(number))
+      : 1;
+  if (target === page.value && !rendering.value) scrollToCitation();
+  else page.value = target;
+}
+
+let activePage: PDFPageProxy | undefined;
+function releaseActivePage() {
+  activePage?.cleanup();
+  activePage = undefined;
 }
 
 watch(() => [String(route.params.recordId), reference.value] as const, async ([recordId, refNumber], _, onCleanup) => {
@@ -88,9 +115,12 @@ watch(() => [String(route.params.recordId), reference.value] as const, async ([r
   let pdfLoad: ReturnType<typeof getDocument> | undefined;
   onCleanup(() => {
     request.abort();
+    releaseActivePage();
     void pdfLoad?.destroy().catch(() => undefined);
   });
   loading.value = true;
+  rendering.value = false;
+  renderError.value = "";
   location.value = undefined;
   pdfDocument.value = undefined;
   error.value = "";
@@ -103,13 +133,14 @@ watch(() => [String(route.params.recordId), reference.value] as const, async ([r
     );
     if (request.signal.aborted) return;
     location.value = cite;
-    page.value = cite.regions[0]?.page ?? cite.page_start;
+    const initial = cite.regions[0]?.page ?? cite.page_start;
+    page.value = Number.isFinite(initial) ? Math.max(1, Math.trunc(initial)) : 1;
     pdfLoad = getDocument({
       url: pdfUrl.value, cMapUrl: `${pdfAssets}cmaps/`, cMapPacked: true, isEvalSupported: false,
     });
     const pdf = await pdfLoad.promise;
     if (request.signal.aborted) return;
-    page.value = Math.min(page.value, pdf.numPages);
+    page.value = clampPage(page.value, pdf.numPages);
     pdfDocument.value = pdf;
   } catch (failure) {
     if (!request.signal.aborted) {
@@ -122,20 +153,41 @@ watch(() => [String(route.params.recordId), reference.value] as const, async ([r
 }, { immediate: true });
 
 watch([pdfDocument, page, zoom, surfaceWidth], async ([pdf, number, magnification, available], previous, onCleanup) => {
-  if (!pdf || !available) return;
+  if (!pdf || !available) {
+    rendering.value = false;
+    releaseActivePage();
+    return;
+  }
+  const clamped = clampPage(number, pdf.numPages);
+  if (clamped !== number) {
+    page.value = clamped;
+    return;
+  }
   let cancelled = false;
   let render: RenderTask | undefined;
   let layer: TextLayer | undefined;
+  let renderedPage: PDFPageProxy | undefined;
   onCleanup(() => {
     cancelled = true;
     render?.cancel();
     layer?.cancel();
+    if (renderedPage) {
+      renderedPage.cleanup();
+      if (activePage === renderedPage) activePage = undefined;
+      renderedPage = undefined;
+    }
   });
   rendering.value = true;
   renderError.value = "";
   try {
-    const pdfPage = await pdf.getPage(number);
-    if (cancelled) return;
+    const pdfPage = await pdf.getPage(clamped);
+    if (cancelled) {
+      pdfPage.cleanup();
+      return;
+    }
+    if (activePage && activePage !== pdfPage) activePage.cleanup();
+    activePage = pdfPage;
+    renderedPage = pdfPage;
     const unscaled = pdfPage.getViewport({ scale: 1 });
     const scale = Math.min(1.45, Math.max(200, available - 32) / unscaled.width) * magnification;
     const viewport = pdfPage.getViewport({ scale });
@@ -154,7 +206,7 @@ watch([pdfDocument, page, zoom, surfaceWidth], async ([pdf, number, magnificatio
     });
     await Promise.all([render.promise, layer.render().catch(() => undefined)]);
     if (cancelled) return;
-    if (pdf !== previous[0] || number !== previous[1]) scrollToCitation();
+    if (pdf !== previous[0] || clamped !== previous[1]) scrollToCitation();
   } catch {
     if (!cancelled) renderError.value = "无法显示这一页，请尝试打开原文件。";
   } finally {
@@ -163,12 +215,29 @@ watch([pdfDocument, page, zoom, surfaceWidth], async ([pdf, number, magnificatio
 }, { flush: "post" });
 
 let resize: ResizeObserver | undefined;
+let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 onMounted(() => {
   if (!surface.value) return;
-  resize = new ResizeObserver(([entry]) => { if (entry) surfaceWidth.value = entry.contentRect.width; });
+  surfaceWidth.value = surface.value.clientWidth;
+  resize = new ResizeObserver(([entry]) => {
+    if (!entry) return;
+    const nextWidth = entry.contentRect.width;
+    if (!surfaceWidth.value) {
+      surfaceWidth.value = nextWidth;
+      return;
+    }
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      surfaceWidth.value = nextWidth;
+    }, 150);
+  });
   resize.observe(surface.value);
 });
-onBeforeUnmount(() => resize?.disconnect());
+onBeforeUnmount(() => {
+  clearTimeout(resizeTimer);
+  resize?.disconnect();
+  releaseActivePage();
+});
 </script>
 
 <template>
@@ -183,9 +252,9 @@ onBeforeUnmount(() => resize?.disconnect());
 
     <div v-if="pdfDocument" class="reader-tools">
       <nav class="reader-controls" aria-label="PDF 翻页与缩放">
-        <button type="button" aria-label="上一页" :disabled="page === 1" @click="page--"><ChevronLeft :size="18" /></button>
+        <button type="button" aria-label="上一页" :disabled="page <= 1" @click="page = clampPage(page - 1, pdfDocument.numPages)"><ChevronLeft :size="18" /></button>
         <span class="page-count" aria-live="polite">{{ page }} / {{ pdfDocument.numPages }} 页</span>
-        <button type="button" aria-label="下一页" :disabled="page === pdfDocument.numPages" @click="page++"><ChevronRight :size="18" /></button>
+        <button type="button" aria-label="下一页" :disabled="page >= pdfDocument.numPages" @click="page = clampPage(page + 1, pdfDocument.numPages)"><ChevronRight :size="18" /></button>
         <button type="button" aria-label="缩小" :disabled="zoom <= 0.75" @click="zoom -= 0.25"><Minus :size="16" /></button>
         <button type="button" aria-label="放大" :disabled="zoom >= 2" @click="zoom += 0.25"><Plus :size="16" /></button>
       </nav>

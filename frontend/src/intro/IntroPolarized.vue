@@ -152,6 +152,7 @@ const STILL_FIELD: Partial<FieldParams> = {
 };
 
 function update(force = false) {
+  if (dead) return;
   const vh = window.innerHeight,
     vw = window.innerWidth,
     y = window.scrollY;
@@ -285,12 +286,14 @@ async function loadFibril() {
         fibrilLost.value = true;
       },
       onRestored: () => {
+        if (dead) return;
         fibrilLost.value = false;
         update(true);
       },
     });
     fibrilOn.value = true;
     await nextTick();
+    if (dead) return;
     update(true);
   } catch {
     // no WebGL 2 or a failed chunk: the plate image and the static list carry the story
@@ -346,6 +349,7 @@ function createStageField() {
         fieldOn.value = false;
       },
       onRestored: () => {
+        if (dead) return;
         fieldOn.value = true;
         lastFieldKey = "";
         update(true);
@@ -394,6 +398,7 @@ watch(still, async (isStill) => {
     mx = my = 0;
   }
   await nextTick();
+  if (dead) return;
   measure();
   update(true);
   if (!isStill) observeMag(); // re-observing reports the current intersection again

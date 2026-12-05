@@ -28,7 +28,7 @@ export function loadIntro(value: Mode): Promise<void> {
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch, watchEffect } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from "vue";
 import { mode } from "../mode";
 
 /*
@@ -41,6 +41,9 @@ import { mode } from "../mode";
  */
 const shown = ref<Mode | null>(null);
 const failed = ref(false);
+let disposed = false;
+let idleHandle: number | undefined;
+let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
 watchEffect(() => {
   if (resolved[mode.value]) shown.value = mode.value;
 });
@@ -49,7 +52,7 @@ watch(
   (value) => {
     failed.value = false;
     loadIntro(value).catch(() => {
-      if (mode.value === value) failed.value = true;
+      if (!disposed && mode.value === value) failed.value = true;
     });
   },
   { immediate: true },
@@ -64,6 +67,7 @@ watch(shown, async (next, previous) => {
   if (!previous) return;
   const hadFocus = !!document.activeElement?.closest(".mode-switch");
   await nextTick();
+  if (disposed) return;
   if (hadFocus && (!document.activeElement || document.activeElement === document.body))
     document
       .querySelector<HTMLElement>('.mode-switch [role="radio"][aria-checked="true"]')
@@ -72,10 +76,22 @@ watch(shown, async (next, previous) => {
 
 onMounted(() => {
   const other: Mode = mode.value === "polarized" ? "garden" : "polarized";
-  const prefetch = () => void loadIntro(other).catch(() => undefined);
+  const prefetch = () => {
+    idleHandle = undefined;
+    timeoutHandle = undefined;
+    if (disposed) return;
+    void loadIntro(other).catch(() => undefined);
+  };
   if (typeof window.requestIdleCallback === "function")
-    window.requestIdleCallback(prefetch, { timeout: 3000 });
-  else setTimeout(prefetch, 1500);
+    idleHandle = window.requestIdleCallback(prefetch, { timeout: 3000 });
+  else timeoutHandle = setTimeout(prefetch, 1500);
+});
+
+onBeforeUnmount(() => {
+  disposed = true;
+  if (idleHandle !== undefined && typeof window.cancelIdleCallback === "function")
+    window.cancelIdleCallback(idleHandle);
+  if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
 });
 </script>
 

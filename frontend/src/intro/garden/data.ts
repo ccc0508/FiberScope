@@ -1,17 +1,19 @@
 // Live numbers for the garden prologue (序章 · 纤维花园). Everything the story shows comes from
 // the read-only API, never from the prototype snapshot:
 //   metadata     → sample / display-point / recycled counts, indicator groups, data blocks, notes
+//   samples      → composition by sample type (consistent with Overview / polarized intro)
 //   beating      → °SR curves, beating range, unbeaten (0 r) fibre length
-//   fiber-paper  → composition by sample type, fibre length × tensile index pairs
-// The three requests load in parallel and fail independently: whatever arrived is shown, a
+//   fiber-paper  → fibre length × tensile index pairs
+// The requests load in parallel and fail independently: whatever arrived is shown, a
 // missing number reads "—", and reload() only repeats the requests that failed.
 import { computed, onBeforeUnmount, ref, type Ref } from "vue";
 import {
   get,
+  getAllPages,
   typeKeys,
   typeNames,
-  type ListResult,
   type Metadata,
+  type Sample,
   type SampleType,
 } from "../../api";
 import { pearson } from "../../analysis";
@@ -41,14 +43,6 @@ interface FiberPaperRow {
 /** The beating page opens on this target too (Beating.vue default); it is a reading aid, not data. */
 export const TARGET_SR = 45;
 
-async function all<T>(path: string, signal: AbortSignal): Promise<T[]> {
-  const first = await get<ListResult<T>>(path, { page_size: 500 }, signal);
-  const rows = [...first.data];
-  for (let page = 2; page <= first.pagination.total_pages; page++)
-    rows.push(...(await get<ListResult<T>>(path, { page_size: 500, page }, signal)).data);
-  return rows;
-}
-
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
 export interface Correlation {
@@ -61,10 +55,12 @@ export interface Correlation {
 
 export function useGardenIntroData() {
   const metadata = ref<Metadata | null>(null);
+  const samples = ref<Sample[] | null>(null);
   const beating = ref<BeatingRow[] | null>(null);
   const fiberPaper = ref<FiberPaperRow[] | null>(null);
   const parts = {
     metadata: ref<LoadStatus>("loading"),
+    samples: ref<LoadStatus>("loading"),
     beating: ref<LoadStatus>("loading"),
     fiberPaper: ref<LoadStatus>("loading"),
   };
@@ -97,13 +93,17 @@ export function useGardenIntroData() {
       parts.metadata.value = "loading";
       jobs.push(job(parts.metadata, metadata, get<Metadata>("metadata", {}, signal), signal));
     }
+    if (parts.samples.value !== "ready") {
+      parts.samples.value = "loading";
+      jobs.push(job(parts.samples, samples, getAllPages<Sample>("samples", {}, signal), signal));
+    }
     if (parts.beating.value !== "ready") {
       parts.beating.value = "loading";
-      jobs.push(job(parts.beating, beating, all<BeatingRow>("beating", signal), signal));
+      jobs.push(job(parts.beating, beating, getAllPages<BeatingRow>("beating", {}, signal), signal));
     }
     if (parts.fiberPaper.value !== "ready") {
       parts.fiberPaper.value = "loading";
-      jobs.push(job(parts.fiberPaper, fiberPaper, all<FiberPaperRow>("fiber-paper", signal), signal));
+      jobs.push(job(parts.fiberPaper, fiberPaper, getAllPages<FiberPaperRow>("fiber-paper", {}, signal), signal));
     }
     await Promise.all(jobs);
   }
@@ -117,6 +117,7 @@ export function useGardenIntroData() {
   const allFailed = computed(() => Object.values(parts).every((p) => p.value === "error"));
   const loading = {
     metadata: computed(() => parts.metadata.value === "loading"),
+    samples: computed(() => parts.samples.value === "loading"),
     beating: computed(() => parts.beating.value === "loading"),
     fiberPaper: computed(() => parts.fiberPaper.value === "loading"),
   };
@@ -157,9 +158,9 @@ export function useGardenIntroData() {
     return [...byGroup].map(([key, n]) => ({ key, n, label: GROUP_LABEL[key] ?? key }));
   });
 
-  /* ---------------------------------------------------------------- fiber-paper: composition + r */
+  /* ---------------------------------------------------------------- samples: full composition */
   const composition = computed(() => {
-    const rows = fiberPaper.value;
+    const rows = samples.value;
     if (!rows) return null;
     return typeKeys.map((type) => ({
       type,
@@ -167,6 +168,7 @@ export function useGardenIntroData() {
       n: rows.filter((r) => r.sample_type === type).length,
     }));
   });
+  /* ---------------------------------------------------------------- fiber-paper: r */
   const correlations = computed<Correlation[] | null>(() => {
     const rows = fiberPaper.value;
     if (!rows) return null;

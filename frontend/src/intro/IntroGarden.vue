@@ -9,6 +9,7 @@ import { reducedMotion } from "../mode";
 import { chartColors, materialColors } from "../palette";
 import { number, type SampleType } from "../api";
 import { formatR } from "../analysis";
+import { describeReachGap } from "../beating";
 import { useCountUp, vTilt } from "../motion";
 import { createPulp, type PulpController } from "../ambient/pulp";
 import { TARGET_SR, useGardenIntroData } from "./garden/data";
@@ -56,6 +57,13 @@ const reachRows = computed(() => {
     { key: "softwood" as const, label: "针叶木浆", value: f?.reach.softwood ?? null },
   ];
 });
+const reachDiffAbs = computed(() => {
+  const d = beatingFacts.value?.diff;
+  return d == null ? null : Math.abs(d);
+});
+const reachDiffDirection = computed(() =>
+  describeReachGap(beatingFacts.value?.diff ?? null).replace(/。$/, ""),
+);
 const groupNote = computed(() => {
   const groups = data.indicatorGroups.value;
   return groups?.length ? groups.map((g) => `${g.label} ${fmt(g.n)}`).join(" · ") : "纤维特性、纸张性能、长度分布";
@@ -139,8 +147,7 @@ let storyEnd = 0;
 const mouse = { x: 0, y: 0, sx: 0, sy: 0 };
 const last = { c: -1, vh: 0, mx: 1e9, my: 1e9 };
 let raf = 0,
-  scheduled = 0,
-  running = false;
+  pendingForce = false;
 
 function measure() {
   const el = root.value;
@@ -192,6 +199,8 @@ function update(force = false) {
   } else {
     mouse.sx += (mouse.x - mouse.sx) * 0.08;
     mouse.sy += (mouse.y - mouse.sy) * 0.08;
+    if (Math.abs(mouse.x - mouse.sx) <= 0.001) mouse.sx = mouse.x;
+    if (Math.abs(mouse.y - mouse.sy) <= 0.001) mouse.sy = mouse.y;
     mx = mouse.sx;
     my = mouse.sy;
   }
@@ -203,45 +212,52 @@ function update(force = false) {
   apply(frame(c, mx, my, vh, mobile.value, !!fibers && !glLost.value), mx, my);
 }
 
-function loop() {
-  if (!running) return;
-  update();
-  raf = requestAnimationFrame(loop);
+/** rAF only while scrolling, resizing, or pointer easing is converging; pauses when still. */
+function needsMotion() {
+  return (
+    !still.value &&
+    (Math.abs(mouse.x - mouse.sx) > 0.001 || Math.abs(mouse.y - mouse.sy) > 0.001)
+  );
 }
-function startLoop() {
-  if (running || still.value || disposed || document.hidden) return;
-  running = true;
-  raf = requestAnimationFrame(loop);
+function tick() {
+  raf = 0;
+  if (disposed || document.hidden) return;
+  const force = pendingForce;
+  pendingForce = false;
+  update(force);
+  if (needsMotion()) schedule();
+}
+function schedule(remeasure = false) {
+  if (disposed) return;
+  if (remeasure) {
+    measure();
+    pendingForce = true;
+  }
+  if (document.hidden || raf) return;
+  raf = requestAnimationFrame(tick);
 }
 function stopLoop() {
-  running = false;
   cancelAnimationFrame(raf);
-}
-/** rAF-throttled update for scroll / resize while the frame loop is not running */
-function schedule(remeasure = false) {
-  if (remeasure) measure();
-  if (running || scheduled) return;
-  scheduled = requestAnimationFrame(() => {
-    scheduled = 0;
-    update(remeasure);
-  });
+  raf = 0;
+  pendingForce = false;
 }
 
 const onScroll = () => schedule();
 const onResize = () => schedule(true);
 const onPointer = (event: PointerEvent) => {
-  if (event.pointerType === "touch") return;
+  if (event.pointerType === "touch" || still.value) return;
   mouse.x = (event.clientX / window.innerWidth - 0.5) * 2;
   mouse.y = -(event.clientY / window.innerHeight - 0.5) * 2;
+  schedule();
 };
-const onVisibility = () => (document.hidden ? stopLoop() : startLoop());
+const onVisibility = () => (document.hidden ? stopLoop() : schedule());
 
 /* ---------------------------------------------------------------- WebGL layers (decorative) */
 function webglAvailable() {
   try {
     const probe = document.createElement("canvas");
-    const gl = probe.getContext("webgl2") ?? probe.getContext("webgl");
-    if (!gl) return false;
+    const gl = probe.getContext("webgl2");
+    if (!gl || gl.isContextLost()) return false;
     gl.getExtension("WEBGL_lose_context")?.loseContext();
     return true;
   } catch {
@@ -331,8 +347,9 @@ watch(still, (value) => {
   if (value) {
     stopLoop();
     mouse.x = mouse.y = mouse.sx = mouse.sy = 0;
-  } else startLoop();
+  }
   update(true);
+  if (!value && needsMotion()) schedule();
 });
 
 /* ---------------------------------------------------------------- navigation inside the prologue */
@@ -400,13 +417,11 @@ onMounted(() => {
   });
   if (stageEl.value) stageObserver.observe(stageEl.value);
   update(true);
-  startLoop();
 });
 
 onBeforeUnmount(() => {
   disposed = true;
   stopLoop();
-  cancelAnimationFrame(scheduled);
   mobileQuery?.removeEventListener("change", onMobile);
   pointerQuery?.removeEventListener("change", onPointerQuery);
   window.removeEventListener("scroll", onScroll);
@@ -573,7 +588,7 @@ onBeforeUnmount(() => {
               <b class="gi-num"
                 ><LiveValue
                   :value="fmt(composition?.find((c) => c.type === t)?.n)"
-                  :busy="loading.fiberPaper.value"
+                  :busy="loading.samples.value"
                   width="1.2em" /></b
             ></span>
           </div>
@@ -631,10 +646,12 @@ onBeforeUnmount(() => {
               >
             </div>
             <div class="gi-fact">
-              <span class="l">两种原料相差</span>
+              <span class="l"
+                >两种原料相差<template v-if="reachDiffDirection"> · {{ reachDiffDirection }}</template></span
+              >
               <span class="v"
-                ><LiveValue :value="fmt(beatingFacts?.diff)" :busy="loading.beating.value" />
-                {{ beatingFacts?.diff == null ? "" : "r" }}</span
+                ><LiveValue :value="fmt(reachDiffAbs)" :busy="loading.beating.value" />
+                {{ reachDiffAbs == null ? "" : "r" }}</span
               >
             </div>
           </div>

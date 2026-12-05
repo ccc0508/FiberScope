@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/analysis.test.mjs tests/beating.test.mjs tests/overview.test.mjs tests/sources.test.mjs tests/extraction.test.mjs tests/evaluation.test.mjs tests/literature.test.mjs tests/urls.test.mjs tests/mode.test.mjs tests/prediction.test.mjs tests/uuid.test.mjs",
+    "test": "node --test tests/analysis.test.mjs tests/api.test.mjs tests/beating.test.mjs tests/overview.test.mjs tests/recycled.test.mjs tests/sources.test.mjs tests/extraction.test.mjs tests/evaluation.test.mjs tests/literature.test.mjs tests/urls.test.mjs tests/mode.test.mjs tests/prediction.test.mjs tests/uuid.test.mjs",
     "test:smoke": "node tests/smoke.mjs",
     "dev": "vite --host 127.0.0.1",
     "build": "vue-tsc --noEmit && vite build",

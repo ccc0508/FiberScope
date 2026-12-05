@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import { Minus, Plus } from "lucide-vue-next";
 import { number } from "../../api";
-import type { CurvePoint } from "../../beating";
+import { describeReachGap, type CurvePoint } from "../../beating";
 import { useCountUp, vTilt } from "../../motion";
 import { MATERIALS, TARGET_MAX, TARGET_MIN, materialName, type Material } from "./types";
 
@@ -157,11 +157,7 @@ const reachShown = computed<Record<Material, number | null>>(() => ({
           ><strong v-else class="na">—</strong>
         </div>
         <p class="kpi-note">
-          <template v-if="reachGap !== null"
-            >{{
-              reachGap > 0 ? "阔叶木浆" : "针叶木浆"
-            }}更早达到目标。</template
-          >按相邻实测点线性插值估算，取整到百转。
+          {{ describeReachGap(reachGap) }}按相邻实测点线性插值估算，取整到百转。
         </p>
       </div>
     </template>

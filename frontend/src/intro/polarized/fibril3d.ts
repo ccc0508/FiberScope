@@ -364,10 +364,34 @@ export function createFibrilScene(canvas: HTMLCanvasElement, options: FibrilOpti
     start();
     options.onRestored?.();
   };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    stop();
+    io.disconnect();
+    document.removeEventListener("visibilitychange", onVisibility);
+    canvas.removeEventListener("webglcontextlost", onLost);
+    canvas.removeEventListener("webglcontextrestored", onRestored);
+    geometry.dispose();
+    core.dispose();
+    halo.dispose();
+    renderer.dispose();
+    try {
+      renderer.forceContextLoss();
+    } catch {
+      /* already lost */
+    }
+  };
+
   canvas.addEventListener("webglcontextlost", onLost);
   canvas.addEventListener("webglcontextrestored", onRestored);
 
-  frame(performance.now() / 1000);
+  try {
+    frame(performance.now() / 1000);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
 
   return {
     setProgress(p, r = 0) {
@@ -378,22 +402,6 @@ export function createFibrilScene(canvas: HTMLCanvasElement, options: FibrilOpti
     setMouse(x, y) {
       mouse = [x, y];
     },
-    dispose() {
-      disposed = true;
-      stop();
-      io.disconnect();
-      document.removeEventListener("visibilitychange", onVisibility);
-      canvas.removeEventListener("webglcontextlost", onLost);
-      canvas.removeEventListener("webglcontextrestored", onRestored);
-      geometry.dispose();
-      core.dispose();
-      halo.dispose();
-      renderer.dispose();
-      try {
-        renderer.forceContextLoss();
-      } catch {
-        /* already lost */
-      }
-    },
+    dispose,
   };
 }

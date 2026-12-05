@@ -2,8 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { FileSpreadsheet, Info, RefreshCw, TriangleAlert, X } from "lucide-vue-next";
-import { get, number, type Metadata, type ListResult } from "../api";
+import { get, getAllPages, number, type Metadata } from "../api";
 import { niceTicks } from "../beating";
+import {
+  computeTrayScale,
+  isLengthDistributionReview,
+  traySparkY,
+} from "../recycled";
 import { isGarden } from "../mode";
 import { vTilt } from "../motion";
 import FilterSelect from "../components/FilterSelect.vue";
@@ -132,10 +137,8 @@ function shapePath(shape: Shape, x: number, y: number, r: number) {
 }
 
 /* ---------- 长度分布待复核：原始观测的长度区间合计偏离 100%（数据自带 QC 标记） ---------- */
-const isReview = (r: Observation) => {
-  const qc = r.length_distribution_qc;
-  return typeof qc === "string" && qc !== "PASS";
-};
+const isReview = (r: Observation) =>
+  isLengthDistributionReview(r.length_distribution_qc);
 const reviewCount = computed(() => originals.value.filter(isReview).length);
 const reviewCycles = computed(() => {
   const set = new Set<string>();
@@ -151,16 +154,8 @@ const tray = computed(() => {
   const key = metric.value?.key;
   const val = (c: Cycle) => (key ? numeric(c[key]) : null);
   const firstOf = (cs: Cycle[]) => cs.map(val).find((v) => v !== null) ?? null;
-  // 所有玻片共用同一纵向比例：相对首次循环的最大变化
-  let R = 0.01;
-  for (const cs of byBlock.value.values()) {
-    const f = firstOf(cs);
-    if (!f) continue;
-    for (const c of cs) {
-      const v = val(c);
-      if (v !== null) R = Math.max(R, Math.abs((v - f) / f));
-    }
-  }
+  // 所有玻片共用同一纵向比例：相对首次循环的最大变化（首循环为 0 时使用绝对基准缩放，不爆出 viewBox）
+  const scale = computeTrayScale([...byBlock.value.values()].map((cs) => cs.map(val)));
   const means = blocks.value.map((b) => {
     const v = (byBlock.value.get(b.block_code) ?? [])
       .map(val)
@@ -168,14 +163,14 @@ const tray = computed(() => {
     return v.length ? v.reduce((a, x) => a + x, 0) / v.length : null;
   });
   const known = means.filter((m): m is number => m !== null);
-  const mlo = Math.min(...known),
-    mhi = Math.max(...known);
+  const mlo = known.length ? Math.min(...known) : 0,
+    mhi = known.length ? Math.max(...known) : 0;
   return blocks.value.map((b, i) => {
     const cs = byBlock.value.get(b.block_code) ?? [];
     const n = cs.length,
       f0 = firstOf(cs);
     const X = (k: number) => 5 + (n <= 1 ? 27 : (k * 54) / (n - 1));
-    const Y = (v: number) => 14 - ((v - (f0 ?? 0)) / Math.abs(f0 || 1) / R) * 11;
+    const Y = (v: number) => (f0 === null ? 14 : traySparkY(v, f0, scale));
     let d = "",
       pen = false;
     const dots: { x: number; y: number }[] = [];
@@ -619,21 +614,13 @@ async function load() {
   try {
     const [m, c, d] = await Promise.all([
       get<Metadata>("metadata", {}, current.signal),
-      get<ListResult<Cycle>>(
-        "recycled/cycles",
-        { page_size: 500 },
-        current.signal,
-      ),
-      get<ListResult<Observation>>(
-        "recycled/details",
-        { page_size: 500 },
-        current.signal,
-      ),
+      getAllPages<Cycle>("recycled/cycles", {}, current.signal),
+      getAllPages<Observation>("recycled/details", {}, current.signal),
     ]);
     if (current.signal.aborted) return;
     metadata.value = m;
-    rows.value = c.data;
-    originals.value = d.data;
+    rows.value = c;
+    originals.value = d;
   } catch (e) {
     if (!current.signal.aborted)
       error.value = e instanceof Error ? e.message : "数据加载失败，请重试。";

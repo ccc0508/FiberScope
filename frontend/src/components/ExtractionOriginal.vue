@@ -20,7 +20,14 @@ const dimensions = computed(() => [
   evidence.value?.width_pt ?? 612,
   evidence.value?.height_pt ?? 792,
 ]);
-const box = computed(() => props.measurement?.source_bbox_pt);
+const box = computed<[number, number, number, number] | null>(() => {
+  const b = props.measurement?.source_bbox_pt;
+  if (!Array.isArray(b) || b.length < 4) return null;
+  const coords = b.slice(0, 4);
+  return coords.every((n) => typeof n === "number" && Number.isFinite(n))
+    ? (coords as [number, number, number, number])
+    : null;
+});
 const words = computed(() => {
   if (!props.measurement || !evidence.value) return [];
   const ids = new Set([
@@ -30,14 +37,22 @@ const words = computed(() => {
     ...props.measurement.state_word_ids,
     ...(props.measurement.context_word_ids ?? []),
   ]);
-  return evidence.value.words?.filter((w) => ids.has(w.id)) ?? [];
+  return (
+    evidence.value.words?.filter(
+      (w) =>
+        ids.has(w.id) &&
+        Array.isArray(w.bbox) &&
+        w.bbox.length >= 4 &&
+        w.bbox.slice(0, 4).every((n) => typeof n === "number" && Number.isFinite(n)),
+    ) ?? []
+  );
 });
 /* the selected value in page points: its centre (polarized crosshair) and the four
    corner brackets of a reticle a few points outside it */
 const target = computed(() => {
   const b = box.value;
-  if (!b || b.length < 4) return null;
-  const [x0, y0, x1, y1] = b as [number, number, number, number];
+  if (!b) return null;
+  const [x0, y0, x1, y1] = b;
   const pad = 4,
     leg = 5;
   const l = x0 - pad,

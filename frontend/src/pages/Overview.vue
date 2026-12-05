@@ -296,7 +296,6 @@ async function loadSummary() {
   summaryController = current;
   summaryLoading.value = true;
   summaryError.value = "";
-  metadata.value = null;
   try {
     const [meta, ...groups] = await Promise.all([
       get<Metadata>("metadata", {}, current.signal),

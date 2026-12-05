@@ -38,6 +38,8 @@ test("extreme predictions use scientific notation without clipping or hiding und
   assert.equal(predictionNumber(54.2938), "54.294");
   assert.equal(predictionNumber(0), "0.000");
   assert.equal(predictionNumber(Infinity), "数值不可用");
+  assert.equal(predictionNumber(null), "数值不可用");
+  assert.equal(predictionNumber(undefined), "数值不可用");
 });
 
 test("CSV retains inputs, units, model version, low reliability and chain caveats", () => {
@@ -51,6 +53,37 @@ test("CSV retains inputs, units, model version, low reliability and chain caveat
   for (const expected of ["abc123", "degree", "50", "整链参考", "依赖低可靠性纤维", "单位暂定", "仅供参考", '""参考""'])
     assert.ok(csv.includes(expected), expected);
   assert.equal(csv.split("\r\n").length, 3);
+});
+
+test("CSV outputs empty cell for unavailable null prediction values and preserves reliability_hint", () => {
+  const csv = predictionCsv({
+    species_name: "针叶木",
+    species: "softwood",
+    mode: "degree",
+    model_version: "abc123",
+    input: { degree: 95 },
+    warnings: ["透气度预测值溢出"],
+    paper: [
+      {
+        name: "透气度",
+        value: null,
+        available: false,
+        unit: "μm/(Pa·s)",
+        unit_status: "tentative",
+        status: "不可用",
+        nested_r2: 0.94,
+        reliability: "low",
+        reliability_hint: "整链低可靠：数值溢出",
+        notes: ["对数反变换溢出"],
+      },
+    ],
+    fiber: [],
+  });
+  const lines = csv.split("\r\n");
+  assert.equal(lines.length, 2);
+  assert.ok(!lines[1].includes('"null"'), "CSV must not serialize null as literal 'null'");
+  assert.ok(lines[1].includes('"透气度","","μm/(Pa·s)","不可用"'), lines[1]);
+  assert.ok(lines[1].includes("整链低可靠：数值溢出"), lines[1]);
 });
 
 test("prediction sends JSON to the existing API and reads its result", async (t) => {

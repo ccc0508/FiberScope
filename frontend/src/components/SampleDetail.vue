@@ -2,12 +2,11 @@
 import { nextTick, ref, watch, onBeforeUnmount } from "vue";
 import { X, FileSpreadsheet } from "lucide-vue-next";
 import {
-  get,
+  getAllPages,
   number,
   typeNames,
   type Sample,
   type Lineage,
-  type ListResult,
 } from "../api";
 const props = defineProps<{ sample: Sample | null }>();
 const emit = defineEmits<{ close: [] }>();
@@ -31,12 +30,12 @@ async function load() {
   error.value = "";
   lineage.value = [];
   try {
-    const data = await get<ListResult<Lineage>>(
+    const data = await getAllPages<Lineage>(
       "lineage",
-      { canonical_code: props.sample?.canonical_code, page_size: 500 },
+      { canonical_code: props.sample?.canonical_code },
       current.signal,
     );
-    if (!current.signal.aborted) lineage.value = data.data;
+    if (!current.signal.aborted) lineage.value = data;
   } catch (e) {
     if (!current.signal.aborted)
       error.value = e instanceof Error ? e.message : "来源读取失败。";

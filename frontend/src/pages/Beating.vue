@@ -4,15 +4,16 @@ import { useRoute, useRouter } from "vue-router";
 import { RefreshCw, TriangleAlert } from "lucide-vue-next";
 import {
   get,
+  getAllPages,
   number,
   type Metadata,
-  type ListResult,
   type Sample,
 } from "../api";
 import {
   firstReach,
   interpolateAt,
   niceTicks,
+  resolveVisibleSelection,
   type CurvePoint,
 } from "../beating";
 import { isGarden } from "../mode";
@@ -262,7 +263,7 @@ async function step(delta: number) {
   select(next);
   await nextTick();
   document
-    .querySelector(`[data-code="${next.canonical_code}"]`)
+    .querySelector(`[data-code="${CSS.escape(next.canonical_code)}"]`)
     ?.scrollIntoView({ block: "nearest" });
 }
 function otherAt(row: BeatingRow) {
@@ -315,16 +316,12 @@ function toggle(code: string, on: boolean) {
   else next.delete(code);
   checked.value = next;
 }
-const allChecked = computed(
-  () =>
-    listed.value.length > 0 &&
-    listed.value.every((r) => checked.value.has(r.canonical_code)),
+const selection = computed(() =>
+  resolveVisibleSelection(listed.value, checked.value),
 );
-const someChecked = computed(
-  () =>
-    !allChecked.value &&
-    listed.value.some((r) => checked.value.has(r.canonical_code)),
-);
+const allChecked = computed(() => selection.value.allChecked);
+const someChecked = computed(() => selection.value.someChecked);
+const visibleCheckedCount = computed(() => selection.value.checkedCount);
 function toggleAll(on: boolean) {
   const next = new Set(checked.value);
   for (const r of listed.value)
@@ -332,12 +329,7 @@ function toggleAll(on: boolean) {
     else next.delete(r.canonical_code);
   checked.value = next;
 }
-const exportRows = computed(() => {
-  const picked = listed.value.filter((r) =>
-    checked.value.has(r.canonical_code),
-  );
-  return picked.length ? picked : listed.value;
-});
+const exportRows = computed(() => selection.value.exportRows);
 function exportCsv() {
   const head = [
     "样本编码",
@@ -402,18 +394,14 @@ async function load() {
   error.value = "";
   try {
     const [data, meta, sampleData] = await Promise.all([
-      get<ListResult<BeatingRow>>(
-        "beating",
-        { page_size: 500 },
-        current.signal,
-      ),
+      getAllPages<BeatingRow>("beating", {}, current.signal),
       get<Metadata>("metadata", {}, current.signal),
-      get<ListResult<Sample>>("samples", { page_size: 500 }, current.signal),
+      getAllPages<Sample>("samples", {}, current.signal),
     ]);
     if (current.signal.aborted) return;
-    rows.value = data.data;
+    rows.value = data;
     metadata.value = meta;
-    samples.value = sampleData.data;
+    samples.value = sampleData;
   } catch (e) {
     if (!current.signal.aborted)
       error.value = e instanceof Error ? e.message : "数据读取失败";
@@ -551,6 +539,7 @@ onBeforeUnmount(() => {
         :target="target"
         :selected="selected"
         :checked="checked"
+        :checked-count="visibleCheckedCount"
         :all-checked="allChecked"
         :some-checked="someChecked"
         :export-count="exportRows.length"

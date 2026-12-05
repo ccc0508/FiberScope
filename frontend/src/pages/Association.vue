@@ -4,13 +4,13 @@ import { useRoute, useRouter } from "vue-router";
 import { Info, RefreshCw, RotateCcw, TriangleAlert } from "lucide-vue-next";
 import {
   get,
+  getAllPages,
   number,
   typeNames,
   typeKeys,
   type Metadata,
   type Sample,
   type SampleType,
-  type ListResult,
 } from "../api";
 import { formatR, pearson, scatterTicks, tickDigits } from "../analysis";
 import { isGarden } from "../mode";
@@ -325,7 +325,7 @@ function pointKey(e: KeyboardEvent, r: Row) {
         : list[i + step];
   if (next)
     plotSvg.value
-      ?.querySelector<SVGGElement>(`[data-point="${next.r.canonical_code}"]`)
+      ?.querySelector<SVGGElement>(`[data-point="${CSS.escape(next.r.canonical_code)}"]`)
       ?.focus();
 }
 function pointBlur(r: Row) {
@@ -449,11 +449,11 @@ async function load() {
   focused.value = null;
   try {
     const [data, meta] = await Promise.all([
-      get<ListResult<Row>>("fiber-paper", { page_size: 500 }, current.signal),
+      getAllPages<Row>("fiber-paper", {}, current.signal),
       get<Metadata>("metadata", {}, current.signal),
     ]);
     if (current.signal.aborted) return;
-    rows.value = data.data;
+    rows.value = data;
     metadata.value = meta;
   } catch (e) {
     if (!current.signal.aborted)

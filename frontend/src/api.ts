@@ -67,13 +67,17 @@ export async function get<T>(
   path: string,
   query: Query = {},
   signal?: AbortSignal,
+  timeoutMs = 15000,
 ): Promise<T> {
   const params = new URLSearchParams();
   Object.entries(query).forEach(([key, value]) => {
     if (value !== undefined && value !== "") params.set(key, String(value));
   });
   const timeout = new AbortController();
-  const timer = window.setTimeout(() => timeout.abort(), 15000);
+  const timer =
+    timeoutMs > 0
+      ? globalThis.setTimeout(() => timeout.abort(), timeoutMs)
+      : undefined;
   const abort = () => timeout.abort();
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) timeout.abort();
@@ -94,8 +98,107 @@ export async function get<T>(
     if (error instanceof ApiError) throw error;
     throw new ApiError("暂时无法连接数据服务，请检查连接后重试。");
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) globalThis.clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
+  }
+}
+
+export interface GetAllPagesOptions {
+  pageSize?: number;
+  signal?: AbortSignal;
+  /** Overall timeout in ms across all pages (default 60s). */
+  timeoutMs?: number;
+  /** Per-page timeout in ms (default 15s). */
+  perPageTimeoutMs?: number;
+  /** Hard upper bound on pages to prevent runaway loops (default 200). */
+  maxPages?: number;
+}
+
+export async function getAllPages<T>(
+  path: string,
+  query: Query = {},
+  signalOrOptions?: AbortSignal | GetAllPagesOptions,
+): Promise<T[]> {
+  const opts: GetAllPagesOptions =
+    signalOrOptions && "aborted" in signalOrOptions
+      ? { signal: signalOrOptions }
+      : (signalOrOptions ?? {});
+  const {
+    signal,
+    pageSize = 500,
+    timeoutMs = 60000,
+    perPageTimeoutMs = 15000,
+    maxPages = 200,
+  } = opts;
+  const effectivePageSize =
+    typeof query.page_size === "number" &&
+    Number.isFinite(query.page_size) &&
+    query.page_size > 0
+      ? Math.trunc(query.page_size)
+      : pageSize;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onAbort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) controller.abort(signal.reason);
+
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
+  const timer =
+    timeoutMs > 0
+      ? globalThis.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+
+  const pageTimeout = () => {
+    if (!Number.isFinite(deadline)) return perPageTimeoutMs;
+    const remaining = deadline - Date.now();
+    return Math.max(1, Math.min(perPageTimeoutMs, remaining));
+  };
+
+  try {
+    const first = await get<ListResult<T>>(
+      path,
+      { ...query, page: 1, page_size: effectivePageSize },
+      controller.signal,
+      pageTimeout(),
+    );
+    const rows = [...first.data];
+    const rawTotalPages = Number(first.pagination?.total_pages ?? 1);
+    const totalPages =
+      Number.isFinite(rawTotalPages) && rawTotalPages > 1
+        ? Math.min(Math.floor(rawTotalPages), Math.max(1, Math.floor(maxPages)))
+        : 1;
+    for (let page = 2; page <= totalPages; page++) {
+      if (controller.signal.aborted) break;
+      const next = await get<ListResult<T>>(
+        path,
+        { ...query, page, page_size: effectivePageSize },
+        controller.signal,
+        pageTimeout(),
+      );
+      rows.push(...next.data);
+    }
+    if (timedOut && !signal?.aborted) {
+      throw new ApiError("数据读取超时，请稍后重试。");
+    }
+    if (signal?.aborted) {
+      throw (
+        signal.reason ??
+        new DOMException("The operation was aborted.", "AbortError")
+      );
+    }
+    return rows;
+  } catch (error) {
+    if (timedOut && !signal?.aborted) {
+      throw new ApiError("数据读取超时，请稍后重试。");
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined) globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
