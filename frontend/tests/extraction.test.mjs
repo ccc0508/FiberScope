@@ -5,10 +5,13 @@ import ts from "typescript";
 const urlsSource = ts.transpile(readFileSync(new URL("../src/urls.ts", import.meta.url), "utf8"),
   { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 });
 const urlsModule = `data:text/javascript;base64,${Buffer.from(urlsSource).toString("base64")}`;
+const httpSource = ts.transpile(readFileSync(new URL("../src/http.ts", import.meta.url), "utf8"),
+  { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 });
+const httpModule = `data:text/javascript;base64,${Buffer.from(httpSource).toString("base64")}`;
 const compiled = ts.transpile(
   readFileSync(new URL("../src/extraction.ts", import.meta.url), "utf8"),
   { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
-).replace('from "./urls"', `from "${urlsModule}"`);
+).replace('from "./urls"', `from "${urlsModule}"`).replace('from "./http"', `from "${httpModule}"`);
 const {
   ExtractionRequestError,
   currentReview,

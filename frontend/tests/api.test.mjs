@@ -8,11 +8,14 @@ const urlsSource = ts.transpile(
   { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
 );
 const urlsModule = `data:text/javascript;base64,${Buffer.from(urlsSource).toString("base64")}`;
+const httpSource = ts.transpile(readFileSync(new URL("../src/http.ts", import.meta.url), "utf8"),
+  { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 });
+const httpModule = `data:text/javascript;base64,${Buffer.from(httpSource).toString("base64")}`;
 
 const apiSource = ts.transpile(
   readFileSync(new URL("../src/api.ts", import.meta.url), "utf8"),
   { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
-).replace('from "./urls"', `from "${urlsModule}"`);
+).replace('from "./urls"', `from "${urlsModule}"`).replace('from "./http"', `from "${httpModule}"`);
 
 const { ApiError, getAllPages } = await import(
   `data:text/javascript;base64,${Buffer.from(apiSource).toString("base64")}`

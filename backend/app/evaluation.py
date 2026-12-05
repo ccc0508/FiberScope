@@ -782,7 +782,7 @@ class EvaluationQueue:
     def grade(self, spec, result, references):
         packet = {"case": spec, "result": result, "library": str(self.config.library_root), "references": references}
         completed = self.run_subprocess(
-            [sys.executable, "-X", "utf8", str(ROOT / "scripts/evaluation_web_grade.py")],
+            [sys.executable, "-X", "utf8", str(ROOT / "backend/eval_runtime/evaluation_web_grade.py")],
             cwd=ROOT, input_text=encode(packet), timeout=620, check=True,
         )
         return json.loads(completed.stdout)

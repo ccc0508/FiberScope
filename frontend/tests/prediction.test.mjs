@@ -10,8 +10,9 @@ function moduleUrl(file, replacements = {}) {
   return `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 }
 const urls = moduleUrl("urls.ts");
-const api = moduleUrl("api.ts", { "./urls": urls });
-const { predict, predictionCsv, predictionNumber, validatePredictionInput } = await import(moduleUrl("prediction.ts", { "./api": api, "./urls": urls }));
+const http = moduleUrl("http.ts");
+const api = moduleUrl("api.ts", { "./urls": urls, "./http": http });
+const { predict, predictionCsv, predictionNumber, validatePredictionInput } = await import(moduleUrl("prediction.ts", { "./api": api, "./urls": urls, "./http": http }));
 
 test("degree validation rejects 150, blank, zero and nonfinite values, while permitting physical boundary values", () => {
   for (const value of [150, "", undefined, 0, -1, Infinity, NaN, "bad"])

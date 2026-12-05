@@ -206,7 +206,7 @@ def run_agent_answer(config, question, *, run_id=None, first_round_only=False):
         env = agent_subprocess_env(context())
         args = [
             sys.executable, '-I', '-X', 'utf8',
-            str(ROOT / 'scripts/run_literature_agent.py'),
+            str(ROOT / 'backend/agent_runner.py'),
             '--question-stdin',
             '--library', str(config.library_root),
             '--run-id', rid,

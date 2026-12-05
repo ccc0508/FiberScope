@@ -326,7 +326,7 @@ def test_question_runner_close_terminates_active_agent_subprocess(configured, mo
     spawned = []
 
     def sleeping_popen(args, **kwargs):
-        if not any('run_literature_agent.py' in str(part) for part in args):
+        if not any('agent_runner.py' in str(part) for part in args):
             return real_popen(args, **kwargs)
         proc = real_popen(
             [sys.executable, '-c', 'import time; time.sleep(30)'],

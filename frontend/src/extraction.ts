@@ -1,3 +1,4 @@
+import { HttpError, httpJson, type HttpErrorOptions } from "./http";
 import { apiPath } from "./urls";
 
 export interface Measurement {
@@ -196,28 +197,26 @@ export function parseReviewNumber(raw: string): ParsedNumericValue {
   }
   return { ok: true, value: numeric };
 }
-export class ExtractionRequestError extends Error {
-  readonly status?: number;
-  readonly requestId?: string;
-  readonly code?: string;
-  readonly transient: boolean;
-
-  constructor(
-    message: string,
-    options: {
-      status?: number;
-      requestId?: string;
-      code?: string;
-      transient?: boolean;
-    } = {},
-  ) {
-    super(message);
+export class ExtractionRequestError extends HttpError {
+  constructor(message: string, options: HttpErrorOptions = {}) {
+    super(message, options);
     this.name = "ExtractionRequestError";
-    this.status = options.status;
-    this.requestId = options.requestId;
-    this.code = options.code;
-    this.transient = options.transient ?? false;
   }
+}
+
+/** Re-type any HttpError as ExtractionRequestError (keeps status/code/requestId/transient). */
+export function toExtractionError(error: unknown): unknown {
+  if (error instanceof HttpError && !(error instanceof ExtractionRequestError)) {
+    return new ExtractionRequestError(error.message, {
+      status: error.status,
+      requestId: error.requestId,
+      code: error.code,
+      transient: error.transient,
+      timedOut: error.timedOut,
+      cause: error,
+    });
+  }
+  return error;
 }
 
 export function formatExtractionError(
@@ -279,39 +278,39 @@ export function syncTableNoFromSource(
   return cleaned || currentTableNo;
 }
 
+export type ExtractionRequestInit = Omit<RequestInit, "headers"> & {
+  headers?: HeadersInit;
+  /** Internal timeout in ms (default 60s for PDF uploads; 0 = caller-managed). */
+  timeoutMs?: number;
+};
+
+function headerRecord(headers?: HeadersInit): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  if (Array.isArray(headers)) return Object.fromEntries(headers);
+  if (typeof Headers !== "undefined" && headers instanceof Headers) return Object.fromEntries(headers.entries());
+  return { ...(headers as Record<string, string>) };
+}
+
 export async function extractionRequest<T>(
   path = "",
-  options: RequestInit = {},
+  options: ExtractionRequestInit = {},
 ): Promise<T> {
-  const response = await fetch(apiPath(`literature/extractions${path}`), {
-    credentials: "same-origin",
-    ...options,
-  });
-  const body = await response.json().catch(() => null);
-  const requestId =
-    (typeof body?.error?.request_id === "string" && body.error.request_id.trim()) ||
-    response.headers?.get?.("X-Request-ID") ||
-    undefined;
-  if (!response.ok) {
-    throw new ExtractionRequestError(
-      body?.error?.message ??
-        body?.detail ??
-        `文献数据服务暂时不可用（HTTP ${response.status}）。`,
-      {
-        status: response.status,
-        requestId,
-        code: typeof body?.error?.code === "string" ? body.error.code : undefined,
-      },
-    );
-  }
-  if (!body) {
-    throw new ExtractionRequestError("无法读取服务响应，请刷新任务列表重试。", {
-      status: response.status,
-      requestId,
-      transient: true,
+  try {
+    return await httpJson<T>(apiPath(`literature/extractions${path}`), {
+      method: options.method,
+      headers: headerRecord(options.headers),
+      body: options.body,
+      signal: options.signal,
+      credentials: options.credentials ?? "same-origin",
+      timeoutMs: options.timeoutMs ?? 60000,
+      fallbackMessage: (status) => `文献数据服务暂时不可用（HTTP ${status}）。`,
+      unreadableMessage: "无法读取服务响应，请刷新任务列表重试。",
+      timeoutMessage: "文献数据服务响应超时，请稍后重试。",
+      networkMessage: "暂时无法连接文献数据服务，请检查连接后重试。",
     });
+  } catch (error) {
+    throw toExtractionError(error);
   }
-  return body as T;
 }
 
 export interface ReviewCounts {

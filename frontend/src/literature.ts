@@ -1,3 +1,4 @@
+import { HttpError, httpJson, type HttpErrorOptions } from "./http";
 import { apiPath } from "./urls";
 
 export interface CitationImage {
@@ -81,27 +82,10 @@ export const timeLabel = (value: string) => {
   return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString("zh-CN", { hour12: false });
 };
 
-export class LiteratureRequestError extends Error {
-  readonly status?: number;
-  readonly requestId?: string;
-  readonly code?: string;
-  readonly transient: boolean;
-
-  constructor(
-    message: string,
-    options: {
-      status?: number;
-      requestId?: string;
-      code?: string;
-      transient?: boolean;
-    } = {},
-  ) {
-    super(message);
+export class LiteratureRequestError extends HttpError {
+  constructor(message: string, options: HttpErrorOptions = {}) {
+    super(message, options);
     this.name = "LiteratureRequestError";
-    this.status = options.status;
-    this.requestId = options.requestId;
-    this.code = options.code;
-    this.transient = options.transient ?? false;
   }
 }
 
@@ -123,39 +107,41 @@ export function formatLiteratureError(
   return fallback;
 }
 
-export async function literatureRequest<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(apiPath(`literature/${path}`), {
-    method: body === undefined ? "GET" : "POST",
-    credentials: "same-origin",
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal,
-  });
-  const result = await response.json().catch(() => null);
-  const requestId =
-    (typeof result?.error?.request_id === "string" && result.error.request_id.trim()) ||
-    response.headers?.get?.("X-Request-ID") ||
-    undefined;
-  if (!response.ok) {
-    throw new LiteratureRequestError(
-      result?.error?.message ??
-        result?.detail ??
-        `问答记录服务暂不可用（HTTP ${response.status}），请稍后重试。`,
-      {
-        status: response.status,
-        requestId,
-        code: typeof result?.error?.code === "string" ? result.error.code : undefined,
-      },
-    );
-  }
-  if (!result) {
-    throw new LiteratureRequestError("问答记录响应无法读取，请重试。", {
-      status: response.status,
-      requestId,
-      transient: true,
+export interface LiteratureRequestOptions {
+  /** Internal timeout in ms (default 30s; callers with their own timer may pass 0). */
+  timeoutMs?: number;
+}
+
+export async function literatureRequest<T>(
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  options: LiteratureRequestOptions = {},
+): Promise<T> {
+  try {
+    return await httpJson<T>(apiPath(`literature/${path}`), {
+      method: body === undefined ? "GET" : "POST",
+      json: body,
+      signal,
+      timeoutMs: options.timeoutMs ?? 30000,
+      fallbackMessage: (status) => `问答记录服务暂不可用（HTTP ${status}），请稍后重试。`,
+      unreadableMessage: "问答记录响应无法读取，请重试。",
+      timeoutMessage: "文献问答服务响应超时，请稍后重试。",
+      networkMessage: "暂时无法连接文献问答服务，请检查连接后重试。",
     });
+  } catch (error) {
+    if (error instanceof HttpError && !(error instanceof LiteratureRequestError)) {
+      throw new LiteratureRequestError(error.message, {
+        status: error.status,
+        requestId: error.requestId,
+        code: error.code,
+        transient: error.transient,
+        timedOut: error.timedOut,
+        cause: error,
+      });
+    }
+    throw error;
   }
-  return result as T;
 }
 
 /* ---------------------------------------------------------------- answer text */

@@ -18,6 +18,7 @@ import {
   formatErrorWithRequestId,
   isAbortError,
 } from "../pollingBackoff";
+import { HttpError, httpJson } from "../http";
 import { apiPath } from "../urls";
 
 type Group = "literature" | "sql" | "mixed" | "non_paper" | "intent";
@@ -298,6 +299,14 @@ function logout() {
   clearSession("");
 }
 
+/** Abort every in-flight request (unlock, refresh, case detail, calibration) without logging out. */
+function cancelRequests() {
+  polling.clearPoll();
+  abortInFlightRequests();
+  refreshInFlight = false;
+  error.value = "已取消进行中的请求。";
+}
+
 function syncPolling(delayMs = POLL_INTERVAL_MS) {
   if (polling.isDisposed() || !unlocked.value || !hasActiveRuns()) {
     polling.clearPoll();
@@ -350,37 +359,30 @@ async function request<T>(
     else options.signal.addEventListener("abort", onExternalAbort, { once: true });
   }
   try {
-    const response = await fetch(apiPath("evaluation" + path), {
+    return await httpJson<T>(apiPath("evaluation" + path), {
       method: body === undefined ? "GET" : "POST",
-      headers: {
-        Authorization: "Bearer " + token.value.trim(),
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { Authorization: "Bearer " + token.value.trim() },
+      json: body,
       signal: req.signal,
+      // createAbortable owns the timer so unmount/logout can abort every in-flight request.
+      timeoutMs: 0,
+      fallbackMessage: (status) => "请求失败（" + status + "）",
+      unreadableMessage: "评测服务响应无法读取，请重试。",
+      networkMessage: "暂时无法连接评测服务，请检查连接后重试。",
     });
-    const data = await response.json().catch(() => ({}));
-    const requestId =
-      (typeof data?.error?.request_id === "string" && data.error.request_id.trim()) ||
-      response.headers?.get?.("X-Request-ID") ||
-      undefined;
-    if (!response.ok) {
-      const message = formatErrorWithRequestId(
-        data.error?.message ?? data.detail ?? ("请求失败（" + response.status + "）"),
-        requestId,
-      );
-      if (response.status === 401) clearSession(message);
-      throw new EvaluationRequestError(message, {
-        status: response.status,
-        requestId,
-        code: typeof data?.error?.code === "string" ? data.error.code : undefined,
-      });
-    }
-    return data as T;
   } catch (problem) {
-    if (problem instanceof EvaluationRequestError) throw problem;
     if (req.timedOut()) {
       throw new EvaluationRequestError("请求超时，请稍后重试。", { timedOut: true });
+    }
+    if (problem instanceof HttpError) {
+      const message = formatErrorWithRequestId(problem.message, problem.requestId);
+      if (problem.status === 401) clearSession(message);
+      throw new EvaluationRequestError(message, {
+        status: problem.status,
+        requestId: problem.requestId,
+        code: problem.code,
+        timedOut: problem.timedOut,
+      });
     }
     throw problem;
   } finally {
@@ -741,6 +743,7 @@ onBeforeUnmount(() => {
     <header class="top">
       <div class="identity"><FlaskConical :size="22" /><span>FiberScope</span><span class="separator"></span><span>评测工作台</span></div>
       <div class="top-actions">
+        <button v-if="busy" type="button" class="top-logout" @click="cancelRequests">取消请求</button>
         <button v-if="unlocked" type="button" class="top-logout" @click="logout"><LogOut :size="15" /> 退出 / 清除令牌</button>
         <RouterLink to="/"><ArrowLeft :size="15" /> 返回平台</RouterLink>
       </div>

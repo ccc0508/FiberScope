@@ -124,12 +124,10 @@ def runtime_manifest(config):
             "RAG_QUERY_REWRITE_MODE")
     config_values = {key: os.environ.get(key, env.get(key)) for key in keys}
     digest = hashlib.sha256()
-    runtime_paths = [ROOT / "scripts/run_literature_agent.py", *sorted((ROOT / "backend/literature_rag").rglob("*.py")),
+    runtime_paths = [ROOT / "backend/agent_runner.py", *sorted((ROOT / "backend/literature_rag").rglob("*.py")),
                      *sorted((ROOT / "backend/app").glob("*.py")), ROOT / "backend/literature_worker.py",
                      ROOT / "backend/app/experiment_semantics.json",
-                     ROOT / "scripts/evaluation_web_grade.py", ROOT / "scripts/grade_agent_eightpapers_20261105.py",
-                     ROOT / "scripts/judge_qa_jev.py", ROOT / "scripts/evaluation_groups.py",
-                     ROOT / "scripts/report_regression_baseline_20261106.py",
+                     *sorted((ROOT / "backend/eval_runtime").glob("*.py")),
                      PAPERS / "rubric.json", PAPERS / "sources.json", MIXED / "rubric-v1.json",
                      DEVELOPMENT_ANNOTATIONS, *INTENT_FILES]
     for path in runtime_paths:

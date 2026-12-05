@@ -15,6 +15,16 @@ const apiProxy: ProxyOptions = {
   },
 };
 
+const subpathApiProxy: ProxyOptions = {
+  ...apiProxy,
+  rewrite: (path) => path.replace(/^\/[^/]+(?=\/api(?:\/|$))/, ""),
+};
+
+const proxyConfig: Record<string, ProxyOptions> = {
+  "/api": apiProxy,
+  "^/[^/]+/api(?=/|$)": subpathApiProxy,
+};
+
 export default defineConfig({
   plugins: [
     vue(),
@@ -41,11 +51,11 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
-    proxy: { "/api": apiProxy },
+    proxy: proxyConfig,
   },
   preview: {
     port: 4173,
     strictPort: true,
-    proxy: { "/api": apiProxy },
+    proxy: proxyConfig,
   },
 });
