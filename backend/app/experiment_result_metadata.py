@@ -5,6 +5,46 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from app.experiment_directory import column_info
 
+# Numeric representation conversions keep the physical dimension of the value.
+UNIT_PRESERVING_CASTS = {'DECIMAL', 'BIGDECIMAL', 'DOUBLE', 'FLOAT'}
+# Unit-preserving window functions: value of the window function has the same
+# dimension as its argument (aggregates or row-offset/value lookups).
+UNIT_PRESERVING_AGGREGATES = (exp.Avg, exp.Sum, exp.Min, exp.Max)
+UNIT_PRESERVING_WINDOW_VALUES = (exp.Lag, exp.Lead, exp.FirstValue, exp.LastValue, exp.NthValue)
+
+
+def _unit_key(info):
+    return info.get('unit'), info.get('unit_status')
+
+
+def merge_union(left, right, unknown):
+    """Merge same-position outputs of UNION ALL branches by (unit, unit_status)."""
+    sources = list(dict.fromkeys(left.get('source_columns', []) + right.get('source_columns', [])))
+    if _unit_key(left) != _unit_key(right):
+        conflict = dict(unknown,
+            description='UNION ALL各分支同位置列的单位或单位状态不一致，合并列单位未知；请分别核对各分支来源字段',
+            unit_conflict=[dict(unit=left.get('unit'), unit_status=left.get('unit_status')),
+                           dict(unit=right.get('unit'), unit_status=right.get('unit_status'))])
+        if sources:
+            conflict['source_columns'] = sources
+        return conflict
+    merged = {}
+    for key in dict.fromkeys([*left, *right]):
+        if key == 'source_columns':
+            continue
+        if key == 'unit_conflict':
+            merged[key] = left.get(key, []) + [c for c in right.get(key, []) if c not in left.get(key, [])]
+            continue
+        a, b = left.get(key), right.get(key)
+        if a == b:
+            merged[key] = a
+        elif key in ('description', 'unit_note'):
+            merged[key] = ' | '.join(dict.fromkeys(v for v in (a, b) if v))
+        # Other differing attributes (e.g. SQL type) are dropped rather than guessed.
+    if sources:
+        merged['source_columns'] = sources
+    return merged
+
 
 def output_metadata(query, columns, schema_rows):
     unknown = dict(unit=None, unit_status='unconfirmed',
@@ -23,8 +63,31 @@ def output_metadata(query, columns, schema_rows):
                 return resolve(node.this, scope)
             # PostgreSQL rendering inserts a DECIMAL cast around AVG for ROUND.
             # Numeric representation conversion preserves physical dimensions.
-            if isinstance(node, exp.Cast) and node.args['to'].sql().upper().split('(')[0] in ('DECIMAL','NUMERIC'):
-                return resolve(node.this,scope)
+            if isinstance(node, exp.Cast) and isinstance(node.args.get('to'), exp.DataType) \
+                    and node.args['to'].this.name in UNIT_PRESERVING_CASTS:
+                return resolve(node.this, scope)
+            # AVG(DISTINCT col)/SUM(DISTINCT col): DISTINCT changes the multiset, not the unit.
+            if isinstance(node, exp.Distinct):
+                if len(node.expressions) == 1:
+                    return resolve(node.expressions[0], scope)
+                return dict(unknown)
+            if isinstance(node, exp.Window):
+                inner = node.this
+                if isinstance(inner, UNIT_PRESERVING_AGGREGATES):
+                    info = resolve(inner, scope)
+                    return dict(info, description=f'{info["description"]} OVER(...)')
+                if isinstance(inner, exp.Count):
+                    return resolve(inner, scope)
+                if isinstance(inner, UNIT_PRESERVING_WINDOW_VALUES):
+                    info = resolve(inner.this, scope)
+                    default = inner.args.get('default')
+                    # A LAG/LEAD fallback value must carry the same unit, else the column is mixed.
+                    if default is not None and not isinstance(default, exp.Null) \
+                            and _unit_key(resolve(default, scope)) != _unit_key(info):
+                        return dict(unknown)
+                    return dict(info, description=f'{inner.key.upper()}({info["description"]}) OVER(...)')
+                # Ranking/numbering and other window results are not physical quantities of the input.
+                return dict(unknown)
             if isinstance(node, exp.Column):
                 source = scope.sources.get(node.table)
                 if isinstance(source, exp.Table) and node.name in schema.get(source.name, {}):
@@ -55,10 +118,10 @@ def output_metadata(query, columns, schema_rows):
         for scope in scopes:
             if isinstance(scope.expression, exp.Union):
                 left, right = (outputs[id(branch)] for branch in scope.set_operation_scopes)
-                # Output labels come from the first branch, but units must agree
-                # at the same position in both branches.
+                # Output labels come from the first branch, but (unit, unit_status)
+                # must agree at the same position in both branches.
                 outputs[id(scope)] = [
-                    (name, info if info == other else dict(unknown))
+                    (name, merge_union(info, other, unknown))
                     for (name, info), (_, other) in zip(left, right, strict=True)
                 ]
             else:

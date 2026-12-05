@@ -22,18 +22,54 @@ def execution_diagnostic(sqlstate):
     return dict(error_code=code,message=message)
 
 
+_IDENT = r'(?:"(?:[^"\n]|"")+"|[^\W\d][\w$]*)'
+# Unquoted/qualified references after the keyword, e.g. column a.tensil_index / column t."x".
+_KEYWORD_REF = re.compile(r'(?:\bcolumn(?:\s+reference)?|字段|列)\s*(' + _IDENT + r'(?:\.' + _IDENT + r')*)', re.I)
+# Qualified references anywhere (localized messages may not use the English keyword).
+_QUALIFIED_REF = re.compile(r'(?<![\w$".])(' + _IDENT + r'(?:\.' + _IDENT + r')+)')
+_QUOTED = re.compile(r'"((?:[^"\n]|"")+)"')
+
+
+def _parts(reference):
+    parts = re.findall(_IDENT, reference)
+    return [p[1:-1].replace('""', '"') if p.startswith('"') else p for p in parts]
+
+
+def _references(message):
+    """Candidate (qualifier, column) pairs from a PostgreSQL message, in message order.
+
+    Candidates are untrusted: callers must intersect them with columns of the submitted AST.
+    """
+    found = []
+    for pattern in (_KEYWORD_REF, _QUALIFIED_REF):
+        for match in pattern.finditer(message):
+            parts = _parts(match.group(1))
+            if parts:
+                found.append((match.start(1), parts[-2] if len(parts) > 1 else None, parts[-1]))
+    for match in _QUOTED.finditer(message):
+        token = match.group(1).replace('""', '"')
+        found.append((match.start(1), None, token))
+        if '.' in token:
+            head, _, tail = token.rpartition('.')
+            found.append((match.start(1), head, tail))
+    return [(q, n) for _, q, n in sorted(found, key=lambda item: item[0])]
+
+
 def field_diagnostic(error, query, schema):
     code={'42703':'undefined_column','42702':'ambiguous_column'}.get(error.sqlstate)
     if not code:return None
     tree=sqlglot.parse_one(query,read='postgres')
     columns=list(tree.find_all(exp.Column))
-    # PostgreSQL normally names the offending column in message_primary.
+    # PostgreSQL normally names the offending column in message_primary, quoted
+    # (column "x"), unquoted and qualified (column a.x) or mixed (column t."x").
     # Never return that raw message: accept only identifiers also present in AST.
-    quoted=re.findall(r'"([^"\n]+)"',getattr(error.diag,'message_primary','') or '')
-    token=next((s for s in quoted if any(s in (c.name, f'{c.table}.{c.name}') for c in columns)),None)
-    if not token:
+    message=getattr(error.diag,'message_primary','') or ''
+    matches=[]
+    for qualifier,name in _references(message):
+        matches=[c for c in columns if c.name==name and (qualifier is None or c.table==qualifier)]
+        if matches:break
+    if not matches:
         return dict(error_code=code,message='字段无法解析；请对照所选视图目录检查字段及别名。',diagnostic={'column_identified':False})
-    matches=[c for c in columns if token in (c.name,f'{c.table}.{c.name}')]
     name=matches[0].name
     scopes=[]
     for scope in traverse_scope(tree):
