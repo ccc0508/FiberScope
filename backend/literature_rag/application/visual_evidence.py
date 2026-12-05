@@ -170,3 +170,32 @@ class VisualVectorSearch:
             fusion='maximum cosine per authoritative caption/table parent',rerank_input='caption_or_full_table_text')
         self.last_diagnostics={**getattr(self.base,'last_diagnostics',{}),'visual_retrieval':self.last_visual_diagnostics}
         return [VectorMatch(cid,score) for cid,score in matches]
+
+
+class VisualAssetDirectory:
+    """Asset handles only, for tools that list crops without reading pixels or vectors.
+
+    It skips the PNG and vector hashing that VisualCatalog performs; any tool that
+    returns image bytes must still go through verified_image_path().
+    """
+
+    def __init__(self, assets):
+        self.assets = assets
+
+    @classmethod
+    def load(cls, root):
+        root = Path(root)
+        try:
+            manifest = json.loads((root/'visual-retrieval.json').read_text(encoding='utf-8'))
+            if manifest.get('version') != VERSION or manifest.get('status') != 'ready':
+                raise InfrastructureError('visual index is incomplete or unsupported')
+            if sha256((root/'structure.json').read_bytes()).hexdigest() != manifest['structure_sha256']:
+                raise ValueError('source organization changed')
+            assets = [VisualAsset(**{**row, 'bbox': tuple(row['bbox'])}) for row in manifest['assets']]
+        except InfrastructureError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError):
+            raise InfrastructureError('cannot load a valid visual retrieval sidecar') from None
+        if not assets or len({a.id for a in assets}) != len(assets):
+            raise InfrastructureError('invalid visual asset identities')
+        return cls(assets)

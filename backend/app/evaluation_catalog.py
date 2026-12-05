@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from collections import Counter
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 
@@ -117,12 +119,17 @@ def runtime_manifest(config):
             "RAG_RERANK_MODEL", "RAG_RERANK_ENABLED", "RAG_QUERY_REWRITE_ENABLED", "RAG_TOP_K", "RAG_MIN_SCORE",
             "RAG_CONTEXT_EXPANSION_ENABLED", "RAG_CONTEXT_EXPANSION_STRATEGY", "RAG_CONTEXT_NEIGHBOR_RADIUS",
             "RAG_CONTEXT_MAX_EVIDENCE_CHARS", "RAG_CONTEXT_MAX_TOTAL_CHARS", "RAG_TABLE_RETRIEVAL_ENABLED",
-            "RAG_VISUAL_RETRIEVAL_ENABLED", "RAG_VISUAL_MAX_IMAGES", "RAG_VISUAL_MAX_TOTAL_BYTES")
+            "RAG_VISUAL_RETRIEVAL_ENABLED", "RAG_VISUAL_MAX_IMAGES", "RAG_VISUAL_MAX_TOTAL_BYTES",
+            "RAG_EVIDENCE_REVIEW_ENABLED", "RAG_CORRECTIVE_REVIEW_ENABLED", "RAG_ANSWER_GUIDANCE_ENABLED",
+            "RAG_QUERY_REWRITE_MODE")
     config_values = {key: os.environ.get(key, env.get(key)) for key in keys}
     digest = hashlib.sha256()
     runtime_paths = [ROOT / "scripts/run_literature_agent.py", *sorted((ROOT / "backend/literature_rag").rglob("*.py")),
                      *sorted((ROOT / "backend/app").glob("*.py")), ROOT / "backend/literature_worker.py",
+                     ROOT / "backend/app/experiment_semantics.json",
                      ROOT / "scripts/evaluation_web_grade.py", ROOT / "scripts/grade_agent_eightpapers_20261105.py",
+                     ROOT / "scripts/judge_qa_jev.py", ROOT / "scripts/evaluation_groups.py",
+                     ROOT / "scripts/report_regression_baseline_20261106.py",
                      PAPERS / "rubric.json", PAPERS / "sources.json", MIXED / "rubric-v1.json",
                      DEVELOPMENT_ANNOTATIONS, *INTENT_FILES]
     for path in runtime_paths:
@@ -162,6 +169,39 @@ def runtime_matches(frozen, current):
     return frozen.get("runtime_hash") in upgrades.get(current.get("runtime_hash"), ())
 
 
+NUMERIC_TEXT = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def comparable(value):
+    """Canonical value for sealed-reference checks: Decimal('50.00'), 50.0, 50 and "50.00" compare equal."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        if not NUMERIC_TEXT.fullmatch(value.strip()):
+            return value
+        try:
+            value = Decimal(value.strip())
+        except InvalidOperation:
+            return value
+    if isinstance(value, (int, float, Decimal)):
+        number = Decimal(repr(value)) if isinstance(value, float) else Decimal(value)
+        if not number.is_finite():
+            return str(value)
+        if number == number.to_integral_value():
+            return str(int(number))
+        # 12 significant digits absorb float/NUMERIC representation noise without masking real changes.
+        return format(float(number), ".12g")
+    if isinstance(value, dict):
+        return {str(key): comparable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [comparable(item) for item in value]
+    return value
+
+
+def reference_rows(rows):
+    return [encode(comparable(list(row))) for row in rows]
+
+
 def database_snapshot(selected):
     """Capture data provenance and reference queries in the same read-only transaction."""
     with connect() as db:
@@ -183,8 +223,8 @@ def database_snapshot(selected):
                                     rows=cur.fetchall(), ordered=bool(parse_one(query, read="postgres").args.get("order"))))
             if frozen is not None:
                 for actual, expected in zip(outputs, frozen, strict=True):
-                    rows = list(map(encode, actual["rows"]))
-                    gold_rows = list(map(encode, expected["rows"]))
+                    rows = reference_rows(actual["rows"])
+                    gold_rows = reference_rows(expected["rows"])
                     matches = rows == gold_rows if expected["ordered"] else Counter(rows) == Counter(gold_rows)
                     if not matches or actual["columns"] != expected["columns"]:
                         raise ValueError("实验数据与封存的 Holdout 参考结果不一致。")

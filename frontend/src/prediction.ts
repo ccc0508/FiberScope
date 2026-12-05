@@ -26,7 +26,8 @@ export interface PredictionMetadata {
 export interface PaperResult {
   key: string;
   name: string;
-  value: number;
+  value: number | null;
+  available?: boolean;
   unit: string | null;
   unit_status: string;
   nested_r2: number;
@@ -36,6 +37,8 @@ export interface PaperResult {
   unreliable_inputs: string[];
   notes: string[];
   status: string;
+  reliability?: "low" | "normal";
+  reliability_hint?: string | null;
 }
 export interface FiberResult {
   key: string;
@@ -82,8 +85,8 @@ export function validatePredictionInput(mode: Mode, fields: Feature[], degree: I
 }
 
 /** A display threshold, not a claimed physical limit. Export retains the raw value. */
-export function predictionNumber(value: number, digits = 3): string {
-  if (!Number.isFinite(value)) return "数值不可用";
+export function predictionNumber(value: number | null | undefined, digits = 3): string {
+  if (value == null || !Number.isFinite(value)) return "数值不可用";
   const magnitude = Math.abs(value);
   if (magnitude >= 1e9 || (magnitude > 0 && magnitude < 10 ** -digits))
     return value.toExponential(3);
@@ -129,12 +132,18 @@ export function predictionCsv(result: PredictionResult): string {
   const prefix = [result.species_name, result.mode === "degree" ? "打浆度整链预测" : "实测纤维预测",
     result.model_version, JSON.stringify(result.input)];
   for (const row of result.paper) {
-    rows.push([...prefix, "纸张性能", row.name, row.value, row.unit ?? "单位未确认", row.status,
-      row.nested_r2, [...result.warnings, ...row.notes,
+    const csvValue = row.value != null && Number.isFinite(row.value) ? row.value : "";
+    const reliabilityHints =
+      row.reliability_hint && !row.notes.includes(row.reliability_hint)
+        ? [row.reliability_hint]
+        : [];
+    rows.push([...prefix, "纸张性能", row.name, csvValue, row.unit ?? "单位未确认", row.status,
+      row.nested_r2, [...result.warnings, ...reliabilityHints, ...row.notes,
         ...(row.unit_status === "tentative" ? ["单位暂定"] : [])].join(" ")]);
   }
   for (const row of result.fiber) {
-    rows.push([...prefix, "纤维指标", row.name, row.value, row.unit,
+    const csvValue = row.value != null && Number.isFinite(row.value) ? row.value : "";
+    rows.push([...prefix, "纤维指标", row.name, csvValue, row.unit,
       !row.in_range ? "外推参考" : row.model_reliable ? "单步可参考" : "仅供参考",
       row.cv_r2, result.warnings.join(" ")]);
   }

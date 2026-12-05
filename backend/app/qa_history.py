@@ -105,8 +105,7 @@ class HistoryStore:
         result_json = item.pop('result_json')
         item['result'] = json.loads(result_json) if result_json else None
         item['configuration'] = json.loads(item.pop('configuration_json'))
-        feedback = item.pop('feedback_json', None)
-        item['feedback'] = json.loads(feedback) if feedback else None
+        item['feedback'] = None
         return item
 
     def get(self, owner: str, record_id: str):
@@ -131,6 +130,7 @@ class HistoryStore:
         return {'data': [dict(row) for row in rows], 'pagination': {'page': page, 'page_size': page_size, 'total': total, 'total_pages': (total + page_size - 1) // page_size}}
 
     def feedback(self, owner: str, record_id: str, rating: str, tags: list[str], note: str):
+        """Legacy test helper retained for historical feedback compatibility; HTTP feedback API is retired."""
         with self.connection() as conn:
             row = conn.execute('SELECT status FROM questions WHERE id=? AND owner_id=?', (record_id, owner)).fetchone()
             if not row:

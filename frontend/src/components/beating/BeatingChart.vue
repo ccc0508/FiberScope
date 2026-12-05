@@ -262,7 +262,7 @@ function pointKey(event: KeyboardEvent, r: BeatingRow) {
   event.preventDefault();
   if (next)
     document
-      .querySelector<SVGGElement>(`[data-point="${next.canonical_code}"]`)
+      .querySelector<SVGGElement>(`[data-point="${CSS.escape(next.canonical_code)}"]`)
       ?.focus();
 }
 

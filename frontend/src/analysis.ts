@@ -40,6 +40,13 @@ export function axisDomain(values: number[]): [number, number] {
   return paddedRange(values, 0.12);
 }
 
+const MAX_NICE_TICKS = 200;
+
+function normalizeTick(v: number): number {
+  const rounded = Number(v.toPrecision(12));
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 /**
  * Round tick values (steps of 1, 2 or 5 × 10ⁿ) that cover [min, max], with roughly `count`
  * intervals. The first and last tick enclose every value in the range.
@@ -47,12 +54,25 @@ export function axisDomain(values: number[]): [number, number] {
 export function niceTicks(min: number, max: number, count = 5): number[] {
   if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
   if (min > max) [min, max] = [max, min];
+  const targetCount = Number.isFinite(count)
+    ? Math.max(1, Math.min(100, Math.round(count)))
+    : 5;
   if (min === max) {
     const pad = Math.abs(min) * 0.1 || 1;
     min -= pad;
     max += pad;
   }
-  const raw = (max - min) / Math.max(1, count);
+  const span = max - min;
+  if (!Number.isFinite(span)) return [min, 0, max];
+  const mag = Math.max(Math.abs(min), Math.abs(max));
+  const minSpan = Math.max(1e-300, mag * 1e-11);
+  if (span < minSpan) {
+    const mid = (min + max) / 2;
+    min = mid - minSpan / 2;
+    max = mid + minSpan / 2;
+  }
+  const raw = (max - min) / targetCount;
+  if (!Number.isFinite(raw) || raw <= 0) return [min, max];
   const power = 10 ** Math.floor(Math.log10(raw));
   const error = raw / power;
   const step =
@@ -63,11 +83,28 @@ export function niceTicks(min: number, max: number, count = 5): number[] {
         : error >= Math.SQRT2
           ? 2
           : 1) * power;
-  const start = Math.floor(min / step + 1e-9),
-    end = Math.ceil(max / step - 1e-9);
+  if (!Number.isFinite(step) || step <= 0) return [min, max];
+  const start = Math.floor(min / step + 1e-9);
+  let end = Math.ceil(max / step - 1e-9);
+  if (end <= start) end = start + 1;
+  if (
+    !Number.isFinite(start) ||
+    !Number.isFinite(end) ||
+    end - start > MAX_NICE_TICKS
+  ) {
+    const fallbackStep = (max - min) / targetCount;
+    if (!Number.isFinite(fallbackStep) || fallbackStep <= 0) return [min, max];
+    const out: number[] = [];
+    for (let i = 0; i <= targetCount; i++) {
+      out.push(normalizeTick(i === targetCount ? max : min + i * fallbackStep));
+    }
+    return out;
+  }
   const ticks: number[] = [];
-  for (let i = start; i <= end; i++) ticks.push(Number((i * step).toPrecision(12)));
-  return ticks.length > 1 ? ticks : [ticks[0]!, Number((ticks[0]! + step).toPrecision(12))];
+  for (let i = start; i <= end && ticks.length <= MAX_NICE_TICKS; i++) {
+    ticks.push(normalizeTick(i * step));
+  }
+  return ticks.length > 1 ? ticks : [ticks[0]!, normalizeTick(ticks[0]! + step)];
 }
 
 /** Nice axis ticks for a scatter: a small pad around the observations, then round ticks. */

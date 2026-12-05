@@ -176,11 +176,12 @@ onBeforeUnmount(() => { metadataController?.abort(); predictionController?.abort
           <template v-else>
             <div v-if="result.warnings.length" class="prediction-notice" role="status"><TriangleAlert :size="18" /><ul><li v-for="warning in result.warnings" :key="warning">{{ warning }}</li></ul></div>
             <div class="prediction-paper-grid">
-              <article v-for="item in result.paper" :key="item.key" class="card prediction-paper" :class="{ reference: item.reference_only }">
-                <div class="prediction-paper-title"><h3>{{ item.name }}</h3><span class="prediction-status" :class="{ usable: !item.reference_only }">{{ item.status }}</span></div>
+              <article v-for="item in result.paper" :key="item.key" class="card prediction-paper" :class="{ reference: item.reference_only || item.available === false }">
+                <div class="prediction-paper-title"><h3>{{ item.name }}</h3><span class="prediction-status" :class="{ usable: !item.reference_only && item.available !== false }">{{ item.status }}</span></div>
                 <p class="prediction-reading">{{ predictionNumber(item.value) }}<small>{{ item.unit ?? '单位未确认' }}{{ item.unit_status === 'tentative' ? '（暂定）' : '' }}</small></p>
-                <p v-if="Math.abs(item.value) >= 1e9" class="prediction-result-note prediction-outside">结果数量级很大，已用科学记数法显示；请核对输入和单位，外推结果不宜用于定量判断。</p>
+                <p v-if="item.value != null && Math.abs(item.value) >= 1e9" class="prediction-result-note prediction-outside">结果数量级很大，已用科学记数法显示；请核对输入和单位，外推结果不宜用于定量判断。</p>
                 <p class="prediction-score">实测纤维模型 R² <strong>{{ number(item.nested_r2, 2) }}</strong></p>
+                <p v-if="item.reliability_hint" class="prediction-result-note" :class="{ 'prediction-outside': item.reliability === 'low' }">{{ item.reliability_hint }}</p>
                 <p v-for="note in item.notes" :key="note" class="prediction-result-note">{{ note }}</p>
               </article>
             </div>

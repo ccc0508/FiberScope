@@ -1,5 +1,6 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from hashlib import sha256
 from json import dumps
 from pathlib import Path
@@ -768,3 +769,131 @@ def test_close_terminates_active_subprocess_tree(tmp_path):
         sleep(0.05)
     assert not pid_alive(parent_pid)
     assert not pid_alive(child_pid)
+
+
+def test_run_history_uses_one_connection_and_matches_details(monkeypatch, tmp_path):
+    queue = EvaluationQueue(LiteratureSettings(data_dir=tmp_path))
+    queue.initialize()
+    spec = dumps({"group": "literature", "category": "single"})
+    answer = dumps({"model": "deepseek-flash", "model_calls": [{"usage": {"total_tokens": 60}}]})
+    with queue.db() as db:
+        db.executemany("""INSERT INTO batches(id,created_at,parent,manifest,suite) VALUES(?,?,?,?,?)""", [
+            ("origin", "2026-01-01", None, dumps({"commit": "answer"}), "regression"),
+            ("rescore", "2026-01-02", "origin", dumps({"commit": "grade", "cases_hash": "h"}), "regression"),
+            ("rerun", "2026-01-03", "origin", dumps({"commit": "fresh"}), "regression"),
+            ("empty", "2026-01-04", None, dumps({}), "regression"),
+            ("sealed", "2026-01-05", None, dumps({}), "holdout"),
+        ])
+        db.executemany("""INSERT INTO evaluations(batch,id,position,spec,status,run_id,answer,grade,deepseek_tokens,
+            deepseek_usage_incomplete) VALUES(?,?,?,?,?,?,?,?,?,?)""", [
+            ("origin", "B", 1, spec, "scored", "run-b", answer, dumps({"score": 70}), 60, 0),
+            ("origin", "A", 0, spec, "answer_failed", "run-a", None, None, 0, 0),
+            ("rescore", "B", 0, spec, "scored", "run-b", answer, dumps({"score": 80}), 0, 0),
+            ("rerun", "B", 0, spec, "queued", "run-new", None, None, 0, 0),
+        ])
+        db.execute("INSERT INTO calibrations(batch,id,timestamp,score,reason) VALUES('origin','B','t',75,'r')")
+    expected = [queue.detail(key, include_metrics=False) for key in ("empty", "rerun", "rescore", "origin")]
+
+    connections = []
+    original_connect = sqlite3.connect
+    monkeypatch.setattr("app.evaluation.sqlite3.connect", lambda *a, **k: connections.append(a) or original_connect(*a, **k))
+    history = queue.history("regression")
+    assert len(connections) == 1
+    assert history == expected
+    by_id = {run["id"]: run for run in history}
+    assert by_id["rescore"]["manifest"] == {"commit": "answer", "cases_hash": "h"}
+    assert by_id["rerun"]["manifest"]["commit"] == "fresh"
+    assert by_id["origin"]["deepseek_usage"] == {"total_tokens": 60, "incomplete": True}
+    assert by_id["empty"]["deepseek_usage"] == {"total_tokens": 0, "incomplete": False} and by_id["empty"]["cases"] == []
+    assert [case["id"] for case in by_id["origin"]["cases"]] == ["A", "B"]
+    assert by_id["origin"]["cases"][1]["calibrated_score"] == 75
+    assert all(run["telemetry"] is None for run in history)
+    assert [run["id"] for run in queue.history("holdout")] == ["sealed"]
+    assert queue.history("holdout", limit=0) == []
+
+
+def test_runtime_manifest_covers_grading_scripts_and_review_switches(monkeypatch, tmp_path):
+    from app import evaluation_catalog
+
+    (tmp_path / "chroma").mkdir()
+    hashed = []
+    original = Path.read_bytes
+
+    def spy(path):
+        hashed.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", spy)
+    for key in ("RAG_EVIDENCE_REVIEW_ENABLED", "RAG_CORRECTIVE_REVIEW_ENABLED", "RAG_ANSWER_GUIDANCE_ENABLED"):
+        monkeypatch.setenv(key, "true")
+    monkeypatch.setenv("RAG_QUERY_REWRITE_MODE", "hyde")
+    config = SimpleNamespace(library_root=tmp_path, agent_architecture="single", timeout_seconds=370)
+    manifest = evaluation_catalog.runtime_manifest(config)
+    relative = {path.relative_to(evaluation_catalog.ROOT).as_posix() for path in hashed
+                if path.is_relative_to(evaluation_catalog.ROOT)}
+    assert {"backend/app/experiment_semantics.json", "scripts/judge_qa_jev.py", "scripts/evaluation_groups.py",
+            "scripts/report_regression_baseline_20261106.py"} <= relative
+    assert manifest["configuration"]["RAG_QUERY_REWRITE_MODE"] == "hyde"
+    assert all(manifest["configuration"][key] == "true" for key in
+               ("RAG_EVIDENCE_REVIEW_ENABLED", "RAG_CORRECTIVE_REVIEW_ENABLED", "RAG_ANSWER_GUIDANCE_ENABLED"))
+
+
+class _FakeCursor:
+    def __init__(self, columns, rows):
+        self.description = [SimpleNamespace(name=name) for name in columns]
+        self.rows = rows
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class _FakeDatabase:
+    def __init__(self, results):
+        self.results = results
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def execute(self, query):
+        if isinstance(query, str) and query in self.results:
+            return _FakeCursor(*self.results[query])
+        return _FakeCursor(["x"], [])
+
+
+@pytest.mark.parametrize("actual,frozen,ok", [
+    ([("P1", Decimal("50.00"), 3)], [["P1", 50.0, 3.0]], True),
+    ([("P1", 2, Decimal("0.10"))], [["P1", 2.0, 0.1]], True),
+    ([("P1", Decimal("50.00"), 3)], [["P1", "50.00", 3]], True),
+    ([("P1", Decimal("50.01"), 3)], [["P1", 50.0, 3]], False),
+    ([("P1", Decimal("50.00"), 3)], [["P2", 50.0, 3]], False),
+])
+def test_holdout_sql_references_compare_numbers_by_value(monkeypatch, actual, frozen, ok):
+    from app import evaluation_catalog
+
+    query = "SELECT sample, value, n FROM fiber.v ORDER BY sample"
+    monkeypatch.setattr(evaluation_catalog, "ALLOWED", set())
+    monkeypatch.setattr(evaluation_catalog, "validate_sql", lambda statement: (statement, None))
+    monkeypatch.setattr(evaluation_catalog, "connect",
+                        lambda: _FakeDatabase({query: (["sample", "value", "n"], actual)}))
+    case = dict(id="FSHO-S01", holdout={}, reference=dict(sql_references=[
+        dict(sql=query, columns=["sample", "value", "n"], rows=frozen, ordered=True)]))
+    if ok:
+        snapshot = evaluation_catalog.database_snapshot([case])
+        assert snapshot["references"]["FSHO-S01"][0]["columns"] == ["sample", "value", "n"]
+    else:
+        with pytest.raises(ValueError, match="Holdout"):
+            evaluation_catalog.database_snapshot([case])
+
+
+def test_reference_value_normalization_treats_equal_numbers_as_equal():
+    from app.evaluation_catalog import comparable
+
+    assert comparable(Decimal("50.00")) == comparable(50.0) == comparable(50) == comparable("50.00") == "50"
+    assert comparable(0.30000000000000004) == comparable(Decimal("0.3"))
+    assert comparable(True) is True and comparable(None) is None
+    assert comparable("P-001") == "P-001" and comparable("001") == comparable(1)
+    assert comparable(Decimal("50.5")) != comparable(50)
+    assert comparable([Decimal("1.0"), {"k": 2.0}]) == ["1", {"k": "2"}]

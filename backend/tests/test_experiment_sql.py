@@ -289,3 +289,140 @@ def test_execute_streams_rows_and_stops_immediately_on_char_budget(tmp_path, mon
     assert res_rows['result']['truncated'] is True
     assert res_rows['result']['row_count'] == 100
     assert db_rows.cur.fetch_calls == 101
+
+
+
+class _Cursor:
+    def __init__(self, rows, names):
+        from types import SimpleNamespace
+        self._rows = list(rows)
+        self.description = [SimpleNamespace(name=n) for n in names]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def execute(self, sql):
+        pass
+
+    def fetchone(self):
+        return self._rows.pop(0) if self._rows else None
+
+
+class _DB:
+    def __init__(self, rows=(), names=('value',)):
+        self.cur = _Cursor(rows, names)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def execute(self, sql, *args):
+        from types import SimpleNamespace
+        if sql.startswith('EXPLAIN'):
+            return SimpleNamespace(fetchone=lambda: ([{'Plan': {'Node Type': 'Seq Scan', 'Total Cost': 10, 'Plan Rows': 100}}],))
+        return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+    def cursor(self, *args, **kwargs):
+        return self.cur
+
+
+QUERY = dict(tool='query_experiment_data', sql='SELECT canonical_code, tensile_index FROM v_fiber_paper_analysis', reason='test')
+
+
+def test_connection_failure_is_not_reported_as_validation(tmp_path, monkeypatch):
+    import psycopg
+
+    def broken():
+        raise psycopg.OperationalError('connection refused password=secret')
+    monkeypatch.setattr('app.experiment_sql.connect', broken)
+    result = execute(QUERY, 'conn', ToolTraceStore(tmp_path / 't.db'))
+    assert result['failure_stage'] == 'connection'
+    assert result['error_code'] == 'database_query_failed'
+    assert 'secret' not in str(result)
+
+
+def test_connection_settings_value_error_is_not_invalid_query(tmp_path, monkeypatch):
+    def misconfigured():
+        raise ValueError('pgpassword field required')
+    monkeypatch.setattr('app.experiment_sql.connect', misconfigured)
+    result = execute(QUERY, 'cfg', ToolTraceStore(tmp_path / 't.db'))
+    assert result['failure_stage'] == 'connection'
+    assert result['error_code'] != 'invalid_query'
+    assert 'pgpassword' not in str(result)
+
+
+def test_describe_catalog_failure_has_describe_stage(tmp_path, monkeypatch):
+    import psycopg
+    monkeypatch.setattr('app.experiment_sql.connect', lambda: _DB())
+
+    def failing_describe(db, views):
+        raise psycopg.errors.UndefinedTable('relation missing')
+    monkeypatch.setattr('app.experiment_directory.describe', failing_describe)
+    request = dict(tool='describe_experiment_data', reason='test', views=['fiber.v_sample_overview'])
+    result = execute(request, 'desc', ToolTraceStore(tmp_path / 't.db'))
+    assert result['failure_stage'] == 'describe'
+    assert result['error_code'] == 'database_query_failed'
+
+
+def test_describe_unknown_view_rejected_before_connection(tmp_path, monkeypatch):
+    monkeypatch.setattr('app.experiment_sql.connect', lambda: pytest.fail('must validate before connecting'))
+    request = dict(tool='describe_experiment_data', reason='test', views=['fiber.not_a_view'])
+    result = execute(request, 'desc', ToolTraceStore(tmp_path / 't.db'))
+    assert result['error_code'] == 'invalid_query' and result['failure_stage'] == 'validation'
+
+
+def test_describe_non_finite_values_are_nulled(tmp_path, monkeypatch):
+    monkeypatch.setattr('app.experiment_sql.connect', lambda: _DB())
+    monkeypatch.setattr('app.experiment_directory.describe', lambda db, views: {'stats': [1.5, float('nan')]})
+    request = dict(tool='describe_experiment_data', reason='test', views=['fiber.v_sample_overview'])
+    result = execute(request, 'desc', ToolTraceStore(tmp_path / 't.db'))
+    assert result['status'] == 'completed'
+    assert result['result']['stats'] == [1.5, None]
+    assert result['result']['non_finite_count'] == 1
+
+
+def test_non_finite_floats_are_nulled_and_annotated(tmp_path, monkeypatch):
+    from decimal import Decimal
+    monkeypatch.setattr('app.experiment_result_metadata.describe_outputs', lambda *args, **kwargs: [])
+    db = _DB([('a', float('nan')), ('b', float('inf')), ('c', 1.25), ('d', Decimal('-Infinity')), ('e', [1.0, float('-inf')])],
+             ('canonical_code', 'tensile_index'))
+    monkeypatch.setattr('app.experiment_sql.connect', lambda: db)
+    store = ToolTraceStore(tmp_path / 't.db')
+    result = execute(QUERY, 'nan', store)
+    assert result['status'] == 'completed'
+    payload = result['result']
+    assert [row[1] for row in payload['rows']] == [None, None, 1.25, None, [1.0, None]]
+    assert payload['non_finite_count'] == 4
+    assert [(v['row'], v['column'], v['value']) for v in payload['non_finite_values']] == [
+        (0, 'tensile_index', 'NaN'), (1, 'tensile_index', 'Infinity'),
+        (3, 'tensile_index', '-Infinity'), (4, 'tensile_index', '-Infinity')]
+    assert payload['non_finite_values'][3]['element_path'] == [1]
+    assert 'non_finite_notice' in payload
+    # Replaced values are not SQL NULLs.
+    assert 'null_notice' not in payload
+    # Persisted record must stay valid JSON (allow_nan=False).
+    assert store.read('nan')[0]['status'] == 'completed'
+
+
+def test_sql_null_notice_still_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr('app.experiment_result_metadata.describe_outputs', lambda *args, **kwargs: [])
+    monkeypatch.setattr('app.experiment_sql.connect', lambda: _DB([('a', None)], ('canonical_code', 'tensile_index')))
+    result = execute(QUERY, 'null', ToolTraceStore(tmp_path / 't.db'))
+    assert 'null_notice' in result['result'] and 'non_finite_values' not in result['result']
+
+
+def test_post_query_value_error_is_not_invalid_query(tmp_path, monkeypatch):
+    class BadCursor(_Cursor):
+        def fetchone(self):
+            raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte')
+    db = _DB()
+    db.cur = BadCursor([], ('value',))
+    monkeypatch.setattr('app.experiment_sql.connect', lambda: db)
+    result = execute(QUERY, 'decode', ToolTraceStore(tmp_path / 't.db'))
+    assert result['error_code'] == 'result_processing_failed'
+    assert result['failure_stage'] == 'execute'

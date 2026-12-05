@@ -1,58 +1,115 @@
 # 植物纤维平台 API v1
 
-采用 FastAPI + PostgreSQL、Vue 3 + TypeScript，图表使用SVG。浏览器仅访问 `/api/v1`。
-实验数据提供只读展示和探索，另有独立文献问答；模型预测、实验数据Agent、用户管理与数据编辑尚未实现。
+采用 FastAPI + PostgreSQL、Vue 3 + TypeScript，图表使用 SVG。浏览器仅访问 `/api/v1`。
+平台已实现只读实验数据探索、默认单 Agent 科研问答（支持文献与实验数据联合只读问答）、文献数据提取与审核、性能预测（纯系数推理，不写数据库）以及私有评测工作台；普通用户登录管理与实验数据编辑尚未实现。
 
-## 接口
+## 现役接口总览
 
-以下10个实验数据接口保持原有契约。文献模块有7个文献及问答记录接口，另有9个提取与审核接口；请求、响应和超时规则见[文献问答接口说明](LITERATURE_QA.md)、[问答记录说明](QA_HISTORY.md)及[提取与审核说明](LITERATURE_EXTRACTION.md)。
+全站现役 OpenAPI 共 **38 个操作**（36 个路径模板），分为 5 组：10 个实验数据只读接口、8 个文献与科研问答接口、9 个文献提取与审核接口、3 个性能预测接口和 8 个私有评测工作台接口。
 
-| GET 路径 | 数据视图 | 基线 | 筛选参数 |
-|---|---|---:|---|
-| /health | 实际探测数据库连接 | — | 无 |
-| /metadata | 指标、单位状态、字段清单、枚举、实时数量与数据块 | — | 无 |
-| /samples | v_sample_overview | 61 | sample_type、q、canonical_code |
-| /beating | v_beating_analysis | 52 | material_code、min_revolutions、max_revolutions |
-| /blends | v_blend_analysis | 11 | 无 |
-| /fiber-paper | v_fiber_paper_analysis | 61 | sample_type、canonical_code |
-| /recycled/cycles | v_recycled_cycle_summary | 47 | block_code、cycle_no |
-| /recycled/details | v_recycled_cycle_detail | 131 | block_code、cycle_no |
-| /quality | v_recycled_data_quality | 4 | block_code |
-| /lineage | v_data_lineage | 257 | canonical_code、usage_type、file_name |
+### 1. 实验数据只读接口（10 个）
 
-列表统一使用 `page`（默认1）、`page_size`（默认50，最多500）。越界页返回空数组且保留正确total。
-多选数据块使用重复参数，如 `?block_code=G01&block_code=G11`。样本类型为softwood/hardwood/blend，原料为SW/HW。
-`q`对样本编码和名称做不区分大小写的字面子串搜索；百分号、下划线不作为通配符。
-不支持的筛选、任意排序字段、无效枚举及超限参数返回422。排序固定为catalog中定义的稳定多字段顺序。
+| 方法 | 路径 | 数据视图 / 用途 | 基线 | 筛选参数 |
+|---|---|---|---:|---|
+| GET | `/api/v1/health` | 实际探测数据库连接 | — | 无 |
+| GET | `/api/v1/metadata` | 指标、单位状态、字段清单、枚举、实时数量与数据块 | — | 无 |
+| GET | `/api/v1/samples` | `v_sample_overview` | 61 | `sample_type`、`q`、`canonical_code` |
+| GET | `/api/v1/beating` | `v_beating_analysis` | 52 | `material_code`、`min_revolutions`、`max_revolutions` |
+| GET | `/api/v1/blends` | `v_blend_analysis` | 11 | 无 |
+| GET | `/api/v1/fiber-paper` | `v_fiber_paper_analysis` | 61 | `sample_type`、`canonical_code` |
+| GET | `/api/v1/recycled/cycles` | `v_recycled_cycle_summary` | 47 | `block_code`、`cycle_no` |
+| GET | `/api/v1/recycled/details` | `v_recycled_cycle_detail` | 131 | `block_code`、`cycle_no` |
+| GET | `/api/v1/quality` | `v_recycled_data_quality` | 4 | `block_code` |
+| GET | `/api/v1/lineage` | `v_data_lineage` | 257 | `canonical_code`、`usage_type`、`file_name` |
+
+列表统一使用 `page`（默认 1，最大 100000）、`page_size`（默认 50，最多 500）。越界页返回空数组且保留正确 `total`。
+多选数据块使用重复参数，如 `?block_code=G01&block_code=G11`。样本类型为 `softwood`/`hardwood`/`blend`，原料为 `SW`/`HW`。
+`q` 对样本编码和名称做不区分大小写的字面子串搜索；百分号、下划线不作为通配符。
+不支持的筛选、任意排序字段、无效枚举及超限参数返回 422。排序固定为 `catalog` 中定义的稳定多字段顺序。
 
 ```json
 {"data":[],"pagination":{"page":1,"page_size":50,"total":0,"total_pages":0},"meta":{"view":"fiber.v_sample_overview","indicators":[],"notes":[]}}
 ```
 
-返回记录保留对应视图的全部字段，具体清单见 `/metadata` 的 `views.*.columns`。
-字段名为snake_case；对外样本标识使用canonical_code，实验内标签使用display_code。
-NUMERIC序列化为JSON数值，不预先舍入；浏览器浮点数不能承担任意精度计算，精确存储以PostgreSQL为准。
-NULL返回null；百分比为0—100。时间为含时区的ISO 8601。前端仅在显示层控制小数位。
+返回记录保留对应视图的全部字段，具体清单见 `/api/v1/metadata` 的 `views.*.columns`。
+字段名为 `snake_case`；对外样本标识使用 `canonical_code`，实验内标签使用 `display_code`。
+`NUMERIC` 序列化为 JSON 数值，不预先舍入；浏览器浮点数不能承担任意精度计算，精确存储以 PostgreSQL 为准。
+`NULL` 返回 `null`；百分比为 0—100。时间为含时区的 ISO 8601。前端仅在显示层控制小数位。
+
+### 2. 文献与科研问答接口（8 个）
+
+详细请求、响应、会话与超时契约见[文献问答接入说明](LITERATURE_QA.md)及[问答记录说明](QA_HISTORY.md)。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/v1/literature/documents` | 返回 `enabled`、已完成导入的文献列表、说明及 `supports_general_questions`；不返回磁盘路径或密钥 |
+| GET | `/api/v1/literature/documents/{document_id}/pdf` | 读取允许目录内的文献原 PDF，支持浏览器 `#page=N` 跳页 |
+| GET | `/api/v1/literature/images/{checksum}` | 读取历史缓存中校验通过的引用原图 PNG |
+| POST | `/api/v1/literature/ask` | 提交科研问题（`question`、`request_id`）；首次接收返回 202 处理中记录，已完成幂等重放返回 200 |
+| GET | `/api/v1/literature/history` | 公开问答历史列表，支持 `page`、`page_size` 与字面子串搜索 `q`，按时间倒序+ID 倒序 |
+| GET | `/api/v1/literature/history/export` | 流式导出全部公开问答记录的 JSONL（`application/x-ndjson`） |
+| GET | `/api/v1/literature/history/{record_id}` | 公开读取记录状态、结果、证据、配置及遗留历史评价（不含 `can_feedback`） |
+| GET | `/api/v1/literature/history/{record_id}/citations/{reference}/location` | 查询指定问答记录中引用编号 `[reference]` 对应的文献页码范围与原文高亮区域坐标 |
+
+### 3. 文献提取与审核接口（9 个）
+
+详细参数、提取流程与审核版本规则见[提取与审核说明](LITERATURE_EXTRACTION.md)。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/v1/literature/extractions` | 提交 PDF 原始字节（`Content-Type: application/pdf`）启动整篇自动或指定表格提取；首次 202，已完成幂等重放 200 |
+| GET | `/api/v1/literature/extractions` | 公开任务摘要列表，按时间、ID 倒序，支持 `page`、`page_size` 与字面搜索 `q` |
+| GET | `/api/v1/literature/extractions/{record_id}` | 公开读取任务状态、处理进度、来源、完整证据/结果快照与审核汇总（`can_review=true`） |
+| GET | `/api/v1/literature/extractions/{record_id}/pdf` | 公开读取该任务对应的原文 PDF |
+| GET | `/api/v1/literature/extractions/{record_id}/export` | 公开导出该任务的单行 JSONL 快照 |
+| GET | `/api/v1/literature/extractions/{record_id}/page` | 公开获取受限工作进程渲染的原文页 PNG（支持 `?page=N`） |
+| POST | `/api/v1/literature/extractions/{task_id}/reviews/{record_id}` | 公开保存候选数据的新审核版本（校验 Origin 与 `expected_revision` 乐观锁） |
+| GET | `/api/v1/literature/extractions/{task_id}/reviews/{record_id}/events` | 公开查看候选数据各审核版本的修改前后内容、决定与时间（按版本倒序） |
+| GET | `/api/v1/literature/extractions/{task_id}/confirmed` | 公开导出该任务当前已确认记录（`format=jsonl` 或 `format=csv`） |
+
+### 4. 性能预测接口（3 个）
+
+纯系数推理，直接读取 `deploy/` 交付系数，不访问实验数据库；科学口径见[性能预测说明](PREDICTION.md)。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/v1/prediction/metadata` | 返回模型版本指纹、适用树种、训练范围、必填特征、示例输入与限制说明 |
+| POST | `/api/v1/prediction/fiber` | 基于实测纤维指标直接预测 9 项纸张性能 |
+| POST | `/api/v1/prediction/degree` | 基于打浆度（°SR）整链预测 12 项中间纤维与 9 项纸张性能 |
+
+### 5. 评测工作台接口（8 个，私有）
+
+需在服务端启用文献 Agent 且配置 `FIBERSCOPE_EVALUATION_TOKEN`，请求携带 `Authorization: Bearer <token>`（未启用或未配置令牌返回 404，令牌错误返回 401）；详情见[评测工作台说明](evaluation-dashboard.md)。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/v1/evaluation/cases` | 获取评测题库、题组、可用题集（`regression`/`holdout`）与当前运行时指纹 |
+| GET | `/api/v1/evaluation/runs` | 列出指定题集最近评测批次摘要（`suite=regression|holdout`，最多 100 批） |
+| POST | `/api/v1/evaluation/runs` | 创建并入队新评测批次（`suite`、`run_mode=full|first_round`、`ids`），返回 202 与批次 ID |
+| GET | `/api/v1/evaluation/runs/{batch}` | 获取评测批次详情、逐题摘要、DeepSeek Token 用量与遥测统计 |
+| GET | `/api/v1/evaluation/runs/{batch}/cases/{key}` | 获取单题作答轨迹、评分明细、人工校准记录与遥测数据 |
+| POST | `/api/v1/evaluation/runs/{batch}/retry` | 从父批次创建补跑批次（仅重试可重试失败/中断题），返回 202 |
+| POST | `/api/v1/evaluation/runs/{batch}/rescore` | 复用父批次已完成终稿仅重跑评分（`ids`），返回 202 |
+| POST | `/api/v1/evaluation/runs/{batch}/cases/{key}/calibration` | 为已评分题目追加人工校准分数与说明 |
 
 ## 指标与科学口径
 
-`metadata.indicators`提供key、name、unit、group、scope、unit_status。
-核心数据使用12项fiber与9项paper指标；再生纸浆使用12项fiber、10档distribution和3项strength指标。
-透气度unit_status=tentative，单位暂定μm/(Pa·s)；耐折度unit_status=unconfirmed、unit=null。
-14个数据块保持处理条件未知；4条质量记录对应Excel行5、6、13、60，保留原值。
-复配端点zk010/zk100复用HW_R08000/SW_R14000。强度和指数分开，不做因果、评分或预测结论。
+`metadata.indicators` 提供 `key`、`name`、`unit`、`group`、`scope`、`unit_status`。
+核心数据使用 12 项 `fiber` 与 9 项 `paper` 指标；再生纸浆使用 12 项 `fiber`、10 档 `distribution` 和 3 项 `strength` 指标。
+透气度 `unit_status=tentative`，单位暂定 `μm/(Pa·s)`；耐折度 `unit_status=unconfirmed`、`unit=null`。
+14 个数据块保持处理条件未知；4 条质量记录对应 Excel 行 5、6、13、60，保留原值。
+复配端点 `zk010`/`zk100` 复用 `HW_R08000`/`SW_R14000`。强度和指数分开，不做因果、评分或预测结论。
 
 ## 错误与连接
 
-错误格式为 `{"error":{"code":"INVALID_QUERY","message":"...","request_id":"..."}}`。
-422=INVALID_QUERY，503=DATABASE_UNAVAILABLE，500=INTERNAL_ERROR，其余HTTP错误=HTTP_ERROR。
-响应头X-Request-ID与错误编号一致。错误不返回数据库连接信息、密码或SQL。
-应用账号仅接受fiber_app或fiber_reader；所有查询强制只读、参数化并设置超时。
-接口当前无用户登录；问答历史与文献提取记录公开可读，文献审核对所有访问者开放，问答评价写入仍按浏览器Cookie检查原提交者。部署时仅限可信网络或在反向代理增加访问控制。
+错误格式为 `{"error":{"code":"INVALID_QUERY","message":"...","request_id":"..."}}`（参数校验错误可附带 `details` 字段）。
+422=`INVALID_QUERY`，503（PostgreSQL 数据库不可用）=`DATABASE_UNAVAILABLE`，500=`INTERNAL_ERROR`，其余应用层 HTTP 错误（401/403/404/409/413/415/429/503/504 等）=`HTTP_ERROR`。
+响应头 `X-Request-ID` 与错误编号一致。错误不返回数据库连接信息、密码或 SQL。
+应用账号仅接受 `fiber_app` 或 `fiber_reader`；所有实验数据查询强制只读、参数化并设置超时。
+接口当前无普通用户登录体系；实验数据、性能预测、问答历史、引用定位与文献提取记录公开可读，文献审核对所有访问者开放；私有评测工作台通过 `Authorization: Bearer` 令牌鉴权。部署时仅限可信网络或在反向代理增加访问控制。
 
-## 问答历史接口变更（2026-10-05）
+## 已下线接口与变更说明
 
-文献模块共7个接口，增加公开历史列表、记录详情、用户评价和全量JSONL导出。
-POST `/literature/ask`改为202记录响应，前端以记录ID轮询，模型超时/失败保存在记录中。
-Cookie会话归属检查用于问答评价及提交幂等；文献审核不限制提交者归属，仍检查Origin、结果状态、原文证据及审核版本，不修改实验查询账号与权限。
-完整请求、状态、幂等重放及导出契约见[QA_HISTORY.md](QA_HISTORY.md)。
+- **问答评价接口已下线**：原 `POST /api/v1/literature/history/{record_id}/feedback` 接口与详情响应中的 `can_feedback` 字段均已移除，请求 `/feedback` 路径返回 404。早期写入 `qa_history.sqlite3` 的历史 `feedback` 记录仍在详情与 JSONL 导出中保持只读兼容；新提交记录的 `feedback` 恒为 `null`。
+- **会话 Cookie 边界**：`fiber_qa_session` 与 `fiber_extraction_session` Cookie 仅用于 `POST /ask` 与 `POST /extractions` 的 `request_id` 幂等去重，不构成账号或读写隔离；公开写入接口（提问、上传提取、文献审核）均校验 `Origin`/浏览器站点信息，文献审核同时校验结果状态、原文证据及 `expected_revision` 乐观锁。
+- **异步提问与超时**：`POST /api/v1/literature/ask` 首次接收返回 202 处理中记录，前端以记录 ID 轮询，模型超时/失败保存在记录中；默认引擎为单 Agent（`LITERATURE_ENGINE=agent`、`LITERATURE_AGENT_ARCHITECTURE=single`），默认总超时 `LITERATURE_TIMEOUT_SECONDS=370`（允许范围 5—600 秒）。完整契约见[QA_HISTORY.md](QA_HISTORY.md)。

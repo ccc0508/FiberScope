@@ -53,3 +53,25 @@ def test_invalid_http_body_still_traced_without_sensitive_headers(configured,mon
         assert response.status_code==422
     assert nodes[-1].values['metadata']['http_status']==422
     assert 'secret' not in str([n.values for n in nodes])
+
+
+def test_cors_preflight_is_not_traced(monkeypatch):
+    nodes=[]; client=Node(nodes); looked_up=[]
+    monkeypatch.setattr(qa_tracing,'telemetry',lambda:SimpleNamespace(client=client))
+    monkeypatch.setattr(qa_tracing,'history_context',lambda path:looked_up.append(path))
+    from starlette.middleware.cors import CORSMiddleware
+    app=FastAPI()
+    app.add_middleware(CORSMiddleware,allow_origins=['http://allowed.example'],allow_methods=['GET','POST'],
+        allow_headers=['Content-Type'])
+    app.add_middleware(qa_tracing.QATraceMiddleware)
+
+    @app.post('/api/v1/literature/ask')
+    def ask():return {}
+
+    with TestClient(app) as http:
+        response=http.options('/api/v1/literature/ask',headers={'Origin':'http://allowed.example',
+            'Access-Control-Request-Method':'POST','Access-Control-Request-Headers':'Content-Type'})
+        assert response.status_code==200
+        assert nodes==[client] and looked_up==[]
+        http.post('/api/v1/literature/ask',json={})
+    assert [n.values.get('name') for n in nodes[1:]]==['HTTP POST /api/v1/literature/ask']

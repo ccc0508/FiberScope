@@ -13,10 +13,10 @@ import {
 } from "lucide-vue-next";
 import {
   get,
+  getAllPages,
   number,
   typeKeys,
   typeNames,
-  type ListResult,
   type Metadata,
   type SampleType,
 } from "../api";
@@ -332,16 +332,6 @@ watch(whyInner, (el) => {
 
 /* ---------------------------------------------------------------- loading */
 let controller: AbortController | undefined;
-async function all<T>(path: string, signal: AbortSignal) {
-  const first = await get<ListResult<T>>(path, { page_size: 500 }, signal);
-  const data = [...first.data];
-  for (let p = 2; p <= first.pagination.total_pages; p++)
-    data.push(
-      ...(await get<ListResult<T>>(path, { page_size: 500, page: p }, signal))
-        .data,
-    );
-  return data;
-}
 async function load() {
   controller?.abort();
   const current = new AbortController();
@@ -352,8 +342,8 @@ async function load() {
   try {
     const [m, u, o] = await Promise.all([
       get<Metadata>("metadata", {}, current.signal),
-      all<SourceUsage>("lineage", current.signal),
-      all<SourceObservation>("recycled/details", current.signal),
+      getAllPages<SourceUsage>("lineage", {}, current.signal),
+      getAllPages<SourceObservation>("recycled/details", {}, current.signal),
     ]);
     if (current.signal.aborted) return;
     metadata.value = m;

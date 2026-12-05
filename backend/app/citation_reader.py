@@ -1,7 +1,40 @@
 """Resolve saved citations to normalized PDF page regions."""
 
+from collections import OrderedDict
 from hashlib import sha256
 import json
+import threading
+
+_STRUCTURE_CACHE_SIZE = 4
+_structure_cache: OrderedDict = OrderedDict()
+_structure_lock = threading.Lock()
+
+
+def _structure_mapping(library):
+    """Return structure.json's mapping, reusing the parse while the file is unchanged."""
+    path = library / 'structure.json'
+    st = path.stat()
+    root = str(library)
+    key = (root, st.st_mtime_ns, st.st_size)
+    with _structure_lock:
+        if key in _structure_cache:
+            _structure_cache.move_to_end(key)
+            return _structure_cache[key]
+    mapping = json.loads(path.read_text(encoding='utf-8'))['mapping']
+    with _structure_lock:
+        # A rewritten file supersedes older parses of the same library.
+        for stale in [k for k in _structure_cache if k[0] == root and k != key]:
+            del _structure_cache[stale]
+        _structure_cache[key] = mapping
+        _structure_cache.move_to_end(key)
+        while len(_structure_cache) > _STRUCTURE_CACHE_SIZE:
+            _structure_cache.popitem(last=False)
+    return mapping
+
+
+def clear_structure_cache():
+    with _structure_lock:
+        _structure_cache.clear()
 
 
 def _region(page, bbox, first, last):
@@ -58,7 +91,7 @@ def _matching_regions(entry, text, part):
 
 def _text_regions(connection, library, citation):
     try:
-        mapping = json.loads((library / 'structure.json').read_text(encoding='utf-8'))['mapping']
+        mapping = _structure_mapping(library)
     except (OSError, ValueError, KeyError, TypeError):
         return
     if not isinstance(mapping, dict):

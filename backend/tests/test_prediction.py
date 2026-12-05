@@ -164,3 +164,65 @@ def test_missing_model_files_produce_service_error(client, monkeypatch):
     response = client.get('/api/v1/prediction/metadata')
     assert response.status_code == 503
     assert 'private/path' not in response.text
+
+
+def test_unused_optional_features_do_not_trigger_extrapolation_warning(client):
+    engine = get_engine()
+    assert 'fines_area_pct' not in engine.required_features('softwood')
+    values = example()
+    low, high = engine.paper['softwood']['feature_ranges']['细小纤维面积比']
+    values['fines_area_pct'] = min(100, high * 10)
+    assert values['fines_area_pct'] > high
+    data = client.post('/api/v1/prediction/fiber', json={'species': 'softwood', 'features': values}).json()
+    assert not any('训练范围' in warning for warning in data['warnings'])
+    baseline = client.post('/api/v1/prediction/fiber', json={'species': 'softwood', 'features': example()}).json()
+    assert [(i['in_range'], i['status']) for i in data['paper']] == [(i['in_range'], i['status']) for i in baseline['paper']]
+    # A consumed feature outside its range is still reported.
+    values['fiber_length_arithmetic_mm'] = 2
+    data = client.post('/api/v1/prediction/fiber', json={'species': 'softwood', 'features': values}).json()
+    warning = next(w for w in data['warnings'] if '训练范围' in w)
+    assert '面积' not in warning
+
+
+def test_log10_overflow_marks_only_that_target_unavailable(client):
+    values = example()
+    # 透气度 is a log10 target: 10 ** (3.63 * 100 - ...) overflows while linear targets stay finite.
+    values['fiber_length_arithmetic_mm'] = 100
+    response = client.post('/api/v1/prediction/fiber', json={'species': 'softwood', 'features': values})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    results = {item['name']: item for item in data['paper']}
+    broken = results['透气度']
+    assert broken['value'] is None and broken['available'] is False
+    assert broken['status'] == '不可用' and broken['reference_only']
+    assert any('不可用' in note for note in broken['notes'])
+    assert any('透气度' in warning and '不可用' in warning for warning in data['warnings'])
+    others = [item for name, item in results.items() if name != '透气度']
+    assert len(others) == 8
+    assert all(item['available'] and isinstance(item['value'], float) for item in others)
+
+
+def test_all_targets_unavailable_still_reports_validation_error():
+    import copy
+    engine = copy.deepcopy(get_engine())
+    engine.paper['softwood']['targets'] = {'透气度': engine.paper['softwood']['targets']['透气度']}
+    values = dict(engine.examples['softwood'], fiber_length_arithmetic_mm=100)
+    with pytest.raises(ValueError, match='可计算范围'):
+        engine.predict('softwood', features=values)
+
+
+def test_chain_mode_flags_low_reliability_targets_explicitly(client):
+    data = client.post('/api/v1/prediction/degree', json={'species': 'softwood', 'degree': 50}).json()
+    low = [item for item in data['paper'] if item['reliability'] == 'low']
+    normal = [item for item in data['paper'] if item['reliability'] == 'normal']
+    assert low and normal
+    for item in low:
+        assert not item['model_reliable'] or item['unreliable_inputs']
+        assert item['reliability_hint'].startswith('整链低可靠')
+    for item in normal:
+        assert item['model_reliable'] and not item['unreliable_inputs']
+        assert '整链' in item['reliability_hint'] and '低可靠' not in item['reliability_hint']
+    # The status text stays compatible with existing clients.
+    assert {item['status'] for item in data['paper'] if item['in_range']} <= {'整链参考'}
+    fiber = client.post('/api/v1/prediction/fiber', json={'species': 'softwood', 'features': example()}).json()
+    assert all(item['reliability_hint'] is None and item['available'] for item in fiber['paper'])

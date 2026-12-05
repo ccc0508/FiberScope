@@ -231,6 +231,7 @@ export function createField(canvas: HTMLCanvasElement, opts: FieldOptions = {}):
   let texSize: [number, number] = [1, 1];
   let texReady = false;
   let texImg: HTMLImageElement | null = null;
+  let pendingImg: HTMLImageElement | null = null;
 
   const compile = (type: number, src: string) => {
     const s = ctx.createShader(type);
@@ -251,9 +252,23 @@ export function createField(canvas: HTMLCanvasElement, opts: FieldOptions = {}):
     texSize = [im.naturalWidth, im.naturalHeight];
     texReady = true;
   }
-  function build(): boolean {
+  function deleteGpuResources() {
     try {
-      let vs: WebGLShader, fs: WebGLShader;
+      if (buf) ctx.deleteBuffer(buf);
+      if (tex) ctx.deleteTexture(tex);
+      if (prog) ctx.deleteProgram(prog);
+    } catch {
+      /* noop */
+    }
+    buf = null;
+    tex = null;
+    prog = null;
+  }
+  function build(): boolean {
+    let vs: WebGLShader | null = null;
+    let fs: WebGLShader | null = null;
+    let nextProg: WebGLProgram | null = null;
+    try {
       if (isGL2) {
         vs = compile(ctx.VERTEX_SHADER, VS2);
         fs = compile(ctx.FRAGMENT_SHADER, FS2);
@@ -262,12 +277,17 @@ export function createField(canvas: HTMLCanvasElement, opts: FieldOptions = {}):
         vs = compile(ctx.VERTEX_SHADER, VS1);
         fs = compile(ctx.FRAGMENT_SHADER, FS1(deriv));
       }
-      prog = ctx.createProgram();
-      if (!prog) return false;
-      ctx.attachShader(prog, vs);
-      ctx.attachShader(prog, fs);
-      ctx.linkProgram(prog);
-      if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) return false;
+      nextProg = ctx.createProgram();
+      if (!nextProg) return false;
+      ctx.attachShader(nextProg, vs);
+      ctx.attachShader(nextProg, fs);
+      ctx.linkProgram(nextProg);
+      if (!ctx.getProgramParameter(nextProg, ctx.LINK_STATUS)) {
+        ctx.deleteProgram(nextProg);
+        nextProg = null;
+        return false;
+      }
+      prog = nextProg;
       ctx.useProgram(prog);
       buf = ctx.createBuffer();
       ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
@@ -288,10 +308,15 @@ export function createField(canvas: HTMLCanvasElement, opts: FieldOptions = {}):
       if (texImg) uploadTex(texImg);
       return true;
     } catch {
+      if (nextProg && nextProg !== prog) ctx.deleteProgram(nextProg);
       return false;
+    } finally {
+      if (vs) ctx.deleteShader(vs);
+      if (fs) ctx.deleteShader(fs);
     }
   }
   if (!build()) {
+    deleteGpuResources();
     loseContext();
     return null;
   }
@@ -311,8 +336,10 @@ export function createField(canvas: HTMLCanvasElement, opts: FieldOptions = {}):
 
   if (opts.texture) {
     const im = new Image();
+    pendingImg = im;
     im.decoding = "async";
     im.onload = () => {
+      if (pendingImg === im) pendingImg = null;
       if (disposed) return;
       texImg = im;
       if (lost || ctx.isContextLost()) return;
@@ -323,7 +350,9 @@ export function createField(canvas: HTMLCanvasElement, opts: FieldOptions = {}):
       }
       if (!running) draw();
     };
-    im.onerror = () => undefined;
+    im.onerror = () => {
+      if (pendingImg === im) pendingImg = null;
+    };
     im.src = opts.texture;
   }
 
@@ -438,10 +467,30 @@ export function createField(canvas: HTMLCanvasElement, opts: FieldOptions = {}):
   canvas.addEventListener("webglcontextlost", onLost);
   canvas.addEventListener("webglcontextrestored", onRestored);
 
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    stop();
+    cancelAnimationFrame(pendingDraw);
+    pendingDraw = 0;
+    if (pendingImg) {
+      pendingImg.onload = null;
+      pendingImg.onerror = null;
+      pendingImg = null;
+    }
+    texImg = null;
+    io?.disconnect();
+    document.removeEventListener("visibilitychange", onVisibility);
+    canvas.removeEventListener("webglcontextlost", onLost);
+    canvas.removeEventListener("webglcontextrestored", onRestored);
+    deleteGpuResources();
+    loseContext();
+  }
+
   try {
     draw();
   } catch {
-    loseContext();
+    dispose();
     return null;
   }
   start();
@@ -459,22 +508,6 @@ export function createField(canvas: HTMLCanvasElement, opts: FieldOptions = {}):
       start();
       draw();
     },
-    dispose() {
-      disposed = true;
-      stop();
-      cancelAnimationFrame(pendingDraw);
-      io?.disconnect();
-      document.removeEventListener("visibilitychange", onVisibility);
-      canvas.removeEventListener("webglcontextlost", onLost);
-      canvas.removeEventListener("webglcontextrestored", onRestored);
-      try {
-        ctx.deleteBuffer(buf);
-        ctx.deleteTexture(tex);
-        ctx.deleteProgram(prog);
-      } catch {
-        /* noop */
-      }
-      loseContext();
-    },
+    dispose,
   };
 }

@@ -1,7 +1,9 @@
 from literature_rag.stage_trace import stage as trace_stage, records as trace_records
 """Read-only PostgreSQL queries over the allowlisted analysis views."""
 import json
+import math
 from datetime import datetime, timezone
+from decimal import Decimal
 from uuid import uuid4
 import psycopg
 import sqlglot
@@ -32,6 +34,33 @@ MAX_DPIPE_DEPTH = 8
 MAX_DPIPE_COUNT = 12
 MAX_ROWS = 100
 MAX_RESULT_CHARS = 24000
+MAX_NON_FINITE_REPORTED = 20
+NON_FINITE_NOTICE = ('结果含NaN/Infinity等非有限数值，JSON无法表示，已替换为null并在non_finite_values中标注位置；'
+    '这些null不是SQL NULL，也不是0，常见于浮点运算或源数据异常，请核对计算口径。')
+
+
+def _non_finite_label(value):
+    if isinstance(value, float):
+        if math.isfinite(value):return None
+    elif isinstance(value, Decimal):
+        if value.is_finite():return None
+    else:
+        return None
+    if value != value:return 'NaN'
+    return 'Infinity' if value > 0 else '-Infinity'
+
+
+def finite_json(value, found, path=()):
+    """Replace NaN/±Infinity (forbidden by encode's allow_nan=False) with None, recording each path."""
+    label = _non_finite_label(value)
+    if label:
+        found.append((path, label))
+        return None
+    if isinstance(value, (list, tuple)):
+        return [finite_json(item, found, path + (i,)) for i, item in enumerate(value)]
+    if isinstance(value, dict):
+        return {key: finite_json(item, found, path + (key,)) for key, item in value.items()}
+    return value
 
 
 def _max_dpipe_depth(tree):
@@ -122,7 +151,14 @@ def execute(request, run_id, store):
         with trace_stage('sql.validation') as trace:
             p = INPUT.validate_python(request)
             normalized, view = validate_sql(p.sql) if p.tool == 'query_experiment_data' else (None, None)
+            if p.tool == 'describe_experiment_data':
+                # Reject unknown view names before connecting, so later ValueErrors are not user input errors.
+                from app.experiment_directory import selection
+                selection(p.views)
             trace.update(sql=normalized, views=view)
+        # Advance the stage before touching the database so connection/catalog
+        # failures are never reported as validation failures.
+        stage='connection'
         with trace_stage('sql.connection'):
             connection = connect()
         with connection as db:
@@ -130,8 +166,13 @@ def execute(request, run_id, store):
                 db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
             if p.tool == 'describe_experiment_data':
                 from app.experiment_directory import describe
+                stage='describe'
                 with trace_stage('sql.describe', views=p.views):
-                    result = json.loads(encode(describe(db, p.views)))
+                    non_finite=[]
+                    result = json.loads(encode(finite_json(describe(db, p.views), non_finite)))
+                if non_finite:
+                    result['non_finite_count']=len(non_finite)
+                    result['non_finite_notice']=NON_FINITE_NOTICE.replace('并在non_finite_values中标注位置','')
             else:
                 stage='explain'
                 with trace_stage('sql.explain', sql=normalized) as trace:
@@ -139,6 +180,7 @@ def execute(request, run_id, store):
                     trace.update(plan)
                 stage='execute'
                 data=[]; size=0; fetched_rows=0; truncated=False
+                non_finite=[]; has_sql_null=False
                 with db.cursor(name='agent_experiment_rows') as cur:
                     with trace_stage('sql.execute', sql=normalized):
                         cur.execute(normalized)
@@ -151,16 +193,20 @@ def execute(request, run_id, store):
                             if fetched_rows > MAX_ROWS:
                                 truncated=True
                                 break
-                            encoded_row=encode(list(row))
+                            row_non_finite=[]
+                            encoded_row=encode(finite_json(list(row), row_non_finite))
                             size += len(encoded_row)
                             if size > MAX_RESULT_CHARS:
                                 truncated=True
                                 break
+                            non_finite.extend((len(data), path, label) for path, label in row_non_finite)
+                            has_sql_null = has_sql_null or any(value is None for value in row)
                             data.append(json.loads(encoded_row))
                         trace['fetched_rows']=fetched_rows
                     columns=[c.name for c in (cur.description or ())]
                 with trace_stage('sql.result_processing') as trace:
-                    trace.update(returned_rows=len(data), truncated=truncated, serialized_chars=size)
+                    trace.update(returned_rows=len(data), truncated=truncated, serialized_chars=size,
+                        non_finite_values=len(non_finite))
                 views=['fiber.'+name for name in view]
                 from app.experiment_result_metadata import describe_outputs
                 with trace_stage('sql.output_metadata', columns=columns):
@@ -174,8 +220,16 @@ def execute(request, run_id, store):
                 result['result_state']='truncated' if truncated else 'empty' if not data else 'rows_returned'
                 if truncated:result['result_notice']='仅返回部分行，不可据此计算总体统计；保持原筛选条件在SQL中聚合。'
                 elif not data:result['result_notice']='当前精确筛选未匹配记录；不代表整个数据库无相关数据，不得自动放宽条件。'
-                if data and any(value is None for row in data for value in row):
+                if has_sql_null:
                     result['null_notice']='结果含NULL，不等于0。空集聚合可能返回一行NULL，不能把返回一行当成存在一个观测。'
+                if non_finite:
+                    result['non_finite_count']=len(non_finite)
+                    result['non_finite_values']=[
+                        dict(row=row_index, position=path[0],
+                             column=columns[path[0]] if path[0] < len(columns) else None,
+                             **({'element_path': list(path[1:])} if len(path) > 1 else {}), value=label)
+                        for row_index, path, label in non_finite[:MAX_NON_FINITE_REPORTED]]
+                    result['non_finite_notice']=NON_FINITE_NOTICE
         record.update(status='completed',result=result,internal_steps=trace_records())
         store.complete(record)
         return dict(call_id=record['call_id'],status='completed',result=record['result'])
@@ -184,7 +238,14 @@ def execute(request, run_id, store):
     except UnsupportedSQL as error:
         record.update(status='failed',error_code='unsupported_sql',message=str(error),diagnostic=dict(unsupported_nodes=error.nodes))
     except (ValueError, sqlglot.errors.SqlglotError) as error:
-        record.update(status='failed',error_code='invalid_query',message=str(error)[:1000])
+        if stage=='validation':
+            record.update(status='failed',error_code='invalid_query',message=str(error)[:1000])
+        elif stage in ('execute','describe'):
+            # Post-query conversion problems (e.g. undecodable values) are not SQL input errors.
+            record.update(status='failed',error_code='result_processing_failed',
+                message='Query result could not be converted to a safe JSON snapshot; no raw details are exposed.')
+        else:
+            record.update(status='failed',error_code='query_execution_failed',message='Experimental data tool unavailable; no raw infrastructure details are exposed.')
     except psycopg.Error as error:
         record.update(status='failed',error_code='database_query_failed',sqlstate=error.sqlstate,
             message='Query failed or timed out. Check columns with describe_experiment_data, simplify SQL and retry. Raw database errors are not exposed.')

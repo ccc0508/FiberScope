@@ -15,6 +15,7 @@ const props = defineProps<{
   target: number;
   selected: BeatingRow | null;
   checked: Set<string>;
+  checkedCount: number;
   allChecked: boolean;
   someChecked: boolean;
   exportCount: number;
@@ -54,7 +55,7 @@ const signed = (d: number) =>
         </p>
       </div>
       <div class="table-actions">
-        <span class="checked-n">已勾选 {{ checked.size }}</span>
+        <span class="checked-n">已勾选 {{ checkedCount }}</span>
         <button
           class="button"
           type="button"
@@ -62,9 +63,9 @@ const signed = (d: number) =>
           @click="emit('exportCsv')"
         >
           <Download :size="15" />{{
-            exportCount === listedCount
-              ? "导出筛选结果"
-              : `导出已勾选 ${exportCount} 条`
+            checkedCount > 0
+              ? `导出已勾选 ${exportCount} 条`
+              : "导出筛选结果"
           }}（CSV）
         </button>
       </div>

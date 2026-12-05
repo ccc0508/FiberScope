@@ -5,6 +5,8 @@ import logging
 from math import ceil
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -99,6 +101,18 @@ class Settings(BaseSettings):
     pguser: Literal['fiber_app','fiber_reader'] = 'fiber_app'
     pgpassword: str = Field(default='', repr=False)
     cors_origins: list[str] = ['http://localhost:5173','http://127.0.0.1:5173']
+    metadata_cache_seconds: float = Field(60, ge=0, le=3600)
+
+    @field_validator('cors_origins')
+    @classmethod
+    def reject_wildcard_origins(cls, value: list[str]):
+        # allow_credentials=True plus '*' would make Starlette reflect any Origin.
+        for origin in value:
+            if '*' in origin:
+                raise ValueError('CORS_ORIGINS 不允许使用通配符 *，请列出明确的来源')
+            if not origin.strip():
+                raise ValueError('CORS_ORIGINS 不允许空来源')
+        return value
 
 
 class Params(BaseModel):
@@ -166,7 +180,7 @@ def create_app(settings: Settings | None = None):
     pool = ConnectionPool('', kwargs=dict(host=config.pghost, port=config.pgport, dbname=config.pgdatabase,
         user=config.pguser, password=config.pgpassword, row_factory=dict_row, connect_timeout=3,
         options='-c default_transaction_read_only=on -c statement_timeout=10000 -c timezone=Asia/Shanghai'),
-        min_size=0, max_size=5, timeout=4, open=False)
+        min_size=0, max_size=10, timeout=4, open=False)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -176,7 +190,8 @@ def create_app(settings: Settings | None = None):
 
     app = FastAPI(title='植物纤维数据分析 API', version='1.0.0', lifespan=lifespan)
     app.state.pool = pool
-    app.add_middleware(CORSMiddleware, allow_origins=config.cors_origins, allow_credentials=True, allow_methods=['GET','POST'], allow_headers=['Accept','Content-Type','Authorization'])
+    app.add_middleware(CORSMiddleware, allow_origins=config.cors_origins, allow_credentials=True, allow_methods=['GET','POST'],
+        allow_headers=['Accept','Content-Type','Authorization'], expose_headers=['X-Request-ID'])
     from .qa_tracing import QATraceMiddleware
     app.add_middleware(QATraceMiddleware)
     app.include_router(literature_router(allowed_origins=config.cors_origins))
@@ -255,16 +270,41 @@ def create_app(settings: Settings | None = None):
             conn.execute('SELECT 1').fetchone()
         return {'status':'ok','database':'connected','checked_at':datetime.now(timezone.utc).isoformat()}
 
-    @app.get('/api/v1/metadata')
-    def metadata():
+    # Per-app cache: separate create_app() instances (e.g. tests) never share entries.
+    metadata_cache: dict = {'expires': 0.0, 'value': None}
+    metadata_lock = threading.Lock()
+    app.state.metadata_cache = metadata_cache
+
+    def load_metadata():
+        view_names = [s.view for s in VIEWS.values()]
         with pool.connection() as conn:
+            # All counts, blocks and columns come from one consistent snapshot.
+            conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
             counts = {name:conn.execute(sql.SQL('SELECT count(*) AS n FROM {}').format(sql.Identifier('fiber',s.view))).fetchone()['n'] for name,s in VIEWS.items()}
             counts['sources'] = conn.execute('SELECT count(DISTINCT source_id) AS n FROM fiber.v_data_lineage').fetchone()['n']
             blocks = conn.execute('SELECT DISTINCT block_code, block_name, block_order, raw_material_grade, condition_label, metadata_status FROM fiber.v_recycled_cycle_summary ORDER BY block_order').fetchall()
-            columns = {name:[r['column_name'] for r in conn.execute('SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s ORDER BY ordinal_position',('fiber',s.view))] for name,s in VIEWS.items()}
+            rows = conn.execute('SELECT table_name, column_name FROM information_schema.columns '
+                                'WHERE table_schema=%s AND table_name = ANY(%s) ORDER BY table_name, ordinal_position',
+                                ('fiber', view_names)).fetchall()
+        by_view: dict[str, list[str]] = {view: [] for view in view_names}
+        for row in rows:
+            by_view.setdefault(row['table_name'], []).append(row['column_name'])
         return {'indicators':INDICATORS,'notes':NOTES,'counts':counts,'blocks':blocks,
-                'views':{name:{'view':s.view,'columns':columns[name],'sort':s.order,'filters':s.filters,'baseline':s.expected} for name,s in VIEWS.items()},
+                'views':{name:{'view':s.view,'columns':list(by_view[s.view]),'sort':s.order,'filters':s.filters,'baseline':s.expected} for name,s in VIEWS.items()},
                 'sample_types':{'softwood':'针叶木浆','hardwood':'阔叶木浆','blend':'针阔复配'}}
+
+    @app.get('/api/v1/metadata')
+    def metadata():
+        ttl = config.metadata_cache_seconds
+        # One loader at a time; concurrent cold requests wait and reuse its result.
+        with metadata_lock:
+            now = time.monotonic()
+            if ttl > 0 and metadata_cache['value'] is not None and now < metadata_cache['expires']:
+                return metadata_cache['value']
+            value = jsonable_encoder(load_metadata())
+            if ttl > 0:
+                metadata_cache.update(value=value, expires=time.monotonic() + ttl)
+            return value
 
     def register(endpoint):
         spec = VIEWS[endpoint]

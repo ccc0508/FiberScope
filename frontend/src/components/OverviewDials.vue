@@ -4,9 +4,10 @@
 // 偏光：暗场视野、十字分划与发光辐条（纤维束端面）；花园：玻璃透镜上的柔和花瓣。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ArrowRight, RotateCcw, TriangleAlert } from "lucide-vue-next";
-import { get, number, type ListResult, type Sample } from "../api";
+import { getAllPages, number, type Sample } from "../api";
 import { mode, reducedMotion } from "../mode";
 import { paletteFor } from "../palette";
+import { isLengthDistributionReview } from "../recycled";
 import FilterSelect from "./FilterSelect.vue";
 import {
   buildDots,
@@ -65,15 +66,11 @@ async function load() {
   leave();
   try {
     const [s, d] = await Promise.all([
-      get<ListResult<Sample>>("samples", { page_size: 500 }, current.signal),
-      get<ListResult<DetailRow>>(
-        "recycled/details",
-        { page_size: 500 },
-        current.signal,
-      ),
+      getAllPages<Sample>("samples", {}, current.signal),
+      getAllPages<DetailRow>("recycled/details", {}, current.signal),
     ]);
     if (current.signal.aborted) return;
-    samples.value = s.data.map((x) => ({
+    samples.value = s.map((x) => ({
       code: x.canonical_code,
       name: x.display_name,
       type: x.sample_type,
@@ -91,14 +88,14 @@ async function load() {
             ? x.hw_beating_degree_sr
             : null,
     }));
-    observations.value = d.data.map((x) => ({
+    observations.value = d.map((x) => ({
       block: x.block_code,
       cycle: x.cycle_no,
       replicate: x.replicate_no,
       grade: x.raw_material_grade,
       row: x.source_row,
       fl: x.fiber_length_weighted_mm,
-      review: x.length_distribution_qc === "REVIEW",
+      review: isLengthDistributionReview(x.length_distribution_qc),
     }));
   } catch (e) {
     if (!current.signal.aborted)
@@ -167,7 +164,8 @@ const still = () => reducedMotion.value;
 const clock = () => performance.now() / 1000;
 let t0 = clock(),
   busyUntil = 0,
-  frame = 0;
+  frame = 0,
+  disposed = false;
 const now = () => clock() - t0;
 const filter = {
   on: null as string | null,
@@ -252,7 +250,9 @@ function loadFonts() {
     font(30, "display", displayWeight()),
   ];
   void Promise.all(wanted.map((f) => fonts.load(f).catch(() => [])))
-    .then(() => kick())
+    .then(() => {
+      if (!disposed) kick();
+    })
     .catch(() => undefined);
 }
 
@@ -278,6 +278,7 @@ const busy = (s: number) => {
   kick();
 };
 const kick = () => {
+  if (disposed) return;
   if (!frame) frame = requestAnimationFrame(loop);
 };
 // palette 里既有 #RRGGBB 也有 rgba()：统一乘上透明度
@@ -721,7 +722,7 @@ function drawB(T: number) {
 /* ---------- 绘制循环：开场结束后只在交互时重绘 ---------- */
 function loop() {
   frame = 0;
-  if (!ctx || loading.value || error.value) return;
+  if (disposed || !ctx || loading.value || error.value) return;
   ctx.clearRect(0, 0, W, H);
   const T = now();
   spokeBounds.clear();
@@ -920,10 +921,14 @@ watch(
 // 打开“减少动态效果”时立即停在终态
 watch(reducedMotion, () => kick());
 onBeforeUnmount(() => {
+  disposed = true;
   controller?.abort();
   observer?.disconnect();
   cancelAnimationFrame(frame);
   frame = 0;
+  ctx = null;
+  spokeBounds.clear();
+  dotPositions.clear();
   document.fonts?.removeEventListener?.("loadingdone", kick);
 });
 const caption = computed(() =>

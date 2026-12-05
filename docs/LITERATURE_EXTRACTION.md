@@ -27,19 +27,19 @@
 
 ## 接口契约
 
-接口前缀为 `/api/v1/literature/extractions`。
+接口前缀为 `/api/v1/literature`。列表、详情、原文 PDF、页预览、审核保存、审核历史及导出均对所有访问者公开，无会话隔离。
 
 | 方法与路径 | 用途 |
 | --- | --- |
 | POST `/extractions` | 提交 PDF 原始字节，接受任务后返回记录，处理中为 202，已完成的幂等重放为 200 |
-| GET `/extractions` | 当前浏览器的任务摘要列表，固定按时间、ID倒序；支持 `page`、`page_size`、文件名/表格字面搜索`q` |
-| GET `/extractions/{id}` | 处理状态、来源与完整证据/结果快照 |
-| GET `/extractions/{id}/pdf` | 当前访问者的原文 PDF |
-| GET `/extractions/{id}/export` | 当前访问者该任务的单行 JSONL 快照 |
-| GET `/extractions/{id}/page?page=5` | 受限工作进程渲染原文页PNG；整篇任务需传页码，旧表格任务可省略 |
-| POST `/extractions/{id}/reviews/{record_id}` | 保存该候选数据的新审核版本 |
-| GET `/extractions/{id}/reviews/{record_id}/events` | 修改前后内容、审核决定与时间，按版本倒序 |
-| GET `/extractions/{id}/confirmed?format=jsonl` | 仅导出当前已确认记录；`format=csv`导出UTF-8 BOM CSV |
+| GET `/extractions` | 公开的任务摘要列表，固定按时间、ID 倒序；支持 `page`、`page_size`、文件名/表格字面搜索 `q` |
+| GET `/extractions/{record_id}` | 公开读取任务处理状态、进度、来源与完整证据/结果快照（`can_review=true`） |
+| GET `/extractions/{record_id}/pdf` | 公开读取该任务的原文 PDF |
+| GET `/extractions/{record_id}/export` | 公开导出该任务的单行 JSONL 快照 |
+| GET `/extractions/{record_id}/page?page=5` | 公开获取受限工作进程渲染的原文页 PNG；整篇任务需传页码，旧表格任务可省略 |
+| POST `/extractions/{task_id}/reviews/{record_id}` | 公开保存该候选数据的新审核版本（校验 Origin 与 `expected_revision`） |
+| GET `/extractions/{task_id}/reviews/{record_id}/events` | 公开查看修改前后内容、审核决定与时间，按版本倒序 |
+| GET `/extractions/{task_id}/confirmed?format=jsonl` | 公开导出当前已确认记录；`format=csv` 导出 UTF-8 BOM CSV |
 
 POST 使用 `Content-Type: application/pdf`，请求体是 PDF 文件本身，不是 multipart 表单。查询参数：
 

@@ -261,16 +261,22 @@ const easeStep = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
-/** Throws when WebGL is unavailable; the caller keeps the CSS / photo fallback. */
+/** Throws when WebGL 2 is unavailable; the caller keeps the CSS / photo fallback. */
 export function createLanding(canvas: HTMLCanvasElement, options: LandingOptions): LandingScene {
   const { mobile, colors } = options;
   let still = options.still;
-  const renderer = new WebGLRenderer({
-    canvas,
+  const attributes: WebGLContextAttributes = {
     antialias: !mobile,
     alpha: true,
     premultipliedAlpha: true,
     powerPreference: "high-performance",
+  };
+  const context = canvas.getContext("webgl2", attributes);
+  if (!context || context.isContextLost()) throw new Error("WebGL 2 is not available");
+  const renderer = new WebGLRenderer({
+    canvas,
+    context,
+    ...attributes,
   });
   renderer.setClearColor(0x000000, 0);
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
@@ -455,18 +461,29 @@ export function createLanding(canvas: HTMLCanvasElement, options: LandingOptions
     renderer.render(scene, camera);
     dirty = false;
   };
+  const isSettledStatic = () => !dirty && cur.settle > 0.999 && !easing();
   const loop = (t: number) => {
     if (!running) return;
-    raf = requestAnimationFrame(loop);
     const dt = t > last ? Math.min(0.05, (t - last) / 1000) : 0.016;
     last = t;
-    // once the sheet has formed and nothing eases any more, the picture is static: skip frames
-    if (!dirty && cur.settle > 0.999 && !easing()) return;
+    // once the sheet has formed and nothing eases any more, pause rAF until woken
+    if (isSettledStatic()) {
+      running = false;
+      raf = 0;
+      return;
+    }
     render(dt);
+    if (isSettledStatic()) {
+      running = false;
+      raf = 0;
+      return;
+    }
+    raf = requestAnimationFrame(loop);
   };
   const stop = () => {
     running = false;
     cancelAnimationFrame(raf);
+    raf = 0;
   };
   const start = () => {
     if (running || disposed || lost || !visible || document.hidden) return;
@@ -474,6 +491,7 @@ export function createLanding(canvas: HTMLCanvasElement, options: LandingOptions
       render(1);
       return;
     }
+    if (isSettledStatic()) return;
     running = true;
     last = performance.now();
     raf = requestAnimationFrame(loop);
@@ -482,6 +500,7 @@ export function createLanding(canvas: HTMLCanvasElement, options: LandingOptions
   const onResize = () => {
     dirty = true;
     if (still) render(1);
+    else start();
   };
   // three.js calls preventDefault() on webglcontextlost and rebuilds its GL state on restore;
   // the scene re-uploads its buffers and programs on the next render
@@ -502,12 +521,38 @@ export function createLanding(canvas: HTMLCanvasElement, options: LandingOptions
     options.onRestored?.();
     start();
   };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    stop();
+    canvas.removeEventListener("webglcontextlost", onLost);
+    canvas.removeEventListener("webglcontextrestored", onRestored);
+    document.removeEventListener("visibilitychange", onVisibility);
+    window.removeEventListener("resize", onResize);
+    for (const layer of layers) {
+      layer.mesh.geometry.dispose();
+      layer.mesh.material.dispose();
+    }
+    sheetGeo.dispose();
+    sheetMat.dispose();
+    renderer.dispose();
+    try {
+      renderer.forceContextLoss();
+    } catch {
+      /* noop */
+    }
+  };
   canvas.addEventListener("webglcontextlost", onLost);
   canvas.addEventListener("webglcontextrestored", onRestored);
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("resize", onResize);
 
-  render(0.016);
+  try {
+    render(0.016);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
   start();
 
   return {
@@ -515,6 +560,7 @@ export function createLanding(canvas: HTMLCanvasElement, options: LandingOptions
       Object.assign(target, values);
       dirty = true;
       if (still) render(1);
+      else start();
     },
     setStill(next) {
       if (next === still) return;
@@ -533,6 +579,7 @@ export function createLanding(canvas: HTMLCanvasElement, options: LandingOptions
       }
       dirty = true;
       if (still) render(1);
+      else start();
     },
     setVisible(next) {
       if (next === visible) return;
@@ -540,25 +587,6 @@ export function createLanding(canvas: HTMLCanvasElement, options: LandingOptions
       if (visible) start();
       else stop();
     },
-    dispose() {
-      disposed = true;
-      stop();
-      canvas.removeEventListener("webglcontextlost", onLost);
-      canvas.removeEventListener("webglcontextrestored", onRestored);
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("resize", onResize);
-      for (const layer of layers) {
-        layer.mesh.geometry.dispose();
-        layer.mesh.material.dispose();
-      }
-      sheetGeo.dispose();
-      sheetMat.dispose();
-      renderer.dispose();
-      try {
-        renderer.forceContextLoss();
-      } catch {
-        /* noop */
-      }
-    },
+    dispose,
   };
 }

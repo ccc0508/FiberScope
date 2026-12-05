@@ -48,9 +48,24 @@ const sweep = ref(0);
 let frameRaf = 0,
   sweepRaf = 0,
   lastPhaseStep = -1;
+let pendingPointerX = pointer.x,
+  pendingPointerY = pointer.y,
+  pointerDirty = false;
+let hudQuery: MediaQueryList | undefined;
+let hudHidden = window.innerWidth <= 1180;
+
+function onHudMedia() {
+  hudHidden = hudQuery?.matches ?? window.innerWidth <= 1180;
+  if (hudHidden) pointerDirty = false;
+}
 
 function frame() {
   frameRaf = 0;
+  if (pointerDirty && !reducedMotion.value && !hudHidden) {
+    pointer.x = pendingPointerX;
+    pointer.y = pendingPointerY;
+    pointerDirty = false;
+  }
   scrollY.value = window.scrollY;
   const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
   phase.value = Math.min(1, Math.max(0, window.scrollY / max));
@@ -65,13 +80,16 @@ function schedule() {
   if (!frameRaf) frameRaf = requestAnimationFrame(frame);
 }
 function onPointer(event: PointerEvent) {
-  pointer.x = event.clientX;
-  pointer.y = event.clientY;
+  if (event.pointerType === "touch" || reducedMotion.value || hudHidden) return;
+  pendingPointerX = event.clientX;
+  pendingPointerY = event.clientY;
+  pointerDirty = true;
   schedule();
 }
 function onResize() {
   pointer.w = window.innerWidth;
   pointer.h = window.innerHeight;
+  hudHidden = hudQuery?.matches ?? window.innerWidth <= 1180;
   schedule();
 }
 const stageX = computed(() => (pointer.x / pointer.w - 0.5) * 2);
@@ -109,6 +127,7 @@ function analyzerSweep() {
 }
 watch(reducedMotion, (value) => {
   if (!value) return;
+  pointerDirty = false;
   cancelAnimationFrame(sweepRaf);
   sweep.value = 0;
   writeSweep(0);
@@ -189,6 +208,9 @@ function onTurretScroll() {
 }
 
 onMounted(() => {
+  hudQuery = window.matchMedia("(max-width: 1180px)");
+  hudHidden = hudQuery.matches;
+  hudQuery.addEventListener("change", onHudMedia);
   window.addEventListener("pointermove", onPointer, { passive: true });
   window.addEventListener("scroll", schedule, { passive: true });
   window.addEventListener("resize", onResize, { passive: true });
@@ -204,11 +226,14 @@ onMounted(() => {
   analyzerSweep();
 });
 onBeforeUnmount(() => {
+  hudQuery?.removeEventListener("change", onHudMedia);
   window.removeEventListener("pointermove", onPointer);
   window.removeEventListener("scroll", schedule);
   window.removeEventListener("resize", onResize);
   cancelAnimationFrame(frameRaf);
   cancelAnimationFrame(sweepRaf);
+  frameRaf = 0;
+  sweepRaf = 0;
   turretObserver?.disconnect();
   drawer.value?.removeEventListener("scroll", onTurretScroll);
   document.documentElement.style.removeProperty("--phase");

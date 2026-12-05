@@ -10,7 +10,7 @@
 - 图文模式将命中证据关联的原PDF区域图片交给DeepSeek，引用卡片显示可点击的原图，并为历史记录独立缓存图片。
 - 提供等待、拒答、失败重试和手机布局；页面以纯文本渲染答案和文献片段。
 - 文献库为独立快照，不读取旧实验SQLite，也不改变当前PostgreSQL或原始Excel。
-- 服务端长期保存问答历史及全部检索证据，所有访问者可查看与导出；用户评价仍限原提交浏览器修改。支持JSONL导出和独立备份，见[问答记录说明](QA_HISTORY.md)。
+- 服务端长期保存问答历史及全部检索证据，所有访问者可查看与导出；在线用户评价接口已下线（早期已保存的遗留评价仅保持只读查看与导出）。支持 JSONL 导出和独立备份，见[问答记录说明](QA_HISTORY.md)。
 - 文献数据页可直接解析上传的PDF并保存候选数据，支持原文对照、修改/确认/驳回、审核版本和已确认数据导出，不经过向量检索；见[提取与审核说明](LITERATURE_EXTRACTION.md)。
 
 当前本机默认配置（2026-11-03）：1篇论文、14页、113个MinerU原文块、20条表格行及11组图像（Figure 1—9、Table 1—2）；Embedding为Qwen3-VL-Embedding、2560维，DeepSeek Flash High接收文字与原图。正文/表格/公式小节补全、表格关联、原问题+改写双路查询、BGE文字重排均启用；回答指引关闭。证据审校已扩展为有限纠正：先检查需求覆盖，对已有依据的问题直接修订，对明确的当前证据缺口最多补查一轮、再审校一次；失败或时间不足时保留最近的有效回答并显示未解决项。不能将流程完成视为准确性保证。原BGE与Qwen纯文本库保留，历史评测不覆盖。详见有限纠正实现与验证（资料保存在本地）、原证据审校结果与开销（资料保存在本地）、默认图文启用记录（资料保存在本地）和图片链路实现（资料保存在本地）。
@@ -40,7 +40,9 @@
 | LITERATURE_ENABLED | 显式启用文献问答；默认false |
 | LITERATURE_DATA_DIR | 历史、提取和图片缓存的数据根目录，相对路径以backend目录为基准 |
 | LITERATURE_LIBRARY_DIR | 可选独立检索库目录；不改变历史和提取数据目录 |
-| LITERATURE_TIMEOUT_SECONDS | 单次子进程总时限，5—300秒，默认90秒；当前本机300秒 |
+| LITERATURE_TIMEOUT_SECONDS | 单次问答总时限，范围 5—600 秒，默认 370 秒；Agent 模式下单 Agent 内部预算为 `min(240, timeout_seconds - 10)` 秒、`specialists` 为 `min(360, timeout_seconds - 10)` 秒（外层另有 30 秒硬超时宽限，至少需配置 40 秒） |
+| LITERATURE_ENGINE | 问答执行引擎：`agent`（默认，单 Agent 工具调用链路）或 `legacy`（旧固定 RAG 流水线） |
+| LITERATURE_AGENT_ARCHITECTURE | Agent 架构：`single`（默认，支持文献与实验数据联合只读问答）或 `specialists`（专家协同） |
 | RAG_EMBEDDING_* | 与索引一致的provider、模型、维度、密钥和服务地址 |
 | RAG_LLM_* | 回答模型及服务配置，支持已有openai/deepseek适配器 |
 | RAG_EVIDENCE_REVIEW_ENABLED | 可选DeepSeek证据审校，代码默认false，本地当前已启用 |
@@ -84,14 +86,16 @@ backend/.env.literature
 
 | 方法与路径（前缀/api/v1） | 用途 |
 |---|---|
-| GET /literature/documents | enabled、文献列表、说明；不返回磁盘路径或密钥 |
-| POST /literature/ask | JSON请求`{"question":"研究问题","request_id":"UUID"}`；去除首尾空白后2—2000字符，返回202及记录编号 |
+| GET /literature/documents | `enabled`、文献列表、说明与 `supports_general_questions`；不返回磁盘路径或密钥 |
+| POST /literature/ask | JSON请求`{"question":"研究问题","request_id":"UUID"}`；去除首尾空白后2—2000字符，首次返回202及记录编号，已完成幂等重放返回200 |
 | GET /literature/documents/{document_id}/pdf | 按文献ID读取允许目录内的PDF，支持浏览器`#page=N`跳页 |
 | GET /literature/history | 公开历史、搜索和分页 |
-| GET /literature/history/{id} | 记录进度、结果、证据、配置和评价 |
-| POST /literature/history/{id}/feedback | 保存或修改当前会话的用户评价 |
+| GET /literature/history/{record_id} | 公开读取记录进度、结果、证据、配置及遗留历史评价（不含 `can_feedback`） |
+| GET /literature/history/{record_id}/citations/{reference}/location | 按引用编号查询原文文献页码范围与高亮区域坐标，供原文阅读器定位 |
 | GET /literature/history/export | 全部公开记录的JSONL导出 |
 | GET /literature/images/{checksum} | 读取历史缓存中校验通过的原图PNG |
+
+说明：原用户评价写入接口 `POST /literature/history/{record_id}/feedback` 与 `can_feedback` 字段已下线（访问 `/feedback` 返回 404）；早期已落库的历史评价仍保留在详情与 JSONL 导出中只读返回。
 
 提问返回记录（首次202/processing），前端轮询历史详情；完成后从`result`读取`status`（answered/refused）、`answer`、`citations`和模型流程耗时。记录顶层`latency_ms`为端到端耗时。引用包含`ref`、`document_id`、`filename`、`page_start`、`page_end`、`chunk_id`、`excerpt`。
 
@@ -101,7 +105,7 @@ backend/.env.literature
 
 每次问答在独立Python子进程中运行，强制UTF-8；主服务不加载Chroma及模型SDK。超时由subprocess终止并回收子进程。单个API进程同时只接受一个问答，其余返回429；上线初期使用一个Uvicorn worker，多worker或多实例部署前需要共享限流。
 
-前端提交及每次轮询最多等待15秒，仅展示校验后的完整回答，不提前流式输出尚未校验的生成文本。离开页面会停止轮询；已接收任务继续处理并保存结果，刷新后恢复最近记录。每次问题仍独立处理；未实现文献上传/删除界面、实验数据问答或文献与实验联合分析。历史同源会话、接口变更和部署约束见[问答记录说明](QA_HISTORY.md)。
+前端提交及每次轮询最多等待15秒，仅展示校验后的完整回答，不提前流式输出尚未校验的生成文本。离开页面会停止轮询；已接收任务继续处理并保存结果，刷新后恢复最近记录。每次问题仍独立处理，不将历史回答带入下一轮上下文。当前默认单 Agent 引擎（`LITERATURE_ENGINE=agent`、`LITERATURE_AGENT_ARCHITECTURE=single`）已支持文献问答、实验数据只读查询以及文献与实验数据联合分析（`supports_general_questions=true`）；切回 `legacy` 时仅依据当前文献库回答。文献检索库本身仍通过离线快照管理（PDF 表格/正文提取与审核位于独立的 `/literature-data` 模块）。历史会话、接口变更和部署约束见[问答记录说明](QA_HISTORY.md)。
 
 ## 验证
 

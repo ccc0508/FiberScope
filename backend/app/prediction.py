@@ -130,43 +130,69 @@ class PredictionEngine:
                 if (unit == '%' and value > 100) or (unit == '°' and value > 180):
                     raise ValueError(f'{INFO[key]["name"]}超出物理范围，请检查单位。')
 
+        consumed = self.required_features(species)
+        # Only features that some target model actually uses can make a result an extrapolation.
         outside = {FIBER_NAMES[name] for name, bounds in model['feature_ranges'].items()
-                   if FIBER_NAMES[name] in features and out_of_range(features[FIBER_NAMES[name]], bounds)}
+                   if FIBER_NAMES[name] in consumed and FIBER_NAMES[name] in features
+                   and out_of_range(features[FIBER_NAMES[name]], bounds)}
         if outside:
             warnings.append('以下纤维指标超出实测纤维模型的训练范围：' +
                             '、'.join(INFO[key]['name'] for key in features if key in outside) + '；相关结果属于外推。')
         papers = []
         for name, item in model['targets'].items():
             keys = [FIBER_NAMES[f] for f in item['features']]
-            try:
-                value = item['intercept'] + sum(c * features[key] for c, key in zip(item['coef'], keys))
-                if item['log10']:
-                    value = 10 ** value
+            linear = item['intercept'] + sum(c * features[key] for c, key in zip(item['coef'], keys))
+            if not math.isfinite(linear):
+                # The inputs themselves exceed floating-point range: no target can be trusted.
+                raise ValueError('输入导致预测数值超出可计算范围，请检查指标与单位。')
+            value, available = linear, True
+            if item['log10']:
+                try:
+                    value = 10 ** linear
+                except OverflowError:
+                    value = math.inf
                 if not math.isfinite(value):
-                    raise OverflowError
-            except OverflowError:
-                raise ValueError('输入导致预测数值超出可计算范围，请检查指标与单位。') from None
+                    value, available = None, False
             bad_inputs = [INFO[key]['name'] for key in keys if key in unreliable]
             extrapolated = [INFO[key]['name'] for key in keys if key in outside]
             in_range = not degree_outside and not extrapolated
-            reference = chain or not item['reliable'] or not in_range or value < 0
+            negative = available and value < 0
+            reference = chain or not item['reliable'] or not in_range or negative or not available
+            low_reliability = not item['reliable'] or bool(bad_inputs)
             notes = []
+            if not available:
+                notes.append('对数模型结果超出可计算范围，该指标不可用；请检查相关指标与单位。')
             if not item['reliable']:
                 notes.append('实测纤维模型的嵌套R²低于0.4。')
             if bad_inputs:
                 notes.append('依赖低可靠性纤维：' + '、'.join(bad_inputs) + '。')
             if not in_range:
                 notes.append('输入超出训练范围。')
-            if value < 0:
+            if negative:
                 notes.append('预测出现非物理负值，不适用；保留原模型结果。')
+            hint = None
+            if chain and low_reliability:
+                causes = (['实测纤维→纸张模型R²低于0.4'] if not item['reliable'] else []) + \
+                    (['依赖低可靠性纤维预测（' + '、'.join(bad_inputs) + '）'] if bad_inputs else [])
+                hint = '整链低可靠：' + '；'.join(causes) + '，仅可作定性参考。'
+            elif chain:
+                hint = '整链参考：单步模型可靠，但整链未经独立验证。'
             field = PAPER_NAMES[name]
-            papers.append({'key': field, 'name': name, 'value': value,
+            papers.append({'key': field, 'name': name, 'value': value, 'available': available,
                            'unit': INFO[field]['unit'], 'unit_status': INFO[field]['unit_status'],
                            'nested_r2': item['nested_r2'], 'model_reliable': item['reliable'],
                            'in_range': bool(in_range), 'reference_only': reference,
                            'unreliable_inputs': bad_inputs, 'notes': notes,
-                           'status': '不适用' if value < 0 else '外推参考' if not in_range else
-                           '整链参考' if chain else '仅供参考' if reference else '可参考'})
+                           'reliability': 'low' if low_reliability else 'normal',
+                           'reliability_hint': hint,
+                           'status': '不可用' if not available else '不适用' if negative else
+                           '外推参考' if not in_range else '整链参考' if chain else
+                           '仅供参考' if reference else '可参考'})
+        if not any(item['available'] for item in papers):
+            raise ValueError('输入导致预测数值超出可计算范围，请检查指标与单位。')
+        unavailable = [item['name'] for item in papers if not item['available']]
+        if unavailable:
+            warnings.append('以下纸张指标超出可计算范围，已标记不可用：' + '、'.join(unavailable) + '。')
         return {'model_version': self.version, 'mode': 'degree' if chain else 'fiber',
                 'species': species, 'species_name': model['species_cn'], 'sample_count': model['n'],
                 'input': {'degree': degree} if chain else {'features': dict(features)},

@@ -191,8 +191,21 @@ export function createPulp(canvas: HTMLCanvasElement, options: PulpOptions = {})
   let prog: WebGLProgram | null = null;
   let buf: WebGLBuffer | null = null;
   const U: Partial<Record<UniformName, WebGLUniformLocation | null>> = {};
+  const deleteGpuResources = () => {
+    try {
+      if (buf) ctx.deleteBuffer(buf);
+      if (prog) ctx.deleteProgram(prog);
+    } catch {
+      /* noop */
+    }
+    buf = null;
+    prog = null;
+  };
   // compile + link + upload the full-screen triangle; also used after a context restore
   const build = (): boolean => {
+    let vs: WebGLShader | null = null;
+    let fs: WebGLShader | null = null;
+    let nextProg: WebGLProgram | null = null;
     try {
       const deriv = !!ctx.getExtension("OES_standard_derivatives");
       const sh = (type: number, src: string) => {
@@ -200,17 +213,26 @@ export function createPulp(canvas: HTMLCanvasElement, options: PulpOptions = {})
         if (!s) return null;
         ctx.shaderSource(s, src);
         ctx.compileShader(s);
-        return ctx.getShaderParameter(s, ctx.COMPILE_STATUS) ? s : null;
+        if (!ctx.getShaderParameter(s, ctx.COMPILE_STATUS)) {
+          ctx.deleteShader(s);
+          return null;
+        }
+        return s;
       };
-      const vs = sh(ctx.VERTEX_SHADER, VERT),
-        fs = sh(ctx.FRAGMENT_SHADER, FRAG(deriv));
+      vs = sh(ctx.VERTEX_SHADER, VERT);
+      fs = sh(ctx.FRAGMENT_SHADER, FRAG(deriv));
       if (!vs || !fs) return false;
-      prog = ctx.createProgram();
-      if (!prog) return false;
-      ctx.attachShader(prog, vs);
-      ctx.attachShader(prog, fs);
-      ctx.linkProgram(prog);
-      if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) return false;
+      nextProg = ctx.createProgram();
+      if (!nextProg) return false;
+      ctx.attachShader(nextProg, vs);
+      ctx.attachShader(nextProg, fs);
+      ctx.linkProgram(nextProg);
+      if (!ctx.getProgramParameter(nextProg, ctx.LINK_STATUS)) {
+        ctx.deleteProgram(nextProg);
+        nextProg = null;
+        return false;
+      }
+      prog = nextProg;
       ctx.useProgram(prog);
       buf = ctx.createBuffer();
       ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
@@ -221,10 +243,15 @@ export function createPulp(canvas: HTMLCanvasElement, options: PulpOptions = {})
       for (const name of UNIFORMS) U[name] = ctx.getUniformLocation(prog, name);
       return true;
     } catch {
+      if (nextProg && nextProg !== prog) ctx.deleteProgram(nextProg);
       return false;
+    } finally {
+      if (vs) ctx.deleteShader(vs);
+      if (fs) ctx.deleteShader(fs);
     }
   };
   if (!build()) {
+    deleteGpuResources();
     loseContext();
     return null;
   }
@@ -360,6 +387,19 @@ export function createPulp(canvas: HTMLCanvasElement, options: PulpOptions = {})
     options.onRestored?.();
     wake();
   };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    stop();
+    window.removeEventListener("pointermove", onMove);
+    document.removeEventListener("visibilitychange", onVisibility);
+    window.removeEventListener("resize", onResize);
+    canvas.removeEventListener("webglcontextlost", onLost);
+    canvas.removeEventListener("webglcontextrestored", onRestored);
+    deleteGpuResources();
+    loseContext();
+  };
+
   canvas.addEventListener("webglcontextlost", onLost);
   canvas.addEventListener("webglcontextrestored", onRestored);
   window.addEventListener("pointermove", onMove, { passive: true });
@@ -371,7 +411,7 @@ export function createPulp(canvas: HTMLCanvasElement, options: PulpOptions = {})
     if (still) drawStill();
     else draw(0.016);
   } catch {
-    loseContext();
+    dispose();
     return null;
   }
   options.onReady?.();
@@ -395,21 +435,6 @@ export function createPulp(canvas: HTMLCanvasElement, options: PulpOptions = {})
       if (still) drawStill();
       else wake();
     },
-    dispose() {
-      disposed = true;
-      stop();
-      window.removeEventListener("pointermove", onMove);
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("resize", onResize);
-      canvas.removeEventListener("webglcontextlost", onLost);
-      canvas.removeEventListener("webglcontextrestored", onRestored);
-      try {
-        ctx.deleteBuffer(buf);
-        ctx.deleteProgram(prog);
-      } catch {
-        /* noop */
-      }
-      loseContext();
-    },
+    dispose,
   };
 }

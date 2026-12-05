@@ -6,10 +6,10 @@
 import { computed, onBeforeUnmount, ref } from "vue";
 import {
   get,
+  getAllPages,
   number,
   typeKeys,
   typeNames,
-  type ListResult,
   type Metadata,
   type Sample,
   type SampleType,
@@ -26,14 +26,6 @@ export interface CompositionItem {
   share: number;
   /** "打浆 0–34,000 r" / "针叶木 10%–90%", null when the samples carry no values */
   range: string | null;
-}
-
-async function all<T>(path: string, signal: AbortSignal): Promise<T[]> {
-  const first = await get<ListResult<T>>(path, { page_size: 500 }, signal);
-  const data = [...first.data];
-  for (let page = 2; page <= first.pagination.total_pages; page++)
-    data.push(...(await get<ListResult<T>>(path, { page_size: 500, page }, signal)).data);
-  return data;
 }
 
 function span(values: (number | null | undefined)[]) {
@@ -63,7 +55,7 @@ export function useIntroStats() {
     if (coreStatus.value !== "ready") {
       coreStatus.value = "loading";
       jobs.push(
-        Promise.all([get<Metadata>("metadata", {}, signal), all<Sample>("samples", signal)]).then(
+        Promise.all([get<Metadata>("metadata", {}, signal), getAllPages<Sample>("samples", {}, signal)]).then(
           ([meta, list]) => {
             if (signal.aborted) return;
             metadata.value = meta;
@@ -82,8 +74,8 @@ export function useIntroStats() {
       sourceStatus.value = "loading";
       jobs.push(
         Promise.all([
-          all<SourceUsage>("lineage", signal),
-          all<SourceObservation>("recycled/details", signal),
+          getAllPages<SourceUsage>("lineage", {}, signal),
+          getAllPages<SourceObservation>("recycled/details", {}, signal),
         ]).then(
           ([usages, observations]) => {
             if (signal.aborted) return;

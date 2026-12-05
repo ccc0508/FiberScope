@@ -262,7 +262,7 @@ watch(active, async () => {
   scrollToActive = false;
   await nextTick();
   const box = scroller.value,
-    option = box?.querySelector<HTMLElement>(`[id="${props.id}-${active.value}"]`);
+    option = box?.querySelector<HTMLElement>(`[id="${CSS.escape(`${props.id}-${active.value}`)}"]`);
   if (!box || !option) return;
   const item = option.getBoundingClientRect(),
     view = box.getBoundingClientRect(),
@@ -402,7 +402,9 @@ const GAP = 8,
 let naturalWidth = 0,
   naturalHeight = 0,
   lastRect = "",
-  frame = 0;
+  repositionRaf = 0;
+let triggerObserver: ResizeObserver | undefined;
+let trackingDesktop = false;
 function chromeInset(name: string) {
   return parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name)) || 0;
 }
@@ -441,13 +443,13 @@ function place() {
   el.style.setProperty("--filter-max-h", `${Math.max(140, Math.min(cap, room))}px`);
   el.style.setProperty("--filter-origin-x", `${Math.round(t.left + Math.min(t.width / 2, 48) - left)}px`);
 }
-/** keep the popover on its trigger while the page scrolls or the tile tilts; close it once
- *  the trigger slides under the fixed chrome */
-function follow() {
-  frame = requestAnimationFrame(follow);
+/** Keep the popover on its trigger via scroll (capture), resize and ResizeObserver instead
+ *  of a 60fps rAF polling loop; close it once the trigger slides under the fixed chrome. */
+function syncPosition() {
+  repositionRaf = 0;
   if (!open.value || sheet.value || !trigger.value) return;
   const t = trigger.value.getBoundingClientRect();
-  const key = `${t.left}|${t.top}|${t.width}|${window.innerWidth}|${window.innerHeight}`;
+  const key = `${t.left}|${t.top}|${t.width}|${t.height}|${window.innerWidth}|${window.innerHeight}`;
   if (key === lastRect) return;
   lastRect = key;
   if (
@@ -458,6 +460,34 @@ function follow() {
     return;
   }
   place();
+}
+function schedulePosition() {
+  if (!open.value || sheet.value || repositionRaf) return;
+  repositionRaf = requestAnimationFrame(syncPosition);
+}
+function onAnyScroll(event: Event) {
+  if (scroller.value && event.target === scroller.value) return;
+  schedulePosition();
+}
+function watchDesktopPlacement(on: boolean) {
+  if (on === trackingDesktop) return;
+  trackingDesktop = on;
+  if (on) {
+    window.addEventListener("scroll", onAnyScroll, { capture: true, passive: true });
+    window.addEventListener("resize", schedulePosition, { passive: true });
+    if (typeof ResizeObserver === "function") {
+      triggerObserver = new ResizeObserver(() => schedulePosition());
+      if (trigger.value) triggerObserver.observe(trigger.value);
+      triggerObserver.observe(document.documentElement);
+    }
+  } else {
+    window.removeEventListener("scroll", onAnyScroll, true);
+    window.removeEventListener("resize", schedulePosition);
+    triggerObserver?.disconnect();
+    triggerObserver = undefined;
+    cancelAnimationFrame(repositionRaf);
+    repositionRaf = 0;
+  }
 }
 function updateFades() {
   const box = scroller.value;
@@ -491,10 +521,10 @@ function onEnter(node: Element) {
     const end = query.value.length;
     searchInput.value?.setSelectionRange(end, end);
   }
-  if (!sheet.value) frame = requestAnimationFrame(follow);
+  if (!sheet.value) watchDesktopPlacement(true);
   // reveal the selected option without animating the scroll
   const box = scroller.value,
-    option = box?.querySelector<HTMLElement>(`[id="${props.id}-${active.value}"]`);
+    option = box?.querySelector<HTMLElement>(`[id="${CSS.escape(`${props.id}-${active.value}`)}"]`);
   if (box && option) {
     box.scrollTop = Math.max(0, option.offsetTop - box.clientHeight / 2 + option.offsetHeight / 2);
     updateFades();
@@ -527,7 +557,7 @@ function watchViewport(on: boolean) {
 }
 watch(open, (isOpen) => {
   if (!isOpen) {
-    cancelAnimationFrame(frame);
+    watchDesktopPlacement(false);
     watchViewport(false);
     dragY.value = 0;
     dragging.value = false;
@@ -588,7 +618,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener("pointerdown", outside, true);
   media?.removeEventListener("change", onMedia);
-  cancelAnimationFrame(frame);
+  watchDesktopPlacement(false);
   watchViewport(false);
 });
 </script>

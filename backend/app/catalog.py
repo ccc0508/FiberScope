@@ -55,8 +55,8 @@ VIEWS = {
     'beating': ViewSpec('v_beating_analysis',('experiment_code','display_order'),('material_code','min_revolutions','max_revolutions'),52,'core'),
     'blends': ViewSpec('v_blend_analysis',('display_order',),(),11,'core'),
     'fiber-paper': ViewSpec('v_fiber_paper_analysis',('canonical_code',),('sample_type','canonical_code'),61,'core'),
-    'recycled/cycles': ViewSpec('v_recycled_cycle_summary',('block_order','cycle_no'),('block_code','cycle_no'),47,'recycled'),
-    'recycled/details': ViewSpec('v_recycled_cycle_detail',('block_order','cycle_no','replicate_no'),('block_code','cycle_no'),131,'recycled'),
-    'quality': ViewSpec('v_recycled_data_quality',('source_row',),('block_code',),4),
+    'recycled/cycles': ViewSpec('v_recycled_cycle_summary',('dataset_code','block_order','cycle_no'),('block_code','cycle_no'),47,'recycled'),
+    'recycled/details': ViewSpec('v_recycled_cycle_detail',('dataset_code','block_order','cycle_no','replicate_no'),('block_code','cycle_no'),131,'recycled'),
+    'quality': ViewSpec('v_recycled_data_quality',('dataset_code','source_row'),('block_code',),4),
     'lineage': ViewSpec('v_data_lineage',('source_id','usage_type','canonical_code','display_code','material_code'),('canonical_code','usage_type','file_name'),257),
 }

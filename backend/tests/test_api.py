@@ -316,3 +316,155 @@ def test_database_and_unexpected_errors_log_request_id_and_stack(caplog):
     assert rid_503 in by_rid and by_rid[rid_503].exc_info is not None
     assert rid_500 in by_rid and by_rid[rid_500].exc_info is not None
     assert 'OperationalError' in caplog.text and 'RuntimeError' in caplog.text
+
+
+# ---- Unit tests (no database): CORS policy, metadata batching/cache, pool sizing, sort keys ----
+
+class _FakeResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return list(self.rows)
+
+    def __iter__(self):
+        return iter(self.rows)
+
+
+class _FakeConnection:
+    def __init__(self, log):
+        self.log = log
+
+    def execute(self, query, params=None):
+        text = query if isinstance(query, str) else query.as_string()
+        self.log.append((text, params))
+        if 'information_schema.columns' in text:
+            rows = []
+            for view in params[1]:
+                rows += [{'table_name': view, 'column_name': 'dataset_code'},
+                         {'table_name': view, 'column_name': f'{view}_value'}]
+            return _FakeResult(rows)
+        if 'count(' in text:
+            return _FakeResult([{'n': 7}])
+        if 'block_code' in text:
+            return _FakeResult([{'block_code': 'G01', 'block_name': '数据块01', 'block_order': 1,
+                                 'raw_material_grade': None, 'condition_label': None, 'metadata_status': 'unknown'}])
+        return _FakeResult([])
+
+
+class _FakePool:
+    instances = []
+
+    def __init__(self, conninfo, *, kwargs, min_size, max_size, timeout, open):
+        self.max_size = max_size
+        self.log = []
+        _FakePool.instances.append(self)
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def connection(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def manager():
+            yield _FakeConnection(self.log)
+        return manager()
+
+
+@pytest.fixture
+def fake_pool(monkeypatch):
+    import app.main as main_module
+    _FakePool.instances = []
+    monkeypatch.setattr(main_module, 'ConnectionPool', _FakePool)
+    return _FakePool
+
+
+@pytest.mark.parametrize('origins', [['*'], ['http://localhost:5173', '*'], ['https://*.example.com'], ['  ']])
+def test_cors_origins_reject_wildcards(origins):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, cors_origins=origins)
+
+
+def test_cors_exposes_request_id_header(fake_pool):
+    config = Settings(_env_file=None, cors_origins=['http://allowed.example'])
+    with TestClient(create_app(config)) as client:
+        response = client.get('/api/v1/missing', headers={'Origin': 'http://allowed.example'})
+        assert response.headers['access-control-allow-origin'] == 'http://allowed.example'
+        assert 'x-request-id' in response.headers['access-control-expose-headers'].lower()
+        foreign = client.get('/api/v1/missing', headers={'Origin': 'https://evil.example'})
+        assert 'access-control-allow-origin' not in foreign.headers
+
+
+def test_connection_pool_max_size_is_ten(fake_pool):
+    create_app(Settings(_env_file=None))
+    assert fake_pool.instances[-1].max_size == 10
+
+
+def test_metadata_batches_columns_in_one_snapshot_and_caches(fake_pool):
+    app = create_app(Settings(_env_file=None))
+    pool = fake_pool.instances[-1]
+    with TestClient(app) as client:
+        first = client.get('/api/v1/metadata')
+        assert first.status_code == 200, first.text
+        statements = [text for text, _ in pool.log]
+        assert statements[0] == 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'
+        column_queries = [(t, p) for t, p in pool.log if 'information_schema.columns' in t]
+        assert len(column_queries) == 1
+        text, params = column_queries[0]
+        assert 'ANY(%s)' in text and params[0] == 'fiber'
+        assert sorted(params[1]) == sorted(s.view for s in VIEWS.values())
+        body = first.json()
+        for name, spec in VIEWS.items():
+            assert body['views'][name]['columns'] == ['dataset_code', f'{spec.view}_value']
+            assert body['views'][name]['sort'] == list(spec.order)
+        assert body['counts']['samples'] == 7 and body['blocks'][0]['block_code'] == 'G01'
+        calls = len(pool.log)
+        second = client.get('/api/v1/metadata')
+        assert second.json() == body
+        assert len(pool.log) == calls  # served from the per-app cache
+
+
+def test_metadata_cache_is_per_app_and_expires(fake_pool, monkeypatch):
+    import app.main as main_module
+    clock = [1000.0]
+    monkeypatch.setattr(main_module.time, 'monotonic', lambda: clock[0])
+    app_a = create_app(Settings(_env_file=None, metadata_cache_seconds=60))
+    pool_a = fake_pool.instances[-1]
+    app_b = create_app(Settings(_env_file=None, metadata_cache_seconds=60))
+    pool_b = fake_pool.instances[-1]
+    with TestClient(app_a) as a, TestClient(app_b) as b:
+        a.get('/api/v1/metadata')
+        b.get('/api/v1/metadata')
+        assert pool_a.log and pool_b.log  # app B did not reuse app A's cache
+        calls = len(pool_a.log)
+        clock[0] += 59
+        a.get('/api/v1/metadata')
+        assert len(pool_a.log) == calls
+        clock[0] += 2
+        a.get('/api/v1/metadata')
+        assert len(pool_a.log) > calls
+
+
+def test_metadata_cache_disabled_with_zero_ttl(fake_pool):
+    app = create_app(Settings(_env_file=None, metadata_cache_seconds=0))
+    pool = fake_pool.instances[-1]
+    with TestClient(app) as client:
+        client.get('/api/v1/metadata')
+        calls = len(pool.log)
+        client.get('/api/v1/metadata')
+        assert len(pool.log) == 2 * calls
+
+
+def test_recycled_views_sort_by_dataset_first():
+    assert VIEWS['recycled/cycles'].order == ('dataset_code', 'block_order', 'cycle_no')
+    assert VIEWS['recycled/details'].order == ('dataset_code', 'block_order', 'cycle_no', 'replicate_no')
+    assert VIEWS['quality'].order == ('dataset_code', 'source_row')
+    _, query, _ = build_query('quality', Params())
+    assert 'ORDER BY "dataset_code", "source_row"' in query.as_string()

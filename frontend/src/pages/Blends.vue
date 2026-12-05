@@ -4,9 +4,9 @@ import { useRoute, useRouter } from "vue-router";
 import { Info, RefreshCw, TriangleAlert } from "lucide-vue-next";
 import {
   get,
+  getAllPages,
   number,
   type Metadata,
-  type ListResult,
   type Sample,
   type SampleType,
 } from "../api";
@@ -387,7 +387,7 @@ function pointKey(e: KeyboardEvent, r: BlendRow) {
   e.preventDefault();
   if (next)
     plotSvg.value
-      ?.querySelector<SVGGElement>(`[data-point="${next.canonical_code}"]`)
+      ?.querySelector<SVGGElement>(`[data-point="${CSS.escape(next.canonical_code)}"]`)
       ?.focus();
 }
 
@@ -467,14 +467,14 @@ async function load() {
   focused.value = null;
   try {
     const [data, meta, sampleData] = await Promise.all([
-      get<ListResult<BlendRow>>("blends", { page_size: 500 }, current.signal),
+      getAllPages<BlendRow>("blends", {}, current.signal),
       get<Metadata>("metadata", {}, current.signal),
-      get<ListResult<Sample>>("samples", { page_size: 500 }, current.signal),
+      getAllPages<Sample>("samples", {}, current.signal),
     ]);
     if (current.signal.aborted) return;
-    rows.value = data.data;
+    rows.value = data;
     metadata.value = meta;
-    samples.value = sampleData.data;
+    samples.value = sampleData;
   } catch (e) {
     if (!current.signal.aborted)
       error.value = e instanceof Error ? e.message : "数据读取失败";
