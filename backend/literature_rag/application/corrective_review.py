@@ -312,17 +312,14 @@ class CorrectiveReviewService:
                                 if r['id'] in blocked:
                                     r['reason']='已找到补查候选，但无法在原回答引用保护及长度预算内加入；缺口尚未解决。'
         last = trace['rounds'][-1]
-        rejected = {r['issue_index'] for r in last.get('rejected_issues', [])}
-        accepted = set(last.get('accepted_issue_indexes', [])) if last.get('accepted') else set()
         # Keep first-round gaps if the second review could not finish or validate its ledger.
         ledger = settled_requirements(last) if len(trace['rounds'])>1 and last.get('diagnosis_actions_validated') else requirements
-        # This ledger is already settled; accepted indexes belong to different rounds.
-        rejected=set();accepted=set()
-        unresolved = []
-        for r in ledger:
-            if (r['status'] in {'lookup', 'unresolved'} or rejected.intersection(r['issue_indexes'])
-                    or (r['status'] == 'edit' and not set(r['issue_indexes']) <= accepted)):
-                unresolved.append(dict(id=r['id'], requirement=r['requirement'], reason=r['reason']))
+        # This ledger is already settled; accepted/rejected indexes belong to earlier rounds.
+        unresolved = [
+            dict(id=r['id'], requirement=r['requirement'], reason=r['reason'])
+            for r in ledger
+            if r['status'] in {'lookup', 'unresolved'} or (r['status'] == 'edit' and bool(r['issue_indexes']))
+        ]
         incomplete = last.get('status') in {'failed', 'rejected', 'skipped'} or not last.get('diagnosis_valid')
         status = 'incomplete' if incomplete else 'unresolved' if unresolved else 'completed'
         notice = {'incomplete':'本次审校未完整完成，以下保留最近一次通过引用格式检查的回答。',
