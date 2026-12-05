@@ -236,8 +236,7 @@ def test_workflow_case_runs_as_development_with_sql_reference(monkeypatch, tmp_p
 
 @pytest.mark.parametrize("queries,score", [([], 100), (["an unexpected outbound query"], 0)])
 def test_intent_grades_answers_and_program_checks_separately(monkeypatch, queries, score):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
-    import evaluation_web_grade
+    from eval_runtime import evaluation_web_grade
 
     case = next(item for item in cases() if item["id"] == "FLOW01")
     answer = '{"date":"2026-11-25","weekday":"星期三"}'
@@ -265,8 +264,7 @@ def test_workflow_catalog_contains_both_dependency_directions():
 
 
 def test_holdout_grades_the_frozen_weights(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
-    import evaluation_web_grade
+    from eval_runtime import evaluation_web_grade
 
     reference = dict(checks=[dict(id="one", expected="first"), dict(id="two", expected="second")],
                      requires_original_figure=True, literature_evidence=[])
@@ -831,8 +829,16 @@ def test_runtime_manifest_covers_grading_scripts_and_review_switches(monkeypatch
     manifest = evaluation_catalog.runtime_manifest(config)
     relative = {path.relative_to(evaluation_catalog.ROOT).as_posix() for path in hashed
                 if path.is_relative_to(evaluation_catalog.ROOT)}
-    assert {"backend/app/experiment_semantics.json", "scripts/judge_qa_jev.py", "scripts/evaluation_groups.py",
-            "scripts/report_regression_baseline_20261106.py"} <= relative
+    assert {
+        "backend/app/experiment_semantics.json",
+        "backend/agent_runner.py",
+        "backend/eval_runtime/evaluation_web_grade.py",
+        "backend/eval_runtime/grade_agent_eightpapers_20261105.py",
+        "backend/eval_runtime/judge_qa_jev.py",
+        "backend/eval_runtime/evaluation_groups.py",
+        "backend/eval_runtime/report_regression_baseline_20261106.py",
+    } <= relative
+    assert not any(path.startswith("scripts/") for path in relative)
     assert manifest["configuration"]["RAG_QUERY_REWRITE_MODE"] == "hyde"
     assert all(manifest["configuration"][key] == "true" for key in
                ("RAG_EVIDENCE_REVIEW_ENABLED", "RAG_CORRECTIVE_REVIEW_ENABLED", "RAG_ANSWER_GUIDANCE_ENABLED"))

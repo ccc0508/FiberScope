@@ -74,7 +74,7 @@ def test_tool_worker_reports_child_failure_without_recording_raw_stderr(monkeypa
     import subprocess
 
     from literature_rag.diagnostics import TOOL_WORKER_ERROR_PREFIX, worker_exception_details
-    from scripts.run_literature_agent import run_tool_worker
+    from agent_runner import run_tool_worker
 
     error = OSError(12, "private provider message")
     error.__cause__ = MemoryError("private allocation message")
@@ -107,7 +107,7 @@ def test_tool_worker_discards_invalid_stderr_markers(monkeypatch, payload):
     import subprocess
 
     from literature_rag.diagnostics import TOOL_WORKER_ERROR_PREFIX
-    from scripts.run_literature_agent import run_tool_worker
+    from agent_runner import run_tool_worker
 
     stderr = TOOL_WORKER_ERROR_PREFIX.encode() + payload
     monkeypatch.setattr(subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], 1, b'', stderr))
@@ -121,7 +121,7 @@ def test_tool_worker_discards_invalid_stderr_markers(monkeypatch, payload):
 def test_tool_worker_distinguishes_bad_json_from_an_os_failure(monkeypatch):
     import subprocess
 
-    from scripts.run_literature_agent import run_tool_worker
+    from agent_runner import run_tool_worker
 
     monkeypatch.setattr(subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], 0, b'{', b''))
     assert run_tool_worker({"tool_call": {"tool": "read_table"}}, 2)["worker_diagnostic"] == {
@@ -341,7 +341,7 @@ def test_scoped_search_validates_ids_and_passes_filter(kit):
 
 
 def test_five_parallel_scoped_searches_register_in_request_order(tmp_path):
-    from scripts.run_literature_agent import execute_parallel_searches
+    from agent_runner import execute_parallel_searches
     from threading import Barrier, Event
 
     store = ToolTraceStore(tmp_path / 'traces.db')
@@ -388,7 +388,7 @@ def test_five_parallel_scoped_searches_register_in_request_order(tmp_path):
 @pytest.mark.parametrize('expand', [False, True])
 def test_same_paper_queries_share_eight_distinct_anchors_and_expand_once(tmp_path, expand):
     from threading import Barrier
-    from scripts.run_literature_agent import execute_parallel_searches
+    from agent_runner import execute_parallel_searches
 
     store = ToolTraceStore(tmp_path / 'traces.db')
     overlap = Barrier(2, timeout=5)
@@ -445,7 +445,7 @@ def test_same_paper_queries_share_eight_distinct_anchors_and_expand_once(tmp_pat
 
 
 def test_shared_search_keeps_fitting_seeds_and_reuses_a_shared_hit_for_uncovered_query():
-    from scripts.run_literature_agent import finalize_shared_search
+    from agent_runner import finalize_shared_search
 
     source = dict(chunk_id="common", text="x" * 3300)
     rankings = [[source, *[dict(chunk_id=f"a{i}", text="a" * 3300) for i in range(7)]], [source]]
@@ -473,7 +473,7 @@ def test_shared_search_preserves_structured_worker_failure(tmp_path, monkeypatch
 
     from literature_rag.config import Settings
     from literature_rag.domain import errors
-    from scripts.run_literature_agent import ROOT, finalize_shared_search, run_tool_worker
+    from agent_runner import ROOT, finalize_shared_search, run_tool_worker
 
     settings = Settings(_env_file=None, embedding_provider="openai", embedding_model="fake",
                         embedding_dimensions=3, embedding_api_key="test-only", llm_provider="openai",

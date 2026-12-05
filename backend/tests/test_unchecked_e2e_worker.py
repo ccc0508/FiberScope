@@ -1,7 +1,10 @@
 """Offline tests for the experimental bypass boundary; never calls providers."""
 import sys
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'backend'))
+_ROOT = Path(__file__).resolve().parents[2]
+for _dir in (_ROOT / 'backend', _ROOT / 'scripts'):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch

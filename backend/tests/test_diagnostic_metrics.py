@@ -1,6 +1,13 @@
 from decimal import Decimal
+from pathlib import Path
+import sys
 
 import pytest
+
+_SCRIPTS = str(Path(__file__).resolve().parents[2] / "scripts")
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
 from diagnostic_metrics import (
     digest,
     mixed_case,

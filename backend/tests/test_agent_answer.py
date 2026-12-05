@@ -93,6 +93,7 @@ def test_run_agent_answer_uses_isolated_stdin_and_allowlisted_env(monkeypatch, t
     result = agent_answer.run_agent_answer(config, question, run_id='test-dash-run')
     assert result['status'] == 'answered'
     assert captured['args'][:4] == [sys.executable, '-I', '-X', 'utf8']
+    assert captured['args'][4].replace('\\', '/').endswith('/backend/agent_runner.py')
     assert '--question-stdin' in captured['args']
     assert '--question' not in captured['args']
     assert question not in captured['args']
@@ -146,7 +147,7 @@ def test_run_literature_agent_cli_parses_dash_question_via_stdin(monkeypatch, tm
     import json
     import subprocess
     import sys
-    from scripts import run_literature_agent as cli
+    import agent_runner as cli
 
     captured = {}
 
@@ -169,10 +170,11 @@ def test_run_literature_agent_cli_parses_dash_question_via_stdin(monkeypatch, tm
     dash_question = '--not-an-option 纤维长度变化'
     monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps({'question': dash_question})))
     monkeypatch.setattr(sys, 'argv', [
-        'run_literature_agent.py', '--question-stdin', '--library', str(tmp_path), '--run-id', 'dash_stdin_test',
+        'agent_runner.py', '--question-stdin', '--library', str(tmp_path), '--run-id', 'dash_stdin_test',
     ])
     cli.main()
     assert captured['args'][:4] == [sys.executable, '-I', '-X', 'utf8']
+    assert captured['args'][4].replace('\\', '/').endswith('/backend/agent_runner.py')
     assert '--question-stdin' in captured['args']
     assert '--parent-pid' in captured['args']
     assert '--question' not in captured['args']
@@ -259,7 +261,7 @@ def test_run_literature_agent_propagates_termination_signal_to_child_tree(monkey
     import subprocess
     import sys
     import pytest
-    from scripts import run_literature_agent as cli
+    import agent_runner as cli
 
     killed = []
     registered = {}
@@ -295,7 +297,7 @@ def test_run_literature_agent_propagates_termination_signal_to_child_tree(monkey
     monkeypatch.setattr(subprocess, 'Popen', RunningChild)
     monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps({'question': 'signal propagation'})))
     monkeypatch.setattr(sys, 'argv', [
-        'run_literature_agent.py', '--question-stdin', '--library', str(tmp_path), '--run-id', 'sigterm_prop_test',
+        'agent_runner.py', '--question-stdin', '--library', str(tmp_path), '--run-id', 'sigterm_prop_test',
     ])
     with pytest.raises(SystemExit) as exc:
         cli.main()
@@ -306,7 +308,7 @@ def test_run_literature_agent_propagates_termination_signal_to_child_tree(monkey
 def test_linux_pdeathsig_registers_prctl_and_guards_parent_race(monkeypatch):
     import signal
     from types import SimpleNamespace
-    from scripts import run_literature_agent as cli
+    import agent_runner as cli
 
     prctl_calls = []
     self_kills = []
@@ -326,3 +328,35 @@ def test_linux_pdeathsig_registers_prctl_and_guards_parent_race(monkeypatch):
     assert cli._set_linux_pdeathsig(parent_pid=500, sig=signal.SIGTERM) is True
     assert prctl_calls == [(1, signal.SIGTERM)]
     assert self_kills == [(999, signal.SIGTERM)]
+
+
+def test_scripts_compatibility_shims_reexport_migrated_backend_modules():
+    import importlib
+    import importlib.util
+    import sys
+    from pathlib import Path
+    import agent_runner
+    from eval_runtime import (
+        evaluation_groups,
+        evaluation_web_grade,
+        grade_agent_eightpapers_20261105,
+        judge_qa_jev,
+        report_regression_baseline_20261106,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    assert importlib.import_module('scripts.run_literature_agent') is agent_runner
+    expected = {
+        'evaluation_web_grade': evaluation_web_grade,
+        'grade_agent_eightpapers_20261105': grade_agent_eightpapers_20261105,
+        'report_regression_baseline_20261106': report_regression_baseline_20261106,
+        'judge_qa_jev': judge_qa_jev,
+        'evaluation_groups': evaluation_groups,
+    }
+    for name, target in expected.items():
+        assert importlib.import_module(f'scripts.{name}') is target
+        spec = importlib.util.spec_from_file_location(f'_shim_check_{name}', root / 'scripts' / f'{name}.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert sys.modules.pop(f'_shim_check_{name}') is target
+        assert hasattr(mod, 'main')
