@@ -350,12 +350,14 @@ class EvaluationQueue:
         self.wake.set()
         return batch
 
-    def case_rows(self, db, batch, *, full=False, key=None):
-        fields = "e.*" if full else """e.id, e.status, e.error, e.run_id, e.duration_ms,
+    SUMMARY_FIELDS = """e.id, e.status, e.error, e.run_id, e.duration_ms,
             COALESCE(e.grading_duration_ms, json_extract(e.grade, '$.duration_ms')) AS grading_duration_ms,
             json_extract(e.spec, '$.group') AS group_name, json_extract(e.spec, '$.category') AS category,
             json_extract(e.grade, '$.score') AS original_score, json_extract(e.grade, '$.metrics') AS metrics_json,
             json_extract(e.answer, '$.status') AS answer_status, json_extract(e.answer, '$.answer') AS answer_text"""
+
+    def case_rows(self, db, batch, *, full=False, key=None):
+        fields = "e.*" if full else self.SUMMARY_FIELDS
         return db.execute(f"""SELECT {fields}, c.score AS calibrated_score FROM evaluations e
             LEFT JOIN calibrations c ON c.rowid=(SELECT max(rowid) FROM calibrations
                 WHERE batch=e.batch AND id=e.id) WHERE e.batch=? AND (? IS NULL OR e.id=?)
@@ -400,20 +402,62 @@ class EvaluationQueue:
     def detail(self, batch, *, include_metrics=True):
         with self.db() as db:
             run = self.batch(db, batch)
-            rows = self.case_rows(db, batch)
-            telemetry = self.telemetry(db, batch) if include_metrics else {}
-            usage = db.execute("""SELECT COALESCE(SUM(deepseek_tokens), 0) AS total_tokens,
+            telemetry = self.telemetry(db, batch) if include_metrics else None
+            return self._details(db, [run], telemetry={batch: telemetry})[0]
+
+    def history(self, suite, *, limit=100):
+        """Run summaries for the listing page over one connection and a fixed number of queries."""
+        with self.db() as db:
+            runs = db.execute("SELECT * FROM batches WHERE suite=? ORDER BY created_at DESC LIMIT ?",
+                              (suite, limit)).fetchall()
+            return self._details(db, runs)
+
+    def _details(self, db, runs, *, telemetry=None):
+        """Build run details for several batches at once; telemetry maps batch -> metrics (None skips them)."""
+        if not runs:
+            return []
+        telemetry = telemetry or {}
+        ids = [run["id"] for run in runs]
+        marks = ",".join("?" * len(ids))
+        rows = {key: [] for key in ids}
+        for row in db.execute(f"""SELECT e.batch AS batch_id, {self.SUMMARY_FIELDS}, c.score AS calibrated_score
+                FROM evaluations e LEFT JOIN calibrations c ON c.rowid=(SELECT max(rowid) FROM calibrations
+                    WHERE batch=e.batch AND id=e.id) WHERE e.batch IN ({marks})
+                ORDER BY e.batch, e.position""", ids):
+            rows[row["batch_id"]].append(row)
+        usage = {row["batch"]: row for row in db.execute(f"""SELECT batch,
+                COALESCE(SUM(deepseek_tokens), 0) AS total_tokens,
                 MAX(deepseek_usage_incomplete OR
                     (status IN ('answer_failed','interrupted') AND run_id IS NOT NULL AND answer IS NULL)
-                ) AS incomplete FROM evaluations WHERE batch=?""", (batch,)).fetchone()
+                ) AS incomplete FROM evaluations WHERE batch IN ({marks}) GROUP BY batch""", ids)}
+        # Ancestors are needed to find the batch that originally produced reused answers.
+        chain = f"""WITH RECURSIVE chain(id) AS (
+                SELECT id FROM batches WHERE id IN ({marks})
+                UNION SELECT b.parent FROM batches b JOIN chain ON b.id=chain.id WHERE b.parent IS NOT NULL)"""
+        known = {row["id"]: row for row in db.execute(
+            chain + " SELECT id, parent, manifest FROM batches WHERE id IN (SELECT id FROM chain)", ids)}
+        reused = {row["batch"] for row in db.execute(chain + """
+            SELECT DISTINCT child.batch AS batch FROM evaluations child
+            JOIN batches b ON b.id=child.batch
+            JOIN evaluations parent ON parent.batch=b.parent AND parent.id=child.id AND parent.run_id=child.run_id
+            WHERE child.batch IN (SELECT id FROM chain)""", ids)}
+        result = []
+        for run in runs:
             origin = run
-            while origin["parent"]:
-                reused = db.execute("""SELECT 1 FROM evaluations child JOIN evaluations parent
-                    ON parent.batch=? AND parent.id=child.id AND parent.run_id=child.run_id
-                    WHERE child.batch=? LIMIT 1""", (origin["parent"], origin["id"])).fetchone()
-                if not reused:
-                    break
-                origin = self.batch(db, origin["parent"])
+            while origin["parent"] and origin["id"] in reused:
+                if origin["parent"] not in known:
+                    raise HTTPException(404, "评测批次不存在。")
+                origin = known[origin["parent"]]
+            total = usage.get(run["id"])
+            result.append(self._run_detail(
+                run, origin, rows[run["id"]],
+                dict(total_tokens=total["total_tokens"] if total else 0,
+                     incomplete=bool(total["incomplete"]) if total else False),
+                telemetry.get(run["id"])))
+        return result
+
+    def _run_detail(self, run, origin, rows, usage, telemetry):
+        include_metrics = telemetry is not None
         snapshot = json.loads(run["snapshot"]) if run["snapshot"] else {}
         manifest = json.loads(origin["manifest"])
         scoring_manifest = json.loads(run["manifest"])
@@ -424,7 +468,7 @@ class EvaluationQueue:
         return dict(id=run["id"], created_at=run["created_at"], parent=run["parent"], suite=run["suite"], run_mode=run["run_mode"],
                     manifest=manifest, scoring_manifest=scoring_manifest,
                     database_fingerprint=snapshot.get("fingerprint"),
-                    deepseek_usage=dict(total_tokens=usage["total_tokens"], incomplete=bool(usage["incomplete"])),
+                    deepseek_usage=usage,
                     can_retry=(not batch_active) and any(item["can_retry"] for item in case_summaries),
                     can_rescore=(not batch_active) and any(item["can_rescore"] for item in case_summaries),
                     cases=case_summaries, telemetry=breakdown(case_summaries, telemetry) if include_metrics else None)
@@ -813,11 +857,7 @@ def router(config=None, admin_token=None):
 
     @routes.get("/runs")
     def listing(suite: Suite = "regression"):
-        with queue.db() as db:
-            ids = [row["id"] for row in db.execute(
-                "SELECT id FROM batches WHERE suite=? ORDER BY created_at DESC LIMIT 100", (suite,),
-            )]
-        return {"runs": [queue.detail(key, include_metrics=False) for key in ids]}
+        return {"runs": queue.history(suite)}
 
     @routes.get("/runs/{batch}")
     def get_run(batch: str):

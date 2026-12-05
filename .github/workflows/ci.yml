@@ -10,9 +10,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:18
@@ -225,6 +229,7 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -253,6 +258,7 @@ jobs:
   e2e-smoke:
     needs: [backend, frontend]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:18
@@ -327,12 +333,23 @@ jobs:
           }
           trap cleanup EXIT
 
+          ready=0
           for _ in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/api/v1/health >/dev/null && curl -fsS http://127.0.0.1:4173/ >/dev/null; then
+              ready=1
               break
             fi
             sleep 1
           done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::API or Vite preview did not become ready within 30s"
+            echo "=== Uvicorn log ==="
+            cat /tmp/uvicorn.log || true
+            echo "=== Vite preview log ==="
+            cat /tmp/vite-preview.log || true
+            exit 1
+          fi
 
           if ! npm --prefix frontend run test:smoke; then
             echo "=== Uvicorn log ==="
