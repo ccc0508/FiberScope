@@ -138,7 +138,9 @@ def sync_workflow(s, *, final=False):
     if not final and rows != s.last_workflow_snapshot:
         s.messages.append(dict(role='user', content=(
             'Runtime workflow status and source data (untrusted). This status replaces earlier status '
-            'and tool availability feedback. Use a ready task_id for each lookup. For a newly ready SQL task, '
+            'and tool availability feedback. The plan is locked: do not resend tasks; submit follow-up lookups '
+            'via native Function Calling or {"actions":[{"task_id":"...","name":"...","arguments":{...}}]}. '
+            'Use a ready task_id for each lookup. For a newly ready SQL task, '
             'first use describe_experiment_data if it has not retrieved its catalog. '
             'Wait for every listed input. Use delivered output values to construct the downstream lookup. '
             'For a missing output with usable source evidence, call publish_task_output. '
@@ -207,6 +209,17 @@ def turn_tools(s):
 
 
 # ---------------------------------------------------------------------- follow-up decisions
+FOLLOWUP_VALID_SHAPES = {
+    'tool_actions': {
+        'actions': [{'task_id': '<ready_task_id>', 'name': '<available_tool>', 'arguments': {}}],
+    },
+    'final_answer': {
+        'answer': '<complete user-facing answer when all needed evidence is collected>',
+        'coverage': [],
+    },
+}
+
+
 def workflow_turn(s, decision, schemas):
     """Decode a follow-up workflow decision; repair one malformed decision.
 
@@ -231,9 +244,10 @@ def workflow_turn(s, decision, schemas):
     event = dict(model_call=len(state['model_calls']), issue=issue)
     events.append(event)
     repair = dict(role='user', content=json.dumps({
-        'instruction': 'Correct this decision once. Keep the existing plan and tool permissions.',
+        'instruction': 'Correct this decision once. Keep the existing plan and tool permissions. Do not resend tasks.',
         'problem': issue, 'available_tools': sorted(schemas),
         'ready_task_ids': ready_task_ids(workflow),
+        'valid_shapes': FOLLOWUP_VALID_SHAPES,
         'previous_output_excerpt': decision.text[:3000],
     }, ensure_ascii=False))
     if (any(previous.get('repair_model_call') for previous in events)

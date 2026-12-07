@@ -580,3 +580,60 @@ def test_followup_tool_output_recovers_multiline_actions_and_bom_fence():
     assert workflow_tool_output('先查本地数据。', native=True) == ([], None)
     _, mixed_issue = workflow_tool_output(multiline_action, native=True)
     assert mixed_issue is not None
+
+
+def test_followup_tool_output_accepts_single_action_empty_tasks_and_action_types_while_keeping_guards():
+    from literature_rag.application.followup_tool_output import workflow_tool_output
+
+    single = json.dumps({
+        'task_id': 'sample',
+        'name': 'query_experiment_data',
+        'arguments': {'reason': 'fetch', 'sql': 'SELECT 1'},
+    })
+    actions, issue = workflow_tool_output(single, native=False)
+    assert issue is None and len(actions) == 1
+    assert actions[0] == {
+        'name': 'query_experiment_data',
+        'arguments': {'reason': 'fetch', 'sql': 'SELECT 1', 'task_id': 'sample'},
+    }
+    assert workflow_tool_output(single, native=True)[1] is not None
+
+    nested_single = json.dumps({
+        'name': 'query_experiment_data',
+        'arguments': {'task_id': 'sample', 'reason': 'fetch', 'sql': 'SELECT 1'},
+    })
+    nested_actions, nested_issue = workflow_tool_output(nested_single, native=False)
+    assert nested_issue is None and nested_actions == actions
+
+    empty_tasks = json.dumps({
+        'type': 'workflow',
+        'tasks': [],
+        'actions': [{'task_id': 'sample', 'name': 'query_experiment_data', 'arguments': {'reason': 'r', 'sql': 'SELECT 1'}}],
+    })
+    et_actions, et_issue = workflow_tool_output(empty_tasks, native=False)
+    assert et_issue is None and len(et_actions) == 1
+
+    for action_type in ('workflow_actions', 'actions'):
+        typed = json.dumps({
+            'type': action_type,
+            'actions': [{'task_id': 'sample', 'name': 'query_experiment_data', 'arguments': {'reason': 'r', 'sql': 'SELECT 1'}}],
+        })
+        t_actions, t_issue = workflow_tool_output(typed, native=False)
+        assert t_issue is None and len(t_actions) == 1
+
+    # Strict guards must remain intact.
+    nonempty_tasks = json.dumps({
+        'type': 'workflow',
+        'tasks': [{'id': 'sample'}],
+        'actions': [{'task_id': 'sample', 'name': 'query_experiment_data', 'arguments': {'reason': 'r', 'sql': 'SELECT 1'}}],
+    })
+    _, locked_issue = workflow_tool_output(nonempty_tasks, native=False)
+    assert locked_issue and 'Omit top-level tasks/plan' in locked_issue
+
+    assert workflow_tool_output(json.dumps({'type': 'workflow', 'tasks': []}), native=False)[1] is not None
+    assert workflow_tool_output(json.dumps({
+        'type': 'answer',
+        'actions': [{'task_id': 'sample', 'name': 'query_experiment_data', 'arguments': {'reason': 'r', 'sql': 'SELECT 1'}}],
+    }), native=False)[1] is not None
+    _, bare_sql_issue = workflow_tool_output(json.dumps({'sql': 'SELECT 1', 'reason': 'r'}), native=False)
+    assert bare_sql_issue and 'Missing tool name' in bare_sql_issue

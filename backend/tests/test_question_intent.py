@@ -677,3 +677,43 @@ def test_empty_response_retries_without_json_mode_and_preserves_schema_repair_ch
     first_only, prompts4, _ = run("你好", "   \n ", first_round_only=True)
     assert first_only["stop_reason"] == "initial_decision_format_failed"
     assert len(prompts4) == 1 and "first_decision_recovery" not in first_only
+
+
+@pytest.mark.parametrize("variant", ["single_action", "empty_tasks_workflow", "workflow_actions_type"])
+def test_followup_single_action_empty_tasks_and_workflow_actions_execute_without_repair(variant):
+    quote = "查试验样本记录"
+    proposed = propose("sample", action("query_experiment_data", reason="Fetch", sql=SQL))
+    if variant == "single_action":
+        followup = proposed
+    elif variant == "empty_tasks_workflow":
+        followup = dict(type="workflow", tasks=[], actions=[proposed])
+    else:
+        followup = dict(type="workflow_actions", actions=[proposed])
+    state, prompts, executed = run(
+        quote,
+        decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        followup,
+        finish("结果为 8000 转 [1]。"),
+    )
+    assert state["status"] == "completed", state
+    assert "followup_tool_recoveries" not in state
+    assert len(prompts) == 3
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+def test_followup_nonempty_tasks_stays_rejected_and_repair_includes_valid_shapes():
+    quote = "查试验样本记录"
+    proposed = propose("sample", action("query_experiment_data", reason="Fetch", sql=SQL))
+    state, prompts, executed = run(
+        quote,
+        decision(task("sample", "sql", quote), actions=[propose("sample", directory())]),
+        decision(task("sample", "sql", quote), actions=[proposed]),
+        dict(actions=[proposed]),
+        finish("结果为 8000 转 [1]。"),
+    )
+    assert state["status"] == "completed", state
+    assert state["followup_tool_recoveries"][0]["status"] == "repaired"
+    repair_msg = prompts[2]["messages"][-1]["content"]
+    assert "Omit top-level tasks/plan" in repair_msg
+    assert "valid_shapes" in repair_msg
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]

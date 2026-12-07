@@ -60,6 +60,23 @@ def _loads_with_newline_recovery(body):
         raise
 
 
+FOLLOWUP_ACTION_TYPES = frozenset({"workflow", "workflow_actions", "actions"})
+LOCKED_PLAN_MESSAGE = (
+    "The plan is already locked. Omit top-level tasks/plan and submit only "
+    '{"actions": [{"task_id": "...", "name": "...", "arguments": {...}}]} '
+    "(or native Function Calling), or finalize the answer."
+)
+
+
+def _is_single_action_payload(payload):
+    keys = payload.keys()
+    return (
+        (keys == {"task_id", "name", "arguments"} or keys == {"name", "arguments"})
+        and isinstance(payload.get("name"), str)
+        and isinstance(payload.get("arguments"), dict)
+    )
+
+
 def workflow_tool_output(text, *, native=False):
     raw = text or ""
     body = _strip_json_fence(raw)
@@ -82,9 +99,16 @@ def workflow_tool_output(text, *, native=False):
         if native:
             return [], None
         return [], "The decision must be a JSON object."
-    if payload.get("plan") is not None or "tasks" in payload:
-        return [], "The plan is already locked. Submit actions for its ready tasks or finalize the answer."
+    has_nonempty_tasks = "tasks" in payload and not (isinstance(payload["tasks"], list) and not payload["tasks"])
+    if payload.get("plan") is not None or has_nonempty_tasks:
+        return [], LOCKED_PLAN_MESSAGE
+    if "tasks" in payload and "actions" not in payload:
+        return [], LOCKED_PLAN_MESSAGE
     if "actions" not in payload:
+        if _is_single_action_payload(payload):
+            if native:
+                return [], "Submit either tool requests or an answer, using one tool-call channel."
+            return [decode_workflow_action(payload, allow_nested_binding=True)], None
         if not native and isinstance(payload.get("answer"), str) and payload["answer"].strip():
             return [], None
         if native and not payload.get("answer"):
@@ -98,7 +122,8 @@ def workflow_tool_output(text, *, native=False):
     if native or payload.get("answer"):
         return [], "Submit either tool requests or an answer, using one tool-call channel."
     actions = payload["actions"]
-    if (payload.keys() - {"plan", "actions", "answer", "type"} or payload.get("type", "workflow") != "workflow"
+    if (payload.keys() - {"plan", "actions", "answer", "type", "tasks"}
+            or payload.get("type", "workflow") not in FOLLOWUP_ACTION_TYPES
             or not isinstance(actions, list)
             or not 1 <= len(actions) <= 16 or payload.get("answer", "") != ""):
         return [], "Use a non-empty actions array of {task_id, name, arguments} objects with no additional fields."
