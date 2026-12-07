@@ -159,6 +159,29 @@ def test_first_round_total_failure_remains_in_denominator():
     assert aggregated["first_plan"]["covered_intents"] == 0
 
 
+def test_telemetry_counts_initial_empty_retry_in_planning_and_selects_final_accepted_plan():
+    case = next(case for case in intent_cases() if case["id"] == "FLOW03")
+    calls = [
+        dict(stage="decide", status="failed", usage={"prompt_tokens": 100, "completion_tokens": 20}),
+        dict(stage="initial_empty_retry", status="failed", usage={"prompt_tokens": 110, "completion_tokens": 30}),
+        dict(stage="initial_format_repair", status="completed", usage={"prompt_tokens": 120, "completion_tokens": 40},
+             calls=[{"name": "declare_question_tasks", "arguments": {"type": "workflow", "tasks": [
+                 {"kind": "literature", "source_quote": "粗度的单位，并引用原表"},
+                 {"kind": "direct", "source_quote": "今天星期几"},
+             ]}}]),
+    ]
+    assert token_usage(calls)["planning"] == dict(
+        calls=3, input=330, output=90, missing_input=0, missing_output=0,
+    )
+    result = {"model_calls": calls, "question_intent": {
+        "status": "locked", "tasks": calls[2]["calls"][0]["arguments"]["tasks"],
+    }}
+    assert plan_counts(result, case["reference"])["matched_tasks"] == 0
+    assert plan_counts(result, case["reference"], accepted=True) == dict(
+        matched_tasks=2, recalled_tasks=2, proposed_tasks=2, expected_tasks=2, covered_intents=3, expected_intents=3,
+    )
+
+
 def test_tokens_handle_non_string_text_without_error():
     calls = [
         dict(stage="decide", usage={"prompt_tokens": 10, "completion_tokens": 5}),

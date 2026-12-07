@@ -59,10 +59,18 @@ def decode_initial_decision(raw, usage, finish_reason):
 
     if finish_reason == 'length':
         fail('output_truncated')
-    wrapped = re.fullmatch(r'\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*', raw, re.I | re.S)
+    wrapped = re.fullmatch(r'\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n?\s*```\s*', raw, re.I | re.S)
     body = wrapped[1] if wrapped else raw
     try:
         payload = json.loads(body, object_pairs_hook=initial_fields)
+        if isinstance(payload, dict) and payload.get('type') == 'answer':
+            dropped = False
+            for key in ('tasks', 'actions'):
+                if key in payload and isinstance(payload[key], list) and not payload[key]:
+                    payload.pop(key)
+                    dropped = True
+            if dropped:
+                normalizations.append('dropped_empty_workflow_fields_on_answer')
         decision = FIRST_DECISION.validate_python(payload)
     except ValidationError as error:
         fail(validation_message(error))
@@ -87,6 +95,8 @@ def decode_initial_decision(raw, usage, finish_reason):
 
 
 class ChatAgentAdapter:
+    supports_initial_json_mode_fallback = True
+
     def __init__(self, settings, client=None):
         self.settings=settings
         self.client=client or OpenAI(api_key=settings.llm_api_key.get_secret_value(),
@@ -117,25 +127,31 @@ class ChatAgentAdapter:
         decision_schema['$defs']['FirstWorkflow']['properties']['actions']['items'] = action_schema
         contract = (
             FIRST_DECISION_GUIDANCE +
-            '\n\nFirst decision JSON protocol. Return one object conforming to this decision schema. '
-            'For type=answer return the complete answer in its requested format. '
-            'For type=workflow return tasks and actions as separate arrays. '
+            '\n\nFirst decision JSON protocol. Return ONLY one valid JSON object conforming to this decision schema (never plain text or blank whitespace). '
+            'Top-level "type" must be "answer" or "workflow" (never "clarify" or "json_object"). '
+            'For type="answer", return ONLY {"type":"answer","answer":"..."} in its requested format with no "tasks" or "actions" fields. '
+            'For type="workflow", return {"type":"workflow","tasks":[...],"actions":[...]} as separate arrays; clarification uses task kind="clarify" inside tasks. '
             'An action is {"task_id":"ready_task_id","name":"exact_tool_name","arguments":{...}}. '
             'Use lookup parameters only inside arguments: omit the fixed tool field and runtime bindings. '
             'Never guess the result of another task. '
             'Decision schema: ' + json.dumps(decision_schema, ensure_ascii=False, separators=(',', ':')) +
-            '\nAvailable local lookup schemas: ' + json.dumps(operations, ensure_ascii=False, separators=(',', ':'))
+            '\nAvailable local lookup schemas: ' + json.dumps(operations, ensure_ascii=False, separators=(',', ':')) +
+            '\nMinimal valid JSON examples:\n'
+            '1) Direct answer or direct clarification (no local tools): {"type":"answer","answer":"..."}\n'
+            '2) Local workflow: {"type":"workflow","tasks":[{"id":"t1","kind":"literature","source_quote":"...","goal":"...","depends_on":[]}],"actions":[{"task_id":"t1","name":"search_literature","arguments":{"query":"...","reason":"..."}}]}'
         )
         system = dict(messages[0], content=messages[0]['content'] + contract)
         return [system, *messages[1:]]
 
-    def decide_initial(self, messages, schemas, timeout, max_tokens):
+    def decide_initial(self, messages, schemas, timeout, max_tokens, *, json_mode=True):
         """Return intent and executable first lookups in one structured response."""
-        response = self.client.chat.completions.create(
+        params = dict(
             model=self.settings.llm_model, messages=messages,
-            response_format={'type': 'json_object'}, max_tokens=max_tokens, timeout=timeout,
-            **self._model_options(),
+            max_tokens=max_tokens, timeout=timeout, **self._model_options(),
         )
+        if json_mode:
+            params['response_format'] = {'type': 'json_object'}
+        response = self.client.chat.completions.create(**params)
         choice = response.choices[0]
         return decode_initial_decision(choice.message.content or '', provider_usage(response), choice.finish_reason)
 

@@ -98,13 +98,16 @@ class AgentRunSession:
         return self.model_calls_used() >= self.model_limit - self.closing_calls or self.tool_count >= self.tool_limit
 
     # ------------------------------------------------------------------ model call
-    def model(self, stage, schemas, *, context=None, initial=False):
+    def model(self, stage, schemas, *, context=None, initial=False, json_mode=True):
         loop, b, state = self.loop, self.b, self.state
         context = self.messages if context is None else context
         decide = loop.adapter.decide
+        call_kwargs = {}
         if initial and hasattr(loop.adapter, 'decide_initial'):
             context = loop.adapter.initial_context(context, schemas)
             decide = loop.adapter.decide_initial
+            if not json_mode and getattr(loop.adapter, 'supports_initial_json_mode_fallback', False):
+                call_kwargs['json_mode'] = False
         remaining = self.deadline - loop.clock()
         if remaining <= 0:
             raise TimeoutError()
@@ -125,7 +128,7 @@ class AgentRunSession:
         self.save()
         started = loop.clock() if self.first_round_only and initial else None
         try:
-            d = decide(context, schemas, remaining, output_tokens)
+            d = decide(context, schemas, remaining, output_tokens, **call_kwargs)
             entry.update(status='completed', usage=d.usage, finish_reason=d.finish_reason,
                          text=d.text, calls=[dict(id=c.id, name=c.name, arguments=c.arguments) for c in d.calls])
             for call_entry, call in zip(entry['calls'], d.calls, strict=True):

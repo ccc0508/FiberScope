@@ -612,3 +612,68 @@ def test_failed_followup_repair_does_not_leave_dangling_repair_prompt_before_fin
     assert not any("Correct this decision once." in str(msg.get("content", "")) for msg in finalize_messages)
     assert finalize_messages[-1]["role"] == "user"
     assert "Evidence collection has ended." in finalize_messages[-1]["content"]
+
+
+def test_direct_answer_drops_empty_workflow_fields_but_rejects_nonempty_ones():
+    state, prompts, executed = run(
+        "刚才那个结果为什么变差了？",
+        dict(type="answer", answer="缺少前文上下文，请补充指标与对比条件。", tasks=[], actions=[]),
+    )
+    assert state["status"] == "completed" and not executed and len(prompts) == 1
+    assert "first_decision_recovery" not in state
+    assert state["answer"] == "缺少前文上下文，请补充指标与对比条件。"
+    assert state["model_calls"][0]["format_normalizations"] == ["dropped_empty_workflow_fields_on_answer"]
+
+    rejected, prompts2, _ = run(
+        "查论文宽度",
+        dict(type="answer", answer="直接答", tasks=[task("paper", "literature", "查论文宽度")], actions=[]),
+        dict(type="answer", answer="修正后的直接回答。"),
+    )
+    assert rejected["status"] == "completed" and len(prompts2) == 2
+    assert rejected["first_decision_recovery"]["status"] == "repaired"
+    assert rejected["answer"] == "修正后的直接回答。"
+
+
+def test_empty_response_retries_without_json_mode_and_preserves_schema_repair_chance():
+    # 1) Blank initial output recovers on clean non-json-mode retry (including empty tasks/actions).
+    state, prompts, executed = run(
+        "刚才那个结果为什么变差了？",
+        "   \n\n   \t  ",
+        dict(type="answer", answer="请补充所指指标和条件。", tasks=[], actions=[]),
+    )
+    assert state["status"] == "completed" and not executed and len(prompts) == 2
+    assert prompts[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in prompts[1]
+    assert "previous_output_excerpt" not in prompts[1]["messages"][-1]["content"]
+    assert "valid_shapes" in prompts[1]["messages"][-1]["content"]
+    assert state["first_decision_recovery"]["empty_retry"] == "succeeded"
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert [c["stage"] for c in state["model_calls"]] == ["decide", "initial_empty_retry"]
+    assert state["answer"] == "请补充所指指标和条件。"
+
+    # 2) Blank initial output followed by schema mistake (type="clarify") still gets one schema repair.
+    recovered, prompts2, _ = run(
+        "刚才那个结果为什么变差了？",
+        "   \n  ",
+        dict(type="clarify", tasks=[task("c1", "clarify", "刚才那个结果为什么变差了？", clarification="请说明具体指标")]),
+        dict(type="answer", answer="缺少前文上下文，请补充指标。"),
+    )
+    assert recovered["status"] == "completed" and len(prompts2) == 3
+    assert [c["stage"] for c in recovered["model_calls"]] == ["decide", "initial_empty_retry", "initial_format_repair"]
+    assert recovered["first_decision_recovery"]["empty_retry"] == "failed"
+    assert recovered["first_decision_recovery"]["status"] == "repaired"
+    assert "clarify" in prompts2[2]["messages"][-1]["content"]
+    assert "valid_shapes" in prompts2[2]["messages"][-1]["content"]
+    assert recovered["answer"] == "缺少前文上下文，请补充指标。"
+
+    # 3) Repeated blank output stops without a redundant third call.
+    failed, prompts3, _ = run("你好", "   \n ", "  \t ")
+    assert failed["status"] == "failed"
+    assert failed["stop_reason"] == "initial_decision_format_failed"
+    assert len(prompts3) == 2
+    assert [c["stage"] for c in failed["model_calls"]] == ["decide", "initial_empty_retry"]
+
+    # 4) first_round_only never retries blank output.
+    first_only, prompts4, _ = run("你好", "   \n ", first_round_only=True)
+    assert first_only["stop_reason"] == "initial_decision_format_failed"
+    assert len(prompts4) == 1 and "first_decision_recovery" not in first_only

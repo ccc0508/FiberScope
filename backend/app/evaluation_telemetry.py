@@ -10,6 +10,9 @@ from literature_rag.application.unified_research import extract_research_submiss
 
 PHASES = ("planning", "execution", "answer")
 TELEMETRY_VERSION = 4
+PLANNING_STAGES = {"route", "route_format_repair", "initial_empty_retry", "initial_format_repair"}
+INITIAL_REPAIR_STAGES = {"initial_empty_retry", "initial_format_repair"}
+INITIAL_PLAN_STAGES = {"decide"} | INITIAL_REPAIR_STAGES
 FINAL_STAGES = {"finalize", "review", "citation_repair", "result_repair", "research_format_repair", "synthesis_review",
                 "synthesis_review_format_repair", "synthesis"}
 TOOL_ROLES = {tool: role for role, tools in EVIDENCE_LOOKUP_TOOLS.items() for tool in tools}
@@ -26,7 +29,7 @@ def token_usage(calls):
     totals = {phase: dict(calls=0, input=0, output=0, missing_input=0, missing_output=0) for phase in PHASES}
     for index, call in enumerate(calls):
         stage = call.get("stage")
-        phase = "planning" if stage in {"route", "route_format_repair", "initial_format_repair"} or (index == 0 and stage == "decide") else "execution"
+        phase = "planning" if stage in PLANNING_STAGES or (index == 0 and stage == "decide") else "execution"
         if stage in FINAL_STAGES or call.get("phase") == "answer":
             phase = "answer"
         elif index and stage in {"decide", "followup_tool_format_repair"} and not call.get("calls"):
@@ -57,8 +60,9 @@ def plan_counts(result, reference, *, accepted=False):
     task_requirements = defaultdict(list)
     for need in expected:
         task_requirements[need["task"]].append(need)
-    selected = next((item for item in calls if item.get("stage") == "initial_format_repair"), calls[0]) if accepted else calls[0]
-    if selected.get("stage") not in {"decide", "initial_format_repair"}:
+    repaired = [item for item in calls if item.get("stage") in INITIAL_REPAIR_STAGES]
+    selected = (repaired[-1] if repaired else calls[0]) if accepted else calls[0]
+    if selected.get("stage") not in INITIAL_PLAN_STAGES:
         return None
     actions = selected.get("calls") or []
     plan = next((item.get("arguments", {}) for item in actions if item.get("name") == PLAN_TOOL), None)

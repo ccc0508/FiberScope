@@ -13,6 +13,25 @@ from .tools import SCHEMAS
 
 
 # ---------------------------------------------------------------------- first turn
+INITIAL_VALID_SHAPES = {
+    'direct_answer': {
+        'type': 'answer',
+        'answer': '<complete answer or direct clarification; omit tasks and actions>',
+    },
+    'workflow': {
+        'type': 'workflow',
+        'tasks': [{
+            'id': 't1',
+            'kind': 'sql | literature | direct | clarify',
+            'source_quote': '<exact span of user question>',
+            'goal': '<concise deliverable>',
+            'depends_on': [],
+        }],
+        'actions': [],
+    },
+}
+
+
 def validate_initial_plan(decision, question):
     """Return the validated workflow plan of a first decision, or ``None`` for a direct answer."""
     plan = next((call.arguments for call in decision.calls if call.name == PLAN_TOOL), None)
@@ -22,38 +41,84 @@ def validate_initial_plan(decision, question):
     return plan
 
 
+def _validate_or_wrap(s, decision):
+    try:
+        return validate_initial_plan(decision, s.question)
+    except ValueError as error:
+        entry = s.state['model_calls'][-1]
+        if entry['status'] != 'completed':
+            raise
+        entry['decision_validation'] = str(error)
+        raise InitialDecisionFormatError(
+            str(error), decision.message.get('content', ''), decision.usage, decision.finish_reason,
+        ) from error
+
+
+def _can_retry_initial(s, extra_message):
+    return not (
+        len(s.state['model_calls']) >= s.model_limit - s.closing_calls
+        or s.deadline - s.clock() <= s.b.reserve_seconds
+        or s.size(s.messages + [extra_message]) >= s.stop_threshold
+    )
+
+
 def initial_decision(s, schemas):
-    """Request the first decision; repair one malformed decision when budget permits."""
-    state, b, messages = s.state, s.b, s.messages
+    """Request the first decision; recover from blank JSON-mode output and one malformed decision."""
+    state, messages = s.state, s.messages
     try:
         decision = s.model('decide', schemas, initial=True)
-        return decision, validate_initial_plan(decision, s.question)
-    except (InitialDecisionFormatError, ValueError) as error:
-        # Only decisions that reached parsing/plan validation can be repaired.
-        if not isinstance(error, InitialDecisionFormatError):
-            entry = state['model_calls'][-1]
-            if entry['status'] != 'completed':
-                raise
-            entry['decision_validation'] = str(error)
-            error = InitialDecisionFormatError(str(error), decision.message.get('content', ''),
-                                               decision.usage, decision.finish_reason)
+        return decision, _validate_or_wrap(s, decision)
+    except InitialDecisionFormatError as error:
         if s.first_round_only:
             raise error
         recovery = state['first_decision_recovery'] = dict(initial_error=error.code, status='pending')
+        active_error = error
+        if error.code == 'empty_response':
+            retry_prompt = dict(role='user', content=json.dumps({
+                'instruction': (
+                    'Your previous response was blank whitespace. Return ONLY one valid JSON object now, '
+                    'with no blank output or surrounding prose. Top-level "type" must be "answer" or "workflow". '
+                    'Keep the original user scope, dependencies, and independent tasks. Use offered local tools only.'
+                ),
+                'problem': 'empty_response',
+                'valid_shapes': INITIAL_VALID_SHAPES,
+            }, ensure_ascii=False))
+            if not _can_retry_initial(s, retry_prompt):
+                recovery['status'] = 'skipped_budget'
+                raise error
+            recovery['empty_retry'] = 'pending'
+            try:
+                retried = s.model('initial_empty_retry', schemas, context=[*messages, retry_prompt],
+                                  initial=True, json_mode=False)
+                plan = _validate_or_wrap(s, retried)
+            except InitialDecisionFormatError as retry_error:
+                recovery['empty_retry'] = 'failed'
+                recovery['empty_retry_error'] = str(retry_error)
+                if retry_error.code == 'empty_response':
+                    recovery.update(status='failed', repair_error=str(retry_error))
+                    raise error from retry_error
+                active_error = retry_error
+            else:
+                recovery.update(empty_retry='succeeded', status='repaired')
+                return retried, plan
+
         repair = dict(role='user', content=json.dumps({
-            'instruction': ('Correct the first decision. Keep the original user scope, dependencies, and '
-                            'independent tasks. Use the offered local tools only.'),
-            'problem': error.code,
-            'previous_output_excerpt': error.raw[:6000],
+            'instruction': (
+                'Correct the first decision. Return ONLY one valid JSON object whose top-level "type" is '
+                '"answer" or "workflow". Keep the original user scope, dependencies, and independent tasks. '
+                'Use the offered local tools only.'
+            ),
+            'problem': active_error.code,
+            'previous_output_excerpt': active_error.raw[:6000],
+            'valid_shapes': INITIAL_VALID_SHAPES,
         }, ensure_ascii=False))
-        if (len(state['model_calls']) >= s.model_limit - s.closing_calls
-                or s.deadline - s.clock() <= b.reserve_seconds or s.size(messages + [repair]) >= s.stop_threshold):
+        if not _can_retry_initial(s, repair):
             recovery['status'] = 'skipped_budget'
             raise error
         try:
             corrected = s.model('initial_format_repair', schemas, context=[*messages, repair], initial=True)
-            plan = validate_initial_plan(corrected, s.question)
-        except (InitialDecisionFormatError, ValueError) as corrected_error:
+            plan = _validate_or_wrap(s, corrected)
+        except InitialDecisionFormatError as corrected_error:
             recovery.update(status='failed', repair_error=str(corrected_error))
             raise error from corrected_error
         recovery['status'] = 'repaired'

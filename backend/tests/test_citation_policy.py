@@ -1,4 +1,6 @@
-from literature_rag.application.citation_policy import answer_citation_issues, citation_records, invalid_references
+from literature_rag.application.citation_policy import (
+    answer_citation_issues, citation_records, invalid_references, normalize_fullwidth_citations,
+)
 from literature_rag.application.agent_loop import AgentLoop, AgentBudget
 from literature_rag.adapters.providers.agent_chat import ToolCall, Decision, ChatAgentAdapter
 
@@ -129,3 +131,51 @@ def test_scientific_zero_intervals_and_year_ranges_are_not_falsely_flagged():
     assert invalid_references('异常引用 [0] [1,2] [1-3] [99] [T15] [txt_ab12]', {'[1]'}) == [
         '[0]', '[1,2]', '[1-3]', '[99]', '[T15]', '[txt_ab12]',
     ]
+
+
+def test_normalize_fullwidth_citations_canonicalizes_only_allowed_fullwidth_refs():
+    allowed = {'[1]', '[2]'}
+    normalized, count = normalize_fullwidth_citations('结论［1］［２］，以及［2]和[１]与标准[1]。', allowed)
+    assert normalized == '结论[1][2]，以及[2]和[1]与标准[1]。'
+    assert count == 4
+
+    for unchanged in ('结论［99］', '结论［０］', '结论[\u200b1\u200b]', '结论[ 1 ]', '结论[₉]', '结论［1,2］'):
+        out, n = normalize_fullwidth_citations(unchanged, allowed)
+        assert out == unchanged and n == 0
+        assert invalid_references(out, allowed), unchanged
+
+
+def test_answer_citation_issues_reports_format_hint_for_non_canonical_allowed_refs():
+    delivered = {'[1]': dict(kind='source_text')}
+    report = dict(items=[dict(requirement=dict(role='literature'), status='verified', reported=dict(refs=['[1]']))])
+    for sample in ('结论 ［１］。', '结论 [ 1 ]。', '结论 [\u200b1\u200b]。'):
+        issues = answer_citation_issues(sample, delivered, report)
+        assert issues['non_canonical_format_refs']
+        assert 'ASCII' in issues['format_hint']
+
+    unknown = answer_citation_issues('结论 [99]。', delivered, report)
+    assert unknown == {'invalid_refs': ['[99]'], 'missing_literature_citations': True}
+
+
+def test_agent_loop_canonicalizes_allowed_fullwidth_citations_without_extra_repair_call():
+    r, _ = run_case('61 rows ［1］。', 'unused')
+    assert r['status'] == 'completed'
+    assert r['answer'] == '61 rows [1]。'
+    assert r['citation_validation']['status'] == 'passed'
+    assert r['citation_validation']['normalizations'] == ['fullwidth_citation_brackets']
+    assert len(r['model_calls']) == 3
+
+    bad, _ = run_case('61 rows ［99］。', '61 rows ［1］。')
+    assert bad['status'] == 'completed'
+    assert bad['answer'] == '61 rows [1]。'
+    assert bad['citation_validation']['status'] == 'repaired'
+    assert bad['citation_validation']['normalizations'] == ['fullwidth_citation_brackets_on_repair']
+    assert len(bad['model_calls']) == 4
+
+    spaced, adapter = run_case('61 rows [ 1 ]。', '61 rows [1]。')
+    assert spaced['status'] == 'completed'
+    assert spaced['answer'] == '61 rows [1]。'
+    assert spaced['citation_validation']['status'] == 'repaired'
+    repair_payload = adapter.requests[-1][0][-1]['content']
+    assert 'non_canonical_format_refs' in repair_payload
+    assert 'format_hint' in repair_payload

@@ -4,7 +4,7 @@ import json
 from . import agent_loop as _loop
 from .agent_evidence import check_evidence
 from .agent_workflow import append_workflow_clarifications
-from .citation_policy import answer_citation_issues, invalid_references
+from .citation_policy import answer_citation_issues, invalid_references, normalize_fullwidth_citations
 from .unified_research import RESEARCH_FORMAT_REPAIR, extract_research_submission
 
 
@@ -151,6 +151,11 @@ def validate_citations(s, validation):
     loop, b, state, messages, delivered_refs = s.loop, s.b, s.state, s.messages, s.delivered_refs
     research_output = s.research is not None and bool(state['tool_calls'])
     coverage_report = state.get('coverage_report') if research_output else None
+    if state['answer'] and delivered_refs:
+        normalized_answer, replaced = normalize_fullwidth_citations(state['answer'], delivered_refs)
+        if replaced:
+            state['answer'] = normalized_answer
+            validation.setdefault('normalizations', []).append('fullwidth_citation_brackets')
     issues = answer_citation_issues(state['answer'], delivered_refs, coverage_report)
     if issues:
         validation['attempts'].append(dict(stage='initial', answer=state['answer'], **issues))
@@ -164,7 +169,7 @@ def validate_citations(s, validation):
                     'Return only the complete user-facing answer.'
                 ),
                 bibliography_policy='If an invalid ref is actually a bibliography number in supplied source text, express it as 原论文参考文献第45—47号 without square brackets, and cite the supporting run-local ref. Never blindly relabel an unknown ref.',
-                task='Correct missing or invalid inline citations in this answer. Preserve supported findings and valid refs. Add supporting delivered [n] refs next to literature claims when missing. Do not paste an unrelated list of refs or mechanically renumber them. Remove unsupported optional claims and state unresolved requested facts. Use separate [n] citations. Do not call tools.',
+                task='Correct missing or invalid inline citations in this answer. Preserve supported findings and valid refs. Add supporting delivered [n] refs next to literature claims when missing. Do not paste an unrelated list of refs or mechanically renumber them. Remove unsupported optional claims and state unresolved requested facts. Use separate ASCII half-width [n] citations (e.g. [1][2], never fullwidth ［1］ or spaces like [ 1 ]). Do not call tools.',
                 answer=state['answer'], errors=issues, allowed_records=list(delivered_refs.values()),
             ), ensure_ascii=False)))
             try:
@@ -179,6 +184,10 @@ def validate_citations(s, validation):
                     repaired_answer = wrapped.get('answer') if wrapped else None
                 if not isinstance(repaired_answer, str) or not repaired_answer.strip():
                     raise ValueError('Empty citation repair')
+                if delivered_refs:
+                    repaired_answer, replaced = normalize_fullwidth_citations(repaired_answer, delivered_refs)
+                    if replaced:
+                        validation.setdefault('normalizations', []).append('fullwidth_citation_brackets_on_repair')
                 issues = answer_citation_issues(repaired_answer, delivered_refs, coverage_report)
                 validation['attempts'].append(dict(stage='repair', answer=repaired_answer, **issues))
                 if not issues:

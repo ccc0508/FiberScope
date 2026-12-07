@@ -69,7 +69,7 @@ or the remaining budget is insufficient.
 Tool evidence may reuse exact text parts via internal txt_<hash> keys; these are NOT citation IDs.
 Cite only the enclosing evidence ref [n]. Each tool response lists its citable records and types.
 Directory/schema information and failed calls add no citable evidence. Never number citations by tool-call order.
-Write separate numeric brackets, e.g. [1][2], not grouped or range citations.'''
+Write separate ASCII half-width numeric brackets, e.g. [1][2], never fullwidth ［1］, spaced [ 1 ], grouped or range citations.'''
 
 PROMPT += '''\nAnswer the question first, then only the evidence, conditions, limitations and uncertainty needed
 to interpret that answer. Do not summarize the whole paper or add unrelated numerical/mechanistic background.
