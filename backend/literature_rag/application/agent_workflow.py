@@ -142,6 +142,10 @@ def sync_workflow(s, *, final=False):
             'via native Function Calling or {"actions":[{"task_id":"...","name":"...","arguments":{...}}]}. '
             'Use a ready task_id for each lookup. For a newly ready SQL task, '
             'first use describe_experiment_data if it has not retrieved its catalog. '
+            'After inspecting describe_experiment_data, if the requested threshold (e.g. vague "high/low"), '
+            'variable meaning (e.g. rpm vs cumulative beating revolutions), or metric choice is ambiguous or '
+            'unavailable, STOP that SQL task and return concise clarification using real catalog fields/units '
+            'instead of calling query_experiment_data or inventing a substitute threshold. '
             'Wait for every listed input. Use delivered output values to construct the downstream lookup. '
             'For a missing output with usable source evidence, call publish_task_output. '
             'State evidence gaps and answer independent everyday items in the final answer.\n'
@@ -327,14 +331,20 @@ def remind_ready_tasks(s):
     todo = tuple(
         (task.id, tuple(sorted(workflow.required[task.id] - workflow.outputs[task.id].keys())))
         for task in workflow.tasks.values() if workflow.ready(task)
-        and (task.id not in workflow.attempted or workflow.required[task.id] - workflow.outputs[task.id].keys())
+        and (
+            (task.id not in workflow.attempted
+             and not (task.kind == 'sql' and task.id in workflow.directories))
+            or workflow.required[task.id] - workflow.outputs[task.id].keys()
+        )
     )
     if not todo or todo in s.workflow_reminders:
         return False
     reminder = dict(role='user', content=(
         'Before finalizing, use the currently available tools on these ready tasks. '
         'A tool that was unavailable before an input arrived can now be available. Publish a named output '
-        'only from actual source evidence. If no useful lookup remains, explain the gap.\n'
+        'only from actual source evidence. If a SQL task cannot proceed because a threshold, variable or '
+        'metric is ambiguous in the inspected catalog, do NOT call query_experiment_data or invent a '
+        'substitute threshold; keep the concise clarification. If no useful lookup remains, explain the gap.\n'
         + json.dumps(todo, ensure_ascii=False)
     ))
     if len(s.state['model_calls']) < s.model_limit - s.closing_calls and s.size(s.messages + [reminder]) < s.stop_threshold:

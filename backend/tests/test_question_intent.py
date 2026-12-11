@@ -717,3 +717,61 @@ def test_followup_nonempty_tasks_stays_rejected_and_repair_includes_valid_shapes
     assert "Omit top-level tasks/plan" in repair_msg
     assert "valid_shapes" in repair_msg
     assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+def test_clarify_cannot_depend_on_sql_and_directory_clarification_stops_without_query():
+    question = "高转速的针叶木浆强度平均是多少？"
+    state, prompts, executed = run(
+        question,
+        decision(
+            task("check_fields", "sql", question),
+            task("ask_user", "clarify", question, parent="check_fields", keys=["field_names", "enums"],
+                 clarification="请确认阈值与强度指标"),
+            actions=[propose("check_fields", directory())],
+        ),
+        decision(
+            task("check_fields", "sql", question),
+            actions=[propose("check_fields", directory())],
+        ),
+        finish("数据库只有累计打浆转数，无 rpm 字段；请明确累计转数阈值及具体强度指标。"),
+    )
+    assert state["status"] == "completed", state
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "cannot depend on other tasks" in prompts[1]["messages"][-1]["content"]
+    assert "Do not invent thresholds" in prompts[0]["messages"][0]["content"]
+    assert "sql_clarification_policy" in str(prompts[2]["messages"])
+    assert [req["tool"] for req in executed] == ["describe_experiment_data"]
+    assert len(prompts) == 3
+    assert "累计打浆转数" in state["answer"]
+
+
+def test_sql_to_sql_schema_metadata_dependency_is_rejected_and_repaired():
+    q_fields, q_val = "列出细小纤维指标及单位", "查G01循环1的汇总值"
+    question = f"{q_fields}，并{q_val}。"
+    state, prompts, executed = run(
+        question,
+        decision(
+            task("sql_fields", "sql", q_fields),
+            task("sql_g01", "sql", q_val, parent="sql_fields", keys=["column_names", "fines_unit"]),
+            actions=[propose("sql_fields", directory())],
+        ),
+        decision(
+            task("sql_all", "sql", question),
+            actions=[propose("sql_all", directory())],
+        ),
+        [action("query_experiment_data", task_id="sql_all", reason="查G01汇总值", sql=SQL)],
+        finish("已核对字段并查得汇总值 [1]。"),
+    )
+    assert state["status"] == "completed", state
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "SQL schema/metadata outputs" in prompts[1]["messages"][-1]["content"]
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data"]
+
+
+def test_initial_direct_answer_recovers_unescaped_string_newlines():
+    raw_with_literal_newline = '{"type":"answer","answer":"第一行\n\n第二行"}'
+    state, prompts, executed = run("高转速的针叶木浆强度平均是多少？", raw_with_literal_newline)
+    assert state["status"] == "completed" and not executed and len(prompts) == 1
+    assert "first_decision_recovery" not in state
+    assert state["answer"] == "第一行\n\n第二行"
+    assert state["model_calls"][0]["format_normalizations"] == ["escaped_string_newlines"]

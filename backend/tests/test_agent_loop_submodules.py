@@ -164,6 +164,31 @@ def test_remind_ready_tasks_reminds_once_per_todo_state():
     assert len(session.messages) == before_len + 1
 
 
+def test_remind_ready_tasks_allows_clarification_after_sql_directory_without_downstream_outputs():
+    solo_sql = _workflow_session(dict(
+        type='workflow',
+        tasks=[dict(id='sql', kind='sql', source_quote='高转速强度', goal='高转速强度')],
+    ), question='高转速强度')
+    # Before describe_experiment_data succeeds, the untouched SQL task still gets reminded.
+    assert remind_ready_tasks(solo_sql) is True
+    solo_sql.workflow_reminders.clear()
+    # After describe_experiment_data succeeds with no downstream outputs waiting, clarification passes through.
+    solo_sql.workflow.record('sql', 'describe_experiment_data', dict(status='completed', result=dict(views=[])))
+    assert remind_ready_tasks(solo_sql) is False
+
+    # If a downstream task still waits on a SQL output, reminding stays active.
+    chained = _workflow_session(dict(
+        type='workflow',
+        tasks=[
+            dict(id='sql', kind='sql', source_quote='查转数', goal='查转数'),
+            dict(id='paper', kind='literature', source_quote='按转数查论文', goal='按转数查论文',
+                 depends_on=[dict(task_id='sql', outputs=['beating_revolutions'])]),
+        ],
+    ), question='查转数；按转数查论文')
+    chained.workflow.record('sql', 'describe_experiment_data', dict(status='completed', result=dict(views=[])))
+    assert remind_ready_tasks(chained) is True
+
+
 def test_append_workflow_clarifications_only_when_completed_and_valid():
     plan_dict = dict(
         type='workflow',

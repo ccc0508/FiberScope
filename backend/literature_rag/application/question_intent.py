@@ -94,6 +94,12 @@ For local research use type=workflow. Quote exact spans of the user question in 
 Use sql, literature, direct (an independent everyday item in a mixed question), or clarify.
 Use clarify with a user-facing question when an essential choice is missing. Link affected tasks
 to that clarification. Continue the independent tasks. Do not guess missing conditions.
+A clarify task must have depends_on=[]. When a SQL request has an ambiguous threshold, variable or
+metric and you need real catalog fields/units before clarifying (e.g. verifying whether rpm exists or
+which strength metrics exist), register one sql task, call describe_experiment_data first, and then
+stop and clarify without calling query_experiment_data (do not guess fields via type=answer or make
+clarify depend on sql). Only skip describe_experiment_data with an immediate clarify task when the
+user explicitly asks you to confirm a threshold first without checking fields.
 Use depends_on entries {task_id,outputs} when a task really needs a prerequisite result.
 Include EVERY requested step in tasks, including a lookup that will run only later. A phrase like
 “先查本地样本实际浆种，再按查到的浆种去文献库找论文” needs two tasks: sql, then literature
@@ -111,11 +117,31 @@ Do not draft an action for a waiting task. Identify the task with task_id and us
 A task may have multiple independent actions. Actions cannot use results from this same response.
 Do not include internal requirement IDs in an action.
 Tasks are user deliverables. Do not create a separate task or dependency for inspecting SQL fields.
+describe_experiment_data returns schema metadata only and cannot publish workflow outputs; never make
+a clarify task or another SQL task depend on column names, units, or catalog inspection from a SQL
+task—keep field listing and related SQL queries under one SQL task (or independent SQL tasks with
+depends_on=[]).
 For SQL, get the view's fields as an action of the same SQL task. If SQL depends on a paper result,
 keep its catalog and value lookups under that SQL task and wait for the paper result first.
 For a named paper use a verified document ID; use read_table only
 with a known table number or chunk ID. Keep result formatting requests for the final answer.
 """
+
+
+_SQL_SCHEMA_OUTPUT_EXACT = frozenset({
+    "column", "columns", "column_name", "column_names",
+    "field", "fields", "field_name", "field_names",
+    "schema", "catalog", "metadata", "view", "views",
+    "enum", "enums", "enum_values", "unit", "units",
+})
+_SQL_SCHEMA_OUTPUT_SUFFIXES = (
+    "_column", "_columns", "_field", "_fields",
+    "_schema", "_catalog", "_enum", "_enums", "_unit", "_units",
+)
+
+
+def _is_sql_schema_output(key):
+    return key in _SQL_SCHEMA_OUTPUT_EXACT or key.endswith(_SQL_SCHEMA_OUTPUT_SUFFIXES)
 
 
 def validate_workflow(workflow, question):
@@ -144,6 +170,22 @@ def validate_workflow(workflow, question):
         parents = visit(task.id, set())
         if task.kind == "clarify" and invalid_references(task.clarification, {}):
             raise ValueError(f"{task.id}.clarification must not contain bracketed citation references.")
+        if task.kind == "clarify" and task.depends_on:
+            raise ValueError(
+                f"{task.id} is clarify and cannot depend on other tasks "
+                "(describe_experiment_data returns metadata only and cannot publish workflow outputs). "
+                "If you need real SQL fields/units before clarifying, register one sql task to inspect "
+                "describe_experiment_data first and then stop and clarify without calling query_experiment_data; "
+                "if the missing choice is already explicit without inspecting fields, keep clarify with depends_on=[]."
+            )
+        if task.kind == "sql":
+            for dep in task.depends_on:
+                if tasks[dep.task_id].kind == "sql" and any(_is_sql_schema_output(out) for out in dep.outputs):
+                    raise ValueError(
+                        f"{task.id} cannot depend on SQL schema/metadata outputs from {dep.task_id} "
+                        "(describe_experiment_data cannot publish workflow outputs). Put schema inspection "
+                        "and related SQL queries in the same sql task, or keep independent sql tasks with depends_on=[]."
+                    )
         if task.kind == "direct" and any(tasks[parent].kind in LOCAL_ROLES for parent in parents):
             raise ValueError(f"{task.id} is direct and cannot consume research results. Put prerequisites on the "
                              "actual research lookup that needs them; summarize results in the final answer.")

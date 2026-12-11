@@ -25,6 +25,13 @@ CITATION_NAMESPACE_NOTICE = ('Only explicit ref fields are platform citations. B
                              '原论文参考文献第45—47号, not [45–47]. Keep source text unchanged.')
 WITHHELD_NOTICE = ('Full result is stored but NOT supplied to the model. Answer from previously supplied '
                    'evidence and state gaps.')
+SQL_CLARIFICATION_NOTICE = (
+    'Schema metadata only (cannot publish workflow outputs). If the user\'s threshold (e.g. vague "high/low"), '
+    'variable meaning (e.g. rpm vs cumulative beating revolutions), or metric choice is ambiguous or unavailable '
+    'in these views, STOP this SQL task and return concise clarification using these exact real fields and units; '
+    'do NOT call query_experiment_data or invent a substitute threshold or highest-tier average '
+    '(still complete any independent ready literature tasks).'
+)
 
 
 def blocked(error_code, notice=None, **extra):
@@ -470,6 +477,8 @@ class ToolRound:
         records = citation_records(c.name, result)
         compact['citation_policy'] = dict(records=records, notice=CITATION_POLICY_NOTICE)
         compact['citation_namespace_notice'] = CITATION_NAMESPACE_NOTICE
+        if c.name == 'describe_experiment_data' and result['status'] == 'completed':
+            compact['sql_clarification_policy'] = SQL_CLARIFICATION_NOTICE
         outgoing = self.tool_messages(c, request, compact)
         prospective = s.messages + self.image_messages + outgoing
         withheld = None

@@ -57,12 +57,25 @@ def decode_initial_decision(raw, usage, finish_reason):
             fields[key] = value
         return fields
 
+    def load_initial_payload(text):
+        try:
+            return json.loads(text, object_pairs_hook=initial_fields)
+        except json.JSONDecodeError as error:
+            if text[error.pos:error.pos + 1] in ('\r', '\n') and error.msg == 'Invalid control character at':
+                from literature_rag.application.unified_research import _escape_json_string_newlines
+
+                escaped, changed = _escape_json_string_newlines(text)
+                if changed:
+                    normalizations.append('escaped_string_newlines')
+                    return json.loads(escaped, object_pairs_hook=initial_fields)
+            raise
+
     if finish_reason == 'length':
         fail('output_truncated')
     wrapped = re.fullmatch(r'\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n?\s*```\s*', raw, re.I | re.S)
     body = wrapped[1] if wrapped else raw
     try:
-        payload = json.loads(body, object_pairs_hook=initial_fields)
+        payload = load_initial_payload(body)
         if isinstance(payload, dict) and payload.get('type') == 'answer':
             dropped = False
             for key in ('tasks', 'actions'):
