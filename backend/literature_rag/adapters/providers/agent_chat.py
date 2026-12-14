@@ -150,7 +150,7 @@ class ChatAgentAdapter:
             'Decision schema: ' + json.dumps(decision_schema, ensure_ascii=False, separators=(',', ':')) +
             '\nAvailable local lookup schemas: ' + json.dumps(operations, ensure_ascii=False, separators=(',', ':')) +
             '\nMinimal valid JSON examples:\n'
-            '1) Direct answer or direct clarification (no local tools): {"type":"answer","answer":"..."}\n'
+            '1) Direct answer ONLY when no library paper or local DB lookup is needed (e.g. greeting, pure arithmetic, editing, unanswerable live external info, or explicit no-lookup request): {"type":"answer","answer":"..."}\n'
             '2) Local workflow: {"type":"workflow","tasks":[{"id":"t1","kind":"literature","source_quote":"...","goal":"...","depends_on":[]}],"actions":[{"task_id":"t1","name":"search_literature","arguments":{"query":"...","reason":"..."}}]}'
         )
         system = dict(messages[0], content=messages[0]['content'] + contract)

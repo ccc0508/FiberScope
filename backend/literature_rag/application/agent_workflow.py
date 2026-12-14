@@ -1,15 +1,31 @@
 """Single-agent workflow: first-turn planning, scope locking, turn schemas and decision recovery."""
 import json
+import re
 from types import SimpleNamespace
 
 from .agent_session import BREAK, CONTINUE, RETURN
 from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS, LOCATOR_READS, SECTION_TOOLS
 from .followup_tool_output import workflow_tool_output
+from .paper_directory import extract_user_question, find_referenced_papers
 from .question_intent import (
     LOCAL_ROLES, PLAN_TOOL, PUBLISH_SCHEMA, PUBLISH_TOOL,
     InitialDecisionFormatError, Workflow, WorkflowSchedule, validate_workflow,
 )
 from .tools import SCHEMAS
+
+_NO_LITERATURE_LOOKUP_RE = re.compile(
+    r'(?:不(?:要|用)?(?:查|检索)(?:论文|文献|文献库)|无需(?:查|检索)(?:论文|文献|文献库)?|'
+    r'(?:仅|只)(?:润色|改写|翻译)|仅输出\s*JSON|'
+    r'do\s+not\s+search\s+(?:the\s+)?(?:literature|papers?)|without\s+searching\s+(?:the\s+)?(?:literature|papers?)|'
+    r'no\s+(?:literature|paper)\s+(?:search|lookup))',
+    re.I,
+)
+_SELF_CONTRADICTORY_LIT_ANSWER_RE = re.compile(
+    r'(?:我需要先(?:查证|查阅|核实|查看|检索|读取)|'
+    r'需要先(?:查证|查阅|查看|读取)[^\n。！？]{0,30}(?:论文|文献|原文|表\s*\d+|图\s*\d+|Table\s*\d+|Figure\s*\d+)|'
+    r'我手上没有[^\n。！？]{0,30}(?:论文|文献|原文|表\s*\d+|图\s*\d+|Table\s*\d+|Figure\s*\d+))',
+    re.I,
+)
 
 
 # ---------------------------------------------------------------------- first turn
@@ -32,18 +48,48 @@ INITIAL_VALID_SHAPES = {
 }
 
 
-def validate_initial_plan(decision, question):
+def _validate_direct_answer_against_library(decision, question, *, paper_directory=None, allowed_tools=None):
+    """Reject a zero-tool direct answer when library papers are explicitly referenced or requested."""
+    if not (set(allowed_tools or ()) & EVIDENCE_LOOKUP_TOOLS['literature']):
+        return
+    user_body = extract_user_question(question)
+    if _NO_LITERATURE_LOOKUP_RE.search(user_body):
+        return
+    referenced = find_referenced_papers(paper_directory, question)
+    if referenced:
+        listed = ', '.join(f'{label} ({doc_id})' for doc_id, label in referenced)
+        raise ValueError(
+            f'The user question references library paper(s) [{listed}] and literature tools are available. '
+            'type="answer" ends the run with zero tool calls and cannot verify paper content. '
+            'Return type="workflow" with literature task(s) and ready lookup action(s) '
+            '(search_literature, read_table, or find_figure) using the verified document_id(s) before answering.'
+        )
+    if _SELF_CONTRADICTORY_LIT_ANSWER_RE.search(decision.text or ''):
+        raise ValueError(
+            'Do not use type="answer" to state that you need to inspect or lack access to library paper/table/figure '
+            'content: type="answer" ends the run immediately without calling tools. Return type="workflow" with '
+            'literature task(s) and ready lookup action(s) to inspect the library first.'
+        )
+
+
+def validate_initial_plan(decision, question, *, paper_directory=None, allowed_tools=None):
     """Return the validated workflow plan of a first decision, or ``None`` for a direct answer."""
     plan = next((call.arguments for call in decision.calls if call.name == PLAN_TOOL), None)
     if plan is not None:
         plan = Workflow.model_validate(plan)
         validate_workflow(plan, question)
+    else:
+        _validate_direct_answer_against_library(
+            decision, question, paper_directory=paper_directory, allowed_tools=allowed_tools,
+        )
     return plan
 
 
-def _validate_or_wrap(s, decision):
+def _validate_or_wrap(s, decision, schemas):
     try:
-        return validate_initial_plan(decision, s.question)
+        return validate_initial_plan(
+            decision, s.question, paper_directory=s.loop.paper_directory, allowed_tools=schemas,
+        )
     except ValueError as error:
         entry = s.state['model_calls'][-1]
         if entry['status'] != 'completed':
@@ -67,7 +113,7 @@ def initial_decision(s, schemas):
     state, messages = s.state, s.messages
     try:
         decision = s.model('decide', schemas, initial=True)
-        return decision, _validate_or_wrap(s, decision)
+        return decision, _validate_or_wrap(s, decision, schemas)
     except InitialDecisionFormatError as error:
         if s.first_round_only:
             raise error
@@ -90,7 +136,7 @@ def initial_decision(s, schemas):
             try:
                 retried = s.model('initial_empty_retry', schemas, context=[*messages, retry_prompt],
                                   initial=True, json_mode=False)
-                plan = _validate_or_wrap(s, retried)
+                plan = _validate_or_wrap(s, retried, schemas)
             except InitialDecisionFormatError as retry_error:
                 recovery['empty_retry'] = 'failed'
                 recovery['empty_retry_error'] = str(retry_error)
@@ -117,7 +163,7 @@ def initial_decision(s, schemas):
             raise error
         try:
             corrected = s.model('initial_format_repair', schemas, context=[*messages, repair], initial=True)
-            plan = _validate_or_wrap(s, corrected)
+            plan = _validate_or_wrap(s, corrected, schemas)
         except InitialDecisionFormatError as corrected_error:
             recovery.update(status='failed', repair_error=str(corrected_error))
             raise error from corrected_error

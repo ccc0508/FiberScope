@@ -356,6 +356,95 @@ def paper_scope_conflict(directory, mention, document_id):
     return document_id not in matching_paper_ids([item], mention)
 
 
+_EVAL_QUESTION_BODY_RE = re.compile(r'(?:^|\n)##\s*本题\s*\n(.*)', re.S)
+_BOOK_TITLE_RE = re.compile(r'《([^《》]{4,120})》')
+
+
+def extract_user_question(text):
+    """Return the actual question body, stripping benchmark prompt wrappers when present."""
+    if not isinstance(text, str):
+        return ''
+    match = _EVAL_QUESTION_BODY_RE.search(text)
+    return match.group(1).strip() if match else text
+
+
+_PROXIMITY_BARRIER_RE = re.compile(r'(?<![0-9])(?:19|20)\d{2}(?![0-9])|[《》\n。！？；;]')
+
+
+def _author_year_proximate(norm_q, author_spec, year):
+    """True when the first author and 4-digit publication year appear close together in one citation span."""
+    year_spans = [m.span() for m in re.finditer(rf'(?<![0-9]){re.escape(year)}(?![0-9])', norm_q)]
+    if not year_spans:
+        return False
+    if author_spec['cjk'] and len(author_spec['cjk']) >= 2:
+        pat = re.escape(author_spec['cjk'])
+    elif author_spec['surname']:
+        pat = r'(?<![a-z0-9])' + r'[\s\-]+'.join(re.escape(w) for w in author_spec['surname']) + r'(?![a-z0-9])'
+    else:
+        return False
+    author_spans = [m.span() for m in re.finditer(pat, norm_q)]
+    for a_start, a_end in author_spans:
+        for y_start, y_end in year_spans:
+            if 0 <= y_start - a_end <= 32:
+                if not _PROXIMITY_BARRIER_RE.search(norm_q[a_end:y_start]):
+                    return True
+            elif 0 <= a_start - y_end <= 16:
+                if not _PROXIMITY_BARRIER_RE.search(norm_q[y_end:a_start]):
+                    return True
+    return False
+
+
+def find_referenced_papers(directory, question):
+    """Return [(document_id, display_label), ...] for active library papers explicitly named in question."""
+    if not directory or not isinstance(question, str):
+        return []
+    body = extract_user_question(question)
+    norm_q = _normalize_text(body)
+    q_words = _identity_words(norm_q)
+    if not q_words:
+        return []
+    book_titles = [''.join(_identity_words(bt)) for bt in _BOOK_TITLE_RE.findall(body)]
+    book_titles = [bt for bt in book_titles if bt]
+    q_compact = ''.join(q_words)
+    hits = []
+    seen = set()
+    for item in directory:
+        did = item.get('document_id')
+        if not isinstance(did, str) or not did or did in seen:
+            continue
+        title = str(item.get('title') or '')
+        label = str(item.get('label') or '')
+        filename = str(item.get('filename') or '')
+        year_val = item.get('year')
+        year = str(year_val).strip() if year_val is not None and str(year_val).strip() else ''
+        authors = [str(a) for a in (item.get('authors') or ()) if str(a).strip()]
+        title_compact = ''.join(_identity_words(title))
+
+        matched = False
+        if title_compact and any(bt in title_compact for bt in book_titles):
+            matched = True
+        if not matched and year and authors:
+            if _author_year_proximate(norm_q, _author_spec(authors[0]), year):
+                matched = True
+        if not matched and label:
+            label_words = _identity_words(label)
+            if len(label_words) >= 2 and _is_sublist(label_words, q_words):
+                matched = True
+        if not matched and title:
+            for part in (p.strip() for p in title.split(' / ') if p.strip()):
+                part_words = _identity_words(part)
+                part_compact = ''.join(part_words)
+                if ((len(part_words) >= 4 and len(part_compact) >= 16)
+                        or (bool(_CJK_RE.search(part)) and len(part_compact) >= 8)):
+                    if _contains_compact(part_compact, q_compact):
+                        matched = True
+                        break
+        if matched:
+            seen.add(did)
+            hits.append((did, label or title[:60] or filename or did))
+    return hits
+
+
 def load_paper_directory(root):
     root = Path(root)
     identities = json.loads(Path(__file__).with_name('paper_identities.json').read_text('utf8'))

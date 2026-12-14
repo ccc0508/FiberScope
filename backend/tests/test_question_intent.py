@@ -775,3 +775,60 @@ def test_initial_direct_answer_recovers_unescaped_string_newlines():
     assert "first_decision_recovery" not in state
     assert state["answer"] == "第一行\n\n第二行"
     assert state["model_calls"][0]["format_normalizations"] == ["escaped_string_newlines"]
+
+
+def test_direct_answer_is_rejected_when_question_names_library_paper_and_repaired_to_workflow():
+    directory_entries = [
+        dict(document_id=PAPER, title="Challenges in computational materials modelling",
+             authors=["Flávia P. Morais", "Joana M.R. Curto"], year=2022, label="Morais与Curto（2022）"),
+    ]
+    question = "Morais与Curto（2022）的表1里宽度单位是什么？"
+    state, prompts, executed = run(
+        question,
+        dict(type="answer", answer="我需要先查证 Morais与Curto（2022）表1 的实际内容。"),
+        decision(task("paper", "literature", question), actions=[propose("paper", table())]),
+        finish("表1中宽度单位为 μm [1]。"),
+        paper_directory=directory_entries,
+    )
+    assert state["status"] == "completed", state
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    repair_prompt = prompts[1]["messages"][-1]["content"]
+    assert PAPER in repair_prompt and "Morais与Curto（2022）" in repair_prompt
+    assert [req["tool"] for req in executed] == ["read_table"]
+    assert "μm [1]" in state["answer"]
+
+
+def test_direct_answer_is_rejected_on_self_contradictory_need_to_check_paper():
+    question = "2020年那篇蔗渣浆论文的表1数据是什么？"
+    state, prompts, executed = run(
+        question,
+        dict(type="answer", answer="我手上没有可以直接核对的表1原文内容，需要进一步查阅。"),
+        decision(task("paper", "literature", question), actions=[propose("paper", table())]),
+        finish("已查阅原表 [1]。"),
+    )
+    assert state["status"] == "completed", state
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "ends the run immediately" in prompts[1]["messages"][-1]["content"]
+    assert [req["tool"] for req in executed] == ["read_table"]
+
+
+def test_direct_answer_remains_allowed_when_user_forbids_lookup_or_names_external_paper():
+    directory_entries = [
+        dict(document_id=PAPER, title="Challenges in computational materials modelling",
+             authors=["Flávia P. Morais", "Joana M.R. Curto"], year=2022, label="Morais与Curto（2022）"),
+    ]
+    opt_out, prompts1, exec1 = run(
+        "请把下面这句话改得更正式，不查论文：Morais与Curto（2022）讨论了纤维粗度。",
+        dict(type="answer", answer="Morais与Curto（2022）对纤维粗度参数进行了系统探讨。"),
+        paper_directory=directory_entries,
+    )
+    assert opt_out["status"] == "completed" and not exec1 and len(prompts1) == 1
+    assert "first_decision_recovery" not in opt_out
+
+    external, prompts2, exec2 = run(
+        "Smith等（2025）的论文在当前文献库里吗？",
+        dict(type="answer", answer="当前激活的文献库目录中没有 Smith等（2025）这篇论文。"),
+        paper_directory=directory_entries,
+    )
+    assert external["status"] == "completed" and not exec2 and len(prompts2) == 1
+    assert "first_decision_recovery" not in external
