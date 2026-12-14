@@ -96,6 +96,8 @@ Use the validator's feedback without changing the intended population.
 Keep local database results distinct from published measurements and preserve actual units.
 
 Literature: use verified paper identities. Use scoped search for missing facts.
+For English papers, include English domain terms in query (e.g. "validation series",
+"external validation", "NRMSE", "overfitting") rather than Chinese-only keywords.
 Read a named table by paper ID and table number, or by a verified
 table chunk ID. Use the figure locator if its asset ID is missing. Read the table or inspect
 the figure before making claims about values in it.
@@ -103,6 +105,10 @@ Check row, column, units, conditions and intended metric. Check data origin and 
 separately when comparing studies. A public dataset may be synthetic. Keep uncertainty and
 distinguish correlations, author explanations and causal findings. If a requested fact lacks
 evidence and a viable untried path remains within budget, do a targeted follow-up.
+In particular, when the question asks to compare validation evidence or generalization, if the
+first search only returns internal fitting or cross-validation metrics without confirming whether
+an additional/external validation series was tested, use a follow-up search or read_table within
+budget to check for validation results before stating that it cannot be confirmed.
 
 Bound negative claims to the evidence actually checked. If a requested fact is unavailable,
 name what you checked and say it could not be confirmed, e.g., “在本次查到的片段中未找到……，无法确认”。

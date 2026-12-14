@@ -1,6 +1,7 @@
 """Validate and schedule the single agent's local task workflow."""
 
 from collections import defaultdict
+import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -107,6 +108,10 @@ stop and clarify without calling query_experiment_data (do not guess fields via 
 clarify depend on sql). Only skip describe_experiment_data with an immediate clarify task when the
 user explicitly asks you to confirm a threshold first without checking fields.
 Use depends_on entries {task_id,outputs} when a task really needs a prerequisite result.
+Only add depends_on when the downstream lookup's actual filter, column, or query cannot be written
+without a specific upstream value; if both sides can be inspected independently and compared in the
+final answer (e.g. checking whether local database views cover a paper's modeling chain), keep
+depends_on=[] so they run in parallel without blocking on prose outputs.
 Include EVERY requested step in tasks, including a lookup that will run only later. A phrase like
 “先查本地样本实际浆种，再按查到的浆种去文献库找论文” needs two tasks: sql, then literature
 depending on the sql task's output (e.g. display_name). If a paper determines the metric to query,
@@ -303,14 +308,48 @@ class WorkflowSchedule:
                        "read_table": [data.get("table", {})]}.get(tool, [])
             value = proof.quote
             if (not value or proof.column is not None or proof.row_index is not None or not any(
-                entry.get("ref") == proof.ref and value in entry.get("text", "") for entry in entries
+                entry.get("ref") == proof.ref and _quote_matches_source(value, entry.get("text", ""))
+                for entry in entries
             )):
-                return failure("invalid_output_quote", "Copy an exact excerpt supporting this output from the specified paper reference.")
+                return failure(
+                    "invalid_output_quote",
+                    "Copy a short verbatim prose excerpt from the specified paper reference (do not paraphrase or rewrite formulas).",
+                )
         if not usable(value):
             return failure("empty_output", "The selected value is empty or NULL. Obtain usable evidence before publishing this output.")
         saved = proof.model_dump(exclude={"task_id", "output", "quote"}, exclude_none=True)
         self.outputs[proof.task_id][proof.output] = dict(saved, value=value, **extra)
         return dict(status="completed", result=dict(task_id=proof.task_id, output=proof.output, **self.outputs[proof.task_id][proof.output]))
+
+
+_QUOTE_SPACE_RE = re.compile(r"\s+")
+_QUOTE_TRANSLATE = str.maketrans({
+    "“": '"', "”": '"', "‘": "'", "’": "'",
+    "–": "-", "—": "-", "−": "-",
+    "（": "(", "）": ")", "，": ",", "：": ":", "；": ";",
+})
+
+
+def _normalize_quote_text(text):
+    cleaned = text.translate(_QUOTE_TRANSLATE)
+    cleaned = cleaned.replace(r"\(", "(").replace(r"\)", ")").replace(r"\[", "(").replace(r"\]", ")")
+    cleaned = re.sub(r"\$\$?", " ", cleaned)
+    cleaned = _QUOTE_SPACE_RE.sub(" ", cleaned).strip()
+    cleaned = re.sub(r"\s*([()])\s*", r"\1", cleaned)
+    while "((" in cleaned and "))" in cleaned:
+        cleaned = cleaned.replace("((", "(").replace("))", ")")
+    return cleaned
+
+
+def _quote_matches_source(quote, source_text):
+    if not quote or not source_text:
+        return False
+    if quote in source_text:
+        return True
+    norm_quote = _normalize_quote_text(quote)
+    if not norm_quote or not any(ch.isalnum() for ch in norm_quote):
+        return False
+    return norm_quote in _normalize_quote_text(source_text)
 
 
 def usable(value):

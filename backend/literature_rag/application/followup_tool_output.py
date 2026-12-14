@@ -30,7 +30,8 @@ def decode_workflow_action(item, *, allow_nested_binding=False):
     if action.name == PLAN_TOOL:
         return rejected("Task registration is handled by the runtime. Request an offered lookup instead.")
     arguments = action.arguments.copy()
-    if "task_id" in arguments or arguments.pop("tool", action.name) != action.name:
+    nested_task_id = arguments.pop("task_id", action.task_id)
+    if nested_task_id != action.task_id or arguments.pop("tool", action.name) != action.name:
         return rejected("Use task_id and name in the action itself. Put only tool parameters in arguments.")
     return dict(name=action.name, arguments=dict(arguments, task_id=action.task_id))
 

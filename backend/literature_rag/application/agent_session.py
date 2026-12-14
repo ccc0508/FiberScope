@@ -49,6 +49,7 @@ class AgentRunSession:
         self.seen = set()
         self.tool_count = 0
         self.search_count = 0
+        self.publish_count = 0
         self.coverage_retry = False
         self.scoped_queries = {}
         self.document_ids = (None if loop.paper_directory is None else

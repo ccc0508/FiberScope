@@ -637,3 +637,25 @@ def test_followup_tool_output_accepts_single_action_empty_tasks_and_action_types
     }), native=False)[1] is not None
     _, bare_sql_issue = workflow_tool_output(json.dumps({'sql': 'SELECT 1', 'reason': 'r'}), native=False)
     assert bare_sql_issue and 'Missing tool name' in bare_sql_issue
+
+
+def test_decode_workflow_action_allows_matching_nested_task_id_and_rejects_mismatched():
+    from literature_rag.application.followup_tool_output import decode_workflow_action
+
+    matching = decode_workflow_action({
+        'task_id': 'li2023_chain',
+        'name': 'publish_task_output',
+        'arguments': {'task_id': 'li2023_chain', 'output': 'wrv', 'ref': '[3]', 'quote': 'Dh is a variable'},
+    })
+    assert 'arguments_error' not in matching
+    assert matching == {
+        'name': 'publish_task_output',
+        'arguments': {'output': 'wrv', 'ref': '[3]', 'quote': 'Dh is a variable', 'task_id': 'li2023_chain'},
+    }
+
+    mismatched = decode_workflow_action({
+        'task_id': 'li2023_chain',
+        'name': 'publish_task_output',
+        'arguments': {'task_id': 'other_task', 'output': 'wrv', 'ref': '[3]', 'quote': 'Dh is a variable'},
+    })
+    assert mismatched.get('arguments_error') and 'Use task_id and name' in mismatched['arguments_error']

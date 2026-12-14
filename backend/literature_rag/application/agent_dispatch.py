@@ -25,6 +25,7 @@ CITATION_NAMESPACE_NOTICE = ('Only explicit ref fields are platform citations. B
                              '原论文参考文献第45—47号, not [45–47]. Keep source text unchanged.')
 WITHHELD_NOTICE = ('Full result is stored but NOT supplied to the model. Answer from previously supplied '
                    'evidence and state gaps.')
+MAX_PUBLISH_ATTEMPTS = 16
 SQL_CLARIFICATION_NOTICE = (
     'Schema metadata only (cannot publish workflow outputs). If the user\'s threshold (e.g. vague "high/low"), '
     'variable meaning (e.g. rpm vs cumulative beating revolutions), or metric choice is ambiguous or unavailable '
@@ -329,9 +330,13 @@ class ToolRound:
             s.tool_count += 1
             return request, None, event, None, invalid_arguments([dict(field='arguments', problem=issue)])
         if workflow and c.name == PUBLISH_TOOL and c.name in schemas:
-            if s.tool_count >= s.tool_limit or s.deadline - s.clock() <= b.reserve_seconds:
-                return request, None, event, None, failure('tool_budget', 'The tool budget is exhausted.')
-            s.tool_count += 1
+            publish_count = getattr(s, 'publish_count', 0)
+            if publish_count >= MAX_PUBLISH_ATTEMPTS or s.deadline - s.clock() <= b.reserve_seconds:
+                return request, None, event, None, failure(
+                    'publish_budget',
+                    'Too many publish_task_output attempts. Proceed with collected evidence or state remaining gaps.',
+                )
+            s.publish_count = publish_count + 1
             return request, None, event, None, workflow.publish(c.arguments, self.earlier_workflow_sources)
         if not tool_offered:
             available = sorted(self.names & schemas.keys())

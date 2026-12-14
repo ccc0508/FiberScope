@@ -846,3 +846,48 @@ def test_initial_protocol_prompts_cover_json_wrapped_direct_answer_and_mixed_dai
     assert '"id":"daily","kind":"direct"' in sys_prompt
     assert state["status"] == "completed" and not executed and len(prompts) == 1
     assert json.loads(state["answer"]) == {"date": "2026-12-14", "weekday": "星期一"}
+
+
+def test_publish_task_output_does_not_consume_tool_budget_and_matches_normalized_latex_quotes():
+    paper, local = "查论文输入与目标单位", "按论文单位查本地字段"
+    latex_table = (
+        "kink index $( \\mathrm { m i n } ^ { - 1 } )$ and coarseness, "
+        "tear index $( \\mathrm { m N m } ^ { 2 } / \\mathrm { g } )$."
+    )
+
+    def execute(req):
+        if req["tool"] == "read_table":
+            return dict(status="completed", result=dict(table=dict(ref="[1]", text=latex_table)))
+        if req["tool"] == "describe_experiment_data":
+            return dict(status="completed", result=dict(views=[dict(name=VIEW)]))
+        return dict(status="completed", result=dict(ref="[2]", columns=["beating_revolutions"], rows=[[8000]]))
+
+    state, _, executed = run(
+        f"{paper}；{local}",
+        decision(
+            task("paper", "literature", paper),
+            task("local", "sql", local, parent="paper", keys=["fiber_inputs", "paper_targets"]),
+            actions=[propose("paper", table())],
+        ),
+        # 1) Paraphrased/invented quote is still rejected, without burning external tool budget.
+        dict(actions=[propose("paper", action(PUBLISH_TOOL, task_id="paper", output="fiber_inputs", ref="[1]",
+                                              quote="invented paraphrase not in paper"))]),
+        # 2) Matching nested task_id + LaTeX \(...\) delimiter variants pass and do not consume max_tool_calls=3.
+        dict(actions=[
+            propose("paper", action(PUBLISH_TOOL, task_id="paper", output="fiber_inputs", ref="[1]",
+                                    quote=r"kink index ( \( \mathrm { m i n } ^ { - 1 } \) ) and coarseness")),
+            propose("paper", action(PUBLISH_TOOL, task_id="paper", output="paper_targets", ref="[1]",
+                                    quote=r"tear index \( \mathrm { m N m } ^ { 2 } / \mathrm { g } \)")),
+        ]),
+        [action("describe_experiment_data", task_id="local", reason="Check catalog", views=[VIEW])],
+        [action("query_experiment_data", task_id="local", reason="Fetch matched metric", sql=SQL)],
+        finish("已核对论文单位 [1] 并完成本地查询 [2]。"),
+        executor=execute,
+        budget=AgentBudget(max_tool_calls=3),
+    )
+    assert state["status"] == "completed", state
+    assert state["tool_attempts"] == 3
+    assert [req["tool"] for req in executed] == ["read_table", "describe_experiment_data", "query_experiment_data"]
+    assert any(tc["result"].get("error_code") == "invalid_output_quote" for tc in state["tool_calls"])
+    published = state["question_intent"]["tasks"][0]["outputs"]
+    assert set(published) == {"fiber_inputs", "paper_targets"}
