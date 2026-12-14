@@ -143,6 +143,7 @@ class ChatAgentAdapter:
             '\n\nFirst decision JSON protocol. Return ONLY one valid JSON object conforming to this decision schema (never plain text or blank whitespace). '
             'Top-level "type" must be "answer" or "workflow" (never "clarify" or "json_object"). '
             'For type="answer", return ONLY {"type":"answer","answer":"..."} in its requested format with no "tasks" or "actions" fields. '
+            'Even when the user asks to output ONLY a JSON object or JSON array, you MUST still wrap that JSON as an escaped string inside {"type":"answer","answer":"..."}—never emit the user\'s JSON fields directly at the top level. '
             'For type="workflow", return {"type":"workflow","tasks":[...],"actions":[...]} as separate arrays; clarification uses task kind="clarify" inside tasks. '
             'An action is {"task_id":"ready_task_id","name":"exact_tool_name","arguments":{...}}. '
             'Use lookup parameters only inside arguments: omit the fixed tool field and runtime bindings. '
@@ -150,8 +151,9 @@ class ChatAgentAdapter:
             'Decision schema: ' + json.dumps(decision_schema, ensure_ascii=False, separators=(',', ':')) +
             '\nAvailable local lookup schemas: ' + json.dumps(operations, ensure_ascii=False, separators=(',', ':')) +
             '\nMinimal valid JSON examples:\n'
-            '1) Direct answer ONLY when no library paper or local DB lookup is needed (e.g. greeting, pure arithmetic, editing, unanswerable live external info, or explicit no-lookup request): {"type":"answer","answer":"..."}\n'
-            '2) Local workflow: {"type":"workflow","tasks":[{"id":"t1","kind":"literature","source_quote":"...","goal":"...","depends_on":[]}],"actions":[{"task_id":"t1","name":"search_literature","arguments":{"query":"...","reason":"..."}}]}'
+            '1) Direct answer ONLY when no library paper or local DB lookup is needed (e.g. greeting, pure arithmetic, editing, unanswerable live external info, or explicit no-lookup request): {"type":"answer","answer":"..."} (if the user requests JSON output: {"type":"answer","answer":"{\\"key\\":\\"value\\"}"})\n'
+            '2) Local workflow: {"type":"workflow","tasks":[{"id":"t1","kind":"literature","source_quote":"...","goal":"...","depends_on":[]}],"actions":[{"task_id":"t1","name":"search_literature","arguments":{"query":"...","reason":"..."}}]}\n'
+            '3) Mixed workflow with an independent everyday item (e.g. date/weekday or live weather + local lookup): {"type":"workflow","tasks":[{"id":"daily","kind":"direct","source_quote":"...","goal":"...","depends_on":[]},{"id":"t1","kind":"literature","source_quote":"...","goal":"...","depends_on":[]}],"actions":[{"task_id":"t1","name":"read_table","arguments":{"document_id":"...","table_number":"1","reason":"..."}}]}'
         )
         system = dict(messages[0], content=messages[0]['content'] + contract)
         return [system, *messages[1:]]

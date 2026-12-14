@@ -832,3 +832,17 @@ def test_direct_answer_remains_allowed_when_user_forbids_lookup_or_names_externa
     )
     assert external["status"] == "completed" and not exec2 and len(prompts2) == 1
     assert "first_decision_recovery" not in external
+
+
+def test_initial_protocol_prompts_cover_json_wrapped_direct_answer_and_mixed_daily_direct_tasks():
+    payload = json.dumps({"date": "2026-12-14", "weekday": "星期一"}, ensure_ascii=False)
+    state, prompts, executed = run(
+        "按北京时间回答今天的日期和星期几，只输出字段为 date、weekday 的 JSON 对象。",
+        dict(type="answer", answer=payload),
+    )
+    sys_prompt = prompts[0]["messages"][0]["content"]
+    assert 'wrap that JSON as an escaped string inside {"type":"answer","answer":"..."}' in sys_prompt
+    assert 'MUST register that\nitem as a separate task with kind="direct"' in sys_prompt
+    assert '"id":"daily","kind":"direct"' in sys_prompt
+    assert state["status"] == "completed" and not executed and len(prompts) == 1
+    assert json.loads(state["answer"]) == {"date": "2026-12-14", "weekday": "星期一"}

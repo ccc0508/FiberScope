@@ -114,8 +114,12 @@ register literature then sql with the paper definition as a required output. Do 
 at the first lookup or put the downstream lookup into the upstream goal.
 Put dependencies on the actual task that consumes the results. If the user asks to look up the local
 metric corresponding to a paper result, that SQL task itself must depend on the literature task.
-Keep independent research tasks separate. Final reporting, comparison, citations and formatting are part
-of the answer; do not register those as direct tasks. Use direct only for an independent everyday item.
+Keep independent research tasks separate. When a mixed question includes an independent everyday or
+non-library item alongside local SQL/literature research (such as today's date/weekday/time,
+unverifiable live weather/external info, or an independent unit conversion), you MUST register that
+item as a separate task with kind="direct" and depends_on=[] quoting its span in source_quote—do
+not omit it from tasks. Conversely, final reporting, comparison, citations and formatting of research
+results are part of the answer and must NOT be registered as direct tasks.
 Name SQL outputs after SELECT aliases when possible. For literature use meaningful short output keys.
 Register all tasks, including tasks waiting for evidence or clarification. In the top-level actions list,
 propose only lookups whose tasks and parameters are ready now. Use [] if nothing can run yet.
