@@ -137,8 +137,9 @@ LEGACY_REGISTRATION_GUIDANCE = (
     "changes a finding."
 )
 LEGACY_METRIC_GUIDANCE = (
-    "\nInclude a metric contract when the SQL grain and real fields are known. For contract SQL metrics "
-    "specify the actual result cells: ref, column, zero-based row and value (JSON null for NULL)."
+    "\nInclude a metric contract in coverage.cells (internal JSON only—never write 'row[0]' or internal "
+    "contract syntax in the user-facing answer) when the SQL grain and real fields are known: "
+    "specify ref, column, zero-based row and value (JSON null for NULL)."
 )
 EVIDENCE_CHECK_THRESHOLD = 0.80
 GOAL_SEARCH_GUIDANCE = (

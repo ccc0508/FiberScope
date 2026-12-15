@@ -43,10 +43,17 @@ def normalize_fullwidth_citations(answer, allowed):
 
 
 def _extract_reference_tokens(text):
-    return [
-        token for token in REFERENCE_TOKEN.findall(text)
-        if not _ZERO_INTERVAL.fullmatch(token) and not _YEAR_RANGE.fullmatch(token)
-    ]
+    tokens = []
+    for match in REFERENCE_TOKEN.finditer(text):
+        token = match.group(0)
+        if _ZERO_INTERVAL.fullmatch(token) or _YEAR_RANGE.fullmatch(token):
+            continue
+        start = match.start()
+        if (token == '[0]' and start > 0
+                and text[start - 1].isascii() and (text[start - 1].isalnum() or text[start - 1] == '_')):
+            continue
+        tokens.append(token)
+    return tokens
 
 
 def citation_records(tool, response):

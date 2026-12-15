@@ -179,3 +179,15 @@ def test_agent_loop_canonicalizes_allowed_fullwidth_citations_without_extra_repa
     repair_payload = adapter.requests[-1][0][-1]['content']
     assert 'non_canonical_format_refs' in repair_payload
     assert 'format_hint' in repair_payload
+
+
+def test_identifier_zero_subscript_is_not_flagged_as_invalid_citation():
+    # Replay a1b3c22b FSHO-M11: `row[0].raw_row_count = 5` must not be flagged as invalid ref [0].
+    ok = '指标：`row[0].raw_row_count = 5`，`rows[0].value = 0.17856`，`data_1[0]` [2]。'
+    assert invalid_references(ok, {'[2]'}) == []
+
+    # Standalone [0], Chinese-adjacent [0], spaced [ 0 ], and non-zero subscripts like row[99] remain rejected.
+    assert invalid_references('异常引用 [0]', {'[2]'}) == ['[0]']
+    assert invalid_references('结论[0]', {'[2]'}) == ['[0]']
+    assert invalid_references('row[ 0 ]', {'[2]'}) == ['[ 0 ]']
+    assert invalid_references('row[99]', {'[2]'}) == ['[99]']
