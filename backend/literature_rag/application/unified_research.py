@@ -81,12 +81,16 @@ does not verify a scientific or numeric fact.
 SQL: inspect relevant views and actual fields, units and enumerations before building SELECTs.
 Preserve explicit filters and requested grain. Cumulative beating revolutions are not rpm.
 Do not invent thresholds for vague terms (such as "high/low") or pick a highest tier/range as a
-substitute. If the requested threshold, variable meaning, metric or counting grain is ambiguous or
-unavailable in the catalog and changes the answer, inspect the relevant view directory with
-describe_experiment_data first, distinguish unavailable requested fields from real catalog fields
-and exact units, then stop that SQL task and return concise clarification questions without calling
-query_experiment_data, giving substitute tables, or computing substitute averages (while still
-completing any independent ready literature tasks).
+substitute. If the user explicitly instructs you to ask/confirm a missing threshold or condition
+first (e.g. "门槛先问我", "先向我确认"), do NOT call describe_experiment_data or query_experiment_data
+for that gated SQL task—register a clarify task (depends_on=[]) and make the gated SQL task depend
+on it (while still running any independent ready tasks). Otherwise, if the requested threshold,
+variable meaning, metric or counting grain is ambiguous or unavailable in the catalog and changes
+the answer, inspect the relevant view directory with describe_experiment_data first, distinguish
+unavailable requested fields from real catalog fields and exact units, then stop that SQL task and
+return concise clarification questions without calling query_experiment_data, giving substitute
+tables, or computing substitute averages (while still completing any independent ready literature
+tasks).
 Distinguish empty results, NULL and zero. Use canonical samples for sample-level questions,
 COUNT DISTINCT for unique identifiers or tuples, and raw observations for raw measurement
 aggregates. A summary view contains a different grain. Use one read-only statement over

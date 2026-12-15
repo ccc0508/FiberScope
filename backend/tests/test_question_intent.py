@@ -982,3 +982,124 @@ def test_default_single_agent_tool_budget_is_twelve_across_runtime_and_catalog(t
     assert AgentBudget().max_tool_calls == 12
     manifest = runtime_manifest(SimpleNamespace(library_root=tmp_path, agent_architecture="single", timeout_seconds=370))
     assert manifest["budget"]["tools"] == 12
+
+
+def test_explicit_ask_first_sql_workflow_rejects_unclarified_plan_and_repairs_with_zero_tools():
+    # Replay ee7dd4f2 FLOW09: user explicitly asks to confirm threshold first ("门槛先问我"),
+    # so registering a ready sql task with describe_experiment_data must be rejected and repaired
+    # into a clarify + waiting sql workflow with zero tool executions.
+    question = "统计针叶木高转数样本数，高转数的门槛先问我。"
+    state, prompts, executed = run(
+        question,
+        decision(
+            task("count_needle", "sql", question),
+            actions=[propose("count_needle", directory())],
+        ),
+        decision(
+            task("clarify_threshold", "clarify", "高转数的门槛先问我", clarification="请问高转数的门槛定为多少累计打浆转数？"),
+            task("count_needle", "sql", "统计针叶木高转数样本数", parent="clarify_threshold", keys=["threshold"]),
+        ),
+    )
+    assert state["status"] == "completed", state
+    assert not executed
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "clarify task" in prompts[1]["messages"][-1]["content"]
+    assert state["question_intent"]["tasks"][0]["status"] == "ask"
+    assert state["question_intent"]["tasks"][1]["status"] == "unresolved"
+    assert "请问高转数的门槛定为多少累计打浆转数？" in state["answer"]
+
+    # Also reject a plan that adds clarify but leaves the gated sql task unlinked (depends_on=[]).
+    state2, _, executed2 = run(
+        question,
+        decision(
+            task("clarify_threshold", "clarify", "高转数的门槛先问我", clarification="请问门槛是多少？"),
+            task("count_needle", "sql", "统计针叶木高转数样本数"),
+            actions=[propose("count_needle", directory())],
+        ),
+        decision(
+            task("clarify_threshold", "clarify", "高转数的门槛先问我", clarification="请问门槛是多少？"),
+            task("count_needle", "sql", "统计针叶木高转数样本数", parent="clarify_threshold", keys=["threshold"]),
+        ),
+    )
+    assert state2["status"] == "completed", state2
+    assert not executed2
+    assert state2["first_decision_recovery"]["status"] == "repaired"
+
+
+def test_multi_source_synthesis_task_and_sql_field_summary_dependency_are_rejected_and_repaired():
+    # Replay ee7dd4f2 MIX15: final feasibility judgment must not be registered as a dependent
+    # literature task over multiple upstream tasks or SQL field-summary outputs (e.g. blend_fields).
+    local_q = "先查它现有的长度、宽度及定量字段"
+    morais_q = "再比较Morais与Curto（2022）的三维网络模拟"
+    clsm_q = "与2020年CLSM论文获得结构信息的方法"
+    synth_q = "仅凭我们目前查到的这几个数，能否直接填一个可靠孔隙率？请说明还需哪类数据或验证"
+    question = f"我想给本地BLEND_SW050_HW050补上纸张孔隙率。{local_q}，{morais_q}{clsm_q}。{synth_q}，不要实际补写数据库。"
+
+    bad_synth_task = {
+        "id": "porosity_feasibility",
+        "kind": "literature",
+        "source_quote": synth_q,
+        "goal": "基于两篇论文与本地字段判断是否可直接填孔隙率",
+        "depends_on": [
+            {"task_id": "morais_3d", "outputs": ["morais_inputs"]},
+            {"task_id": "clsm_3d", "outputs": ["clsm_method"]},
+            {"task_id": "local_fields", "outputs": ["blend_fields"]},
+        ],
+    }
+    state, prompts, executed = run(
+        question,
+        decision(
+            task("local_fields", "sql", local_q),
+            task("morais_3d", "literature", morais_q),
+            task("clsm_3d", "literature", clsm_q),
+            bad_synth_task,
+            actions=[propose("local_fields", directory()), propose("morais_3d", table())],
+        ),
+        decision(
+            task("local_fields", "sql", local_q),
+            task("morais_3d", "literature", morais_q),
+            task("clsm_3d", "literature", clsm_q),
+            actions=[propose("local_fields", directory()), propose("morais_3d", table()), propose("clsm_3d", table())],
+        ),
+        [action("query_experiment_data", task_id="local_fields", reason="查复配样本字段", sql=SQL)],
+        finish("仅凭长度、宽度和定量不能直接填可靠孔隙率，还需厚度/密实度及实测验证 [1]。"),
+    )
+    assert state["status"] == "completed", state
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert [req["tool"] for req in executed] == [
+        "describe_experiment_data", "read_table", "read_table", "query_experiment_data",
+    ]
+    assert all(not row["missing_inputs"] for row in state["question_intent"]["tasks"])
+    assert "尚未执行" not in state["answer"]
+
+    # Also verify pure multi-parent synthesis task (without blend_fields) is rejected too (MIX05 pattern).
+    bad_multi_parent = {
+        "id": "porosity_feasibility",
+        "kind": "literature",
+        "source_quote": synth_q,
+        "goal": "综合比较判断可行性",
+        "depends_on": [
+            {"task_id": "morais_3d", "outputs": ["morais_inputs"]},
+            {"task_id": "clsm_3d", "outputs": ["clsm_method"]},
+        ],
+    }
+    state2, prompts2, _ = run(
+        question,
+        decision(
+            task("local_fields", "sql", local_q),
+            task("morais_3d", "literature", morais_q),
+            task("clsm_3d", "literature", clsm_q),
+            bad_multi_parent,
+        ),
+        decision(
+            task("local_fields", "sql", local_q),
+            task("morais_3d", "literature", morais_q),
+            task("clsm_3d", "literature", clsm_q),
+            actions=[propose("local_fields", directory()), propose("morais_3d", table()), propose("clsm_3d", table())],
+        ),
+        [action("query_experiment_data", task_id="local_fields", reason="查复配样本字段", sql=SQL)],
+        finish("已完成综合判断 [1]。"),
+    )
+    assert state2["status"] == "completed", state2
+    assert state2["first_decision_recovery"]["status"] == "repaired"
+    assert "multiple upstream research tasks" in prompts2[1]["messages"][-1]["content"]

@@ -12,6 +12,7 @@ from sqlglot.optimizer.scope import traverse_scope
 
 from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS
 from .citation_policy import citation_records, invalid_references
+from .paper_directory import extract_user_question
 
 
 PLAN_TOOL = "declare_question_tasks"
@@ -105,17 +106,22 @@ For local research use type=workflow. Quote exact spans of the user question in 
 Use sql, literature, direct (an independent everyday item in a mixed question), or clarify.
 Use clarify with a user-facing question when an essential choice is missing. Link affected tasks
 to that clarification. Continue the independent tasks. Do not guess missing conditions.
-A clarify task must have depends_on=[]. When a SQL request has an ambiguous threshold, variable or
-metric and you need real catalog fields/units before clarifying (e.g. verifying whether rpm exists or
-which strength metrics exist), register one sql task, call describe_experiment_data first, and then
-stop and clarify without calling query_experiment_data (do not guess fields via type=answer or make
-clarify depend on sql). Only skip describe_experiment_data with an immediate clarify task when the
-user explicitly asks you to confirm a threshold first without checking fields.
-Use depends_on entries {task_id,outputs} when a task really needs a prerequisite result.
-Only add depends_on when the downstream lookup's actual filter, column, or query cannot be written
-without a specific upstream value; if both sides can be inspected independently and compared in the
-final answer (e.g. checking whether local database views cover a paper's modeling chain), keep
-depends_on=[] so they run in parallel without blocking on prose outputs.
+A clarify task must have depends_on=[]. When the user explicitly asks you to confirm a threshold,
+definition, or condition with them first (e.g. "门槛先问我", "先向我确认", "ask me first"), you
+MUST immediately register a clarify task (depends_on=[]), make the gated sql task depend on that
+clarify task's output, and omit any SQL action (describe_experiment_data / query_experiment_data)
+for that gated task—while still running any independent ready tasks (such as a literature lookup).
+Conversely, only when the user does NOT explicitly ask you to confirm first, and a SQL request has
+an ambiguous threshold, variable or metric whose real catalog fields/units must be verified before
+clarifying (e.g. checking whether rpm exists or which strength metrics exist), register one sql
+task (depends_on=[]), call describe_experiment_data first, and then stop and clarify without
+calling query_experiment_data (do not guess fields via type=answer or make clarify depend on sql).
+Use depends_on entries {task_id,outputs} ONLY when a downstream lookup's actual filter, column, or
+search query literally cannot be written without a specific concrete value discovered upstream
+(such as a single unit, variable name, beating level, or pulp species); keep outputs minimal
+(1–2 scalar/verbatim keys, never multi-column SQL field summaries). If both sides can be inspected
+independently and compared in the final answer (e.g. checking whether local database views cover a
+paper's modeling chain), keep depends_on=[] so they run in parallel without blocking on prose outputs.
 Include EVERY requested step in tasks, including a lookup that will run only later. A phrase like
 “先查本地样本实际浆种，再按查到的浆种去文献库找论文” needs two tasks: sql, then literature
 depending on the sql task's output (e.g. display_name). If a paper determines the metric to query,
@@ -127,8 +133,10 @@ Keep independent research tasks separate. When a mixed question includes an inde
 non-library item alongside local SQL/literature research (such as today's date/weekday/time,
 unverifiable live weather/external info, or an independent unit conversion), you MUST register that
 item as a separate task with kind="direct" and depends_on=[] quoting its span in source_quote—do
-not omit it from tasks. Conversely, final reporting, comparison, citations and formatting of research
-results are part of the answer and must NOT be registered as direct tasks.
+not omit it from tasks. Conversely, final synthesis, comparison, feasibility/applicability judgment,
+gap lists, recommendations, citations, and formatting over collected SQL/literature results belong
+in the final answer and must NOT be registered as a direct, literature, or sql task (especially
+never as a downstream task depending on multiple upstream research tasks).
 Name SQL outputs after SELECT aliases when possible. For literature use meaningful short output keys.
 Register all tasks, including tasks waiting for evidence or clarification. In the top-level actions list,
 propose only lookups whose tasks and parameters are ready now. Use [] if nothing can run yet.
@@ -159,6 +167,14 @@ _SQL_SCHEMA_OUTPUT_EXACT = frozenset({
 _SQL_SCHEMA_OUTPUT_SUFFIXES = (
     "_column", "_columns", "_field", "_fields",
     "_schema", "_catalog", "_enum", "_enums", "_unit", "_units",
+)
+
+
+_EXPLICIT_ASK_FIRST_RE = re.compile(
+    r"(?:(?:门槛|阈值|标准|口径|条件|范围|定义|参数|指标)[^\n。！？；;]{0,8}先(?:问我|向我确认|询问我|让我确认)|"
+    r"先(?:问我|向我确认|询问我|让我确认)[^\n。！？；;]{0,12}(?:门槛|阈值|标准|口径|条件|范围|定义|参数|指标)?|"
+    r"\b(?:ask\s+me|confirm\s+with\s+me)\s+(?:the\s+\w+\s+)?first\b)",
+    re.I,
 )
 
 
@@ -200,17 +216,45 @@ def validate_workflow(workflow, question):
                 "describe_experiment_data first and then stop and clarify without calling query_experiment_data; "
                 "if the missing choice is already explicit without inspecting fields, keep clarify with depends_on=[]."
             )
-        if task.kind == "sql":
+        if task.kind in LOCAL_ROLES:
             for dep in task.depends_on:
                 if tasks[dep.task_id].kind == "sql" and any(_is_sql_schema_output(out) for out in dep.outputs):
                     raise ValueError(
                         f"{task.id} cannot depend on SQL schema/metadata outputs from {dep.task_id} "
-                        "(describe_experiment_data cannot publish workflow outputs). Put schema inspection "
-                        "and related SQL queries in the same sql task, or keep independent sql tasks with depends_on=[]."
+                        "(describe_experiment_data cannot publish workflow outputs, and publish_task_output "
+                        "only publishes single scalar SQL cells). Put schema inspection and related SQL queries "
+                        "in the same sql task, or keep independent tasks with depends_on=[] and synthesize in "
+                        "the final answer."
                     )
+            research_deps = [dep for dep in task.depends_on if tasks[dep.task_id].kind in LOCAL_ROLES]
+            if task.kind == "literature" and not task.paper_quote and len(research_deps) >= 2:
+                raise ValueError(
+                    f"{task.id} depends on multiple upstream research tasks without targeting a specific paper lookup. "
+                    "Cross-source synthesis, comparison, feasibility judgment, and gap/recommendation analysis belong "
+                    "in the final answer—do NOT register them as a separate dependent task. Keep only actual SQL and "
+                    "literature lookup tasks in tasks."
+                )
         if task.kind == "direct" and any(tasks[parent].kind in LOCAL_ROLES for parent in parents):
             raise ValueError(f"{task.id} is direct and cannot consume research results. Put prerequisites on the "
                              "actual research lookup that needs them; summarize results in the final answer.")
+
+    if _EXPLICIT_ASK_FIRST_RE.search(extract_user_question(question)):
+        clarify_ids = {task.id for task in tasks.values() if task.kind == "clarify"}
+        if not clarify_ids:
+            raise ValueError(
+                "The user explicitly asked you to confirm a threshold/condition first. Register a clarify task "
+                "(depends_on=[]) with a concise user-facing clarification question, make any gated sql task depend "
+                "on that clarify task's output (so no describe_experiment_data or query_experiment_data runs before "
+                "confirmation), and propose actions only for independent ready tasks."
+            )
+        sql_tasks = [task for task in tasks.values() if task.kind == "sql"]
+        if sql_tasks and not any(
+            any(dep.task_id in clarify_ids for dep in task.depends_on) for task in sql_tasks
+        ):
+            raise ValueError(
+                "The user explicitly asked you to confirm a threshold/condition before running the gated SQL query. "
+                "Link the gated sql task via depends_on to the clarify task and omit SQL actions until confirmed."
+            )
 
 
 def _normalize_view_name(name):
