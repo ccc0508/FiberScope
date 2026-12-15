@@ -891,3 +891,94 @@ def test_publish_task_output_does_not_consume_tool_budget_and_matches_normalized
     assert any(tc["result"].get("error_code") == "invalid_output_quote" for tc in state["tool_calls"])
     published = state["question_intent"]["tasks"][0]["outputs"]
     assert set(published) == {"fiber_inputs", "paper_targets"}
+
+
+def test_cross_task_sql_reuses_described_views_but_blocks_uninspected_views_and_same_turn_sql():
+    rows_q, fields_q = "查本地再生循环样本数", "核对本地再生循环字段覆盖"
+    view_a = "fiber.v_recycled_cycle_detail"
+    view_b = "fiber.v_recycled_cycle_summary"
+    uninspected = "fiber.v_beating_analysis"
+    cte_sql = (
+        f"WITH base AS (SELECT block_id FROM {view_a}) "
+        f"SELECT COUNT(*) AS n FROM base JOIN {view_b} s ON base.block_id = s.block_id"
+    )
+    uninspected_sql = f"SELECT COUNT(*) AS n FROM {uninspected}"
+
+    def execute(req):
+        if req["tool"] == "describe_experiment_data":
+            return dict(status="completed", result=dict(views={view_a: {}, view_b: {}}))
+        return dict(status="completed", result=dict(ref="[1]", columns=["n"], rows=[[24]]))
+
+    state, _, executed = run(
+        f"{rows_q}；{fields_q}",
+        decision(
+            task("local_rows", "sql", rows_q),
+            task("local_fields", "sql", fields_q),
+            actions=[
+                propose("local_rows", action("describe_experiment_data", reason="查再生目录", views=[view_a, view_b])),
+                # Same-turn query must still be blocked even though describe runs in this turn.
+                propose("local_fields", action("query_experiment_data", reason="同轮偷跑", sql=cte_sql)),
+            ],
+        ),
+        [
+            action("query_experiment_data", task_id="local_fields", reason="复用已查目录查CTE", sql=cte_sql),
+            action("query_experiment_data", task_id="local_fields", reason="查未检查新视图", sql=uninspected_sql),
+            action("query_experiment_data", task_id="local_rows", reason="查行数", sql=f"SELECT COUNT(*) AS n FROM {view_a}"),
+        ],
+        finish("已完成再生样本数与字段核对 [1]。"),
+        executor=execute,
+    )
+    assert state["status"] == "completed", state
+    assert [req["tool"] for req in executed] == [
+        "describe_experiment_data", "query_experiment_data", "query_experiment_data",
+    ]
+    blocked_calls = [tc for tc in state["tool_calls"] if tc["status"] == "blocked"]
+    assert len(blocked_calls) == 2
+    assert blocked_calls[0]["result"]["error_code"] == "workflow_directory_required"
+    assert blocked_calls[1]["result"]["error_code"] == "workflow_directory_required"
+    assert uninspected in blocked_calls[1]["result"]["notice"]
+    reused_call = next(
+        tc for tc in state["tool_calls"]
+        if tc.get("workflow_task_id") == "local_fields" and tc["status"] == "completed"
+    )
+    assert reused_call["dispatch_context"]["catalog_ready"] is True
+
+
+def test_untouched_ready_sql_task_is_still_reminded_after_another_sql_task_inspected_catalog():
+    q_a, q_b = "查样本总数", "查再生循环总数"
+    sql_a = f"SELECT COUNT(*) AS n FROM {VIEW}"
+    sql_b = f"SELECT COUNT(DISTINCT sample_id) AS n FROM {VIEW}"
+
+    def execute(req):
+        if req["tool"] == "describe_experiment_data":
+            return dict(status="completed", result=dict(views={VIEW: {}}))
+        return dict(status="completed", result=dict(ref="[1]", columns=["n"], rows=[[10]]))
+
+    state, prompts, executed = run(
+        f"{q_a}；{q_b}",
+        decision(
+            task("local_a", "sql", q_a),
+            task("local_b", "sql", q_b),
+            actions=[propose("local_a", directory())],
+        ),
+        [action("query_experiment_data", task_id="local_a", reason="查总数", sql=sql_a)],
+        # Premature finish without touching local_b must trigger remind_ready_tasks.
+        finish("仅查了第一项 [1]。"),
+        [action("query_experiment_data", task_id="local_b", reason="补查第二项", sql=sql_b)],
+        finish("两项均已完成查询 [1]。"),
+        executor=execute,
+    )
+    assert state["status"] == "completed", state
+    assert [req["tool"] for req in executed] == [
+        "describe_experiment_data", "query_experiment_data", "query_experiment_data",
+    ]
+    assert any("local_b" in str(msg.get("content", "")) for msg in prompts[3]["messages"])
+
+
+def test_default_single_agent_tool_budget_is_twelve_across_runtime_and_catalog(tmp_path):
+    from types import SimpleNamespace
+    from app.evaluation_catalog import runtime_manifest
+
+    assert AgentBudget().max_tool_calls == 12
+    manifest = runtime_manifest(SimpleNamespace(library_root=tmp_path, agent_architecture="single", timeout_seconds=370))
+    assert manifest["budget"]["tools"] == 12

@@ -8,7 +8,7 @@ from .agent_session import IMAGE_BYTES_LIMIT
 from .agent_workflow import sync_workflow
 from .citation_policy import citation_records
 from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS, SECTION_TOOLS, supplement_lookup_allowed
-from .question_intent import PUBLISH_TOOL, failure
+from .question_intent import PUBLISH_TOOL, failure, sql_referenced_views
 from .tool_feedback import add_recovery_guidance, executor_failure, invalid_parameters
 from .tool_retry import signature
 from .tools import MAX_SCOPED_QUERIES_PER_PAPER
@@ -119,6 +119,7 @@ class ToolRound:
         self.waiting_workflow_inputs = {}
         self.earlier_workflow_sources = {}
         self.directory_ready_ids = frozenset()
+        self.described_views = frozenset()
 
     # ------------------------------------------------------------------ round driver
     def run(self):
@@ -180,6 +181,15 @@ class ToolRound:
             }
             self.earlier_workflow_sources = {key: refs.copy() for key, refs in workflow.evidence.items()}
             self.directory_ready_ids = frozenset(workflow.directories)
+            self.described_views = frozenset(workflow.described_views)
+
+    def _catalog_ready(self, task_id, request):
+        if task_id in self.directory_ready_ids:
+            return True
+        if not self.described_views:
+            return False
+        views = sql_referenced_views(request.get('sql'))
+        return bool(views) and views <= self.described_views
 
     # ------------------------------------------------------------------ admission
     def new_event(self, c, request, bound_task, tool_offered):
@@ -193,8 +203,9 @@ class ToolRound:
             missing_inputs=self.waiting_workflow_inputs.get(bound_task.id, {}) if bound_task else {},
             task_allowed=(bool(bound_task and c.name in EVIDENCE_LOOKUP_TOOLS.get(bound_task.kind, ()))
                           if workflow else None),
-            catalog_ready=bound_id in self.directory_ready_ids if workflow and c.name == 'query_experiment_data'
-                          and isinstance(bound_id, str) else None,
+            catalog_ready=(self._catalog_ready(bound_id, request)
+                           if workflow and c.name == 'query_experiment_data' and isinstance(bound_id, str)
+                           else None),
         )
         s.state['tool_calls'].append(event)
         if self.dispatched:
@@ -231,10 +242,16 @@ class ToolRound:
                                  for key in dependency.outputs}
             for dependency in task.depends_on
         }
-        if c.name == 'query_experiment_data' and task_id not in self.directory_ready_ids:
-            return failure(
-                'workflow_directory_required', 'Call describe_experiment_data for this task first and use its real fields.',
+        if c.name == 'query_experiment_data' and not self._catalog_ready(task_id, request):
+            referenced = sql_referenced_views(request.get('sql'))
+            missing_views = sorted(referenced - self.described_views) if referenced and self.described_views else []
+            detail = (
+                f'Call describe_experiment_data for uninspected view(s) ({", ".join("fiber." + v for v in missing_views)}) '
+                'first and use their real fields.'
+                if missing_views else
+                'Call describe_experiment_data for this task first and use its real fields.'
             )
+            return failure('workflow_directory_required', detail)
         if task.kind == 'literature' and task.paper_quote and c.name in PAPER_SCOPED_TOOLS:
             scope_error = paper_scope_failure(s.loop.paper_directory, s.document_ids, task.paper_quote,
                                               literature_target_documents(c.name, request))
@@ -501,7 +518,7 @@ class ToolRound:
             s.projection = trial
             s.delivered_refs.update({r['ref']: r for r in records})
             if workflow and 'workflow_task_id' in event:
-                workflow.record(event['workflow_task_id'], c.name, result)
+                workflow.record(event['workflow_task_id'], c.name, result, request=request)
             if research:
                 if coverage is not None:
                     research.published_requirements.update(item['id'] for item in coverage['items'])

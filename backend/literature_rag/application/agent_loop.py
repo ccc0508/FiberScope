@@ -129,7 +129,7 @@ MAX_SECTION_READ_CALLS = 2
 @dataclass(frozen=True)
 class AgentBudget:
     max_model_calls: int=10
-    max_tool_calls: int=8
+    max_tool_calls: int=12
     max_search_calls: int=2
     total_seconds: float=240
     reserve_seconds: float=45

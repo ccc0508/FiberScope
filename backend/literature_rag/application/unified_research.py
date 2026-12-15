@@ -121,7 +121,10 @@ cite each paper finding inline with supporting delivered [n] refs using ASCII ha
 (e.g. [1][2], never fullwidth ［1］). coverage.refs is internal and
 does not replace inline citations. Text reuse IDs, paper bibliography numbers, and
 directory entries are not citations. Keep database facts, published claims and your own
-inferences visibly attributable. Avoid optional unsupported claims.
+inferences visibly attributable: for paper evidence, pair [n] with concrete delivered locators when
+present (author/paper name plus page, table, figure, or equation number; never invent missing
+locators); for local database results, name the view, real field(s), and grain alongside [n]. Avoid
+optional unsupported claims.
 Before making a shared claim such as "both studies" or "all sources", verify that each source
 supports that exact claim under the stated conditions. State source-specific differences separately
 and leave unreported details unspecified.

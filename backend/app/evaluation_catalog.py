@@ -152,7 +152,7 @@ def runtime_manifest(config):
     specialists = config.agent_architecture == "specialists"
     return dict(commit=commit, runtime_hash=digest.hexdigest(), configuration=config_values, architecture=config.agent_architecture,
                 library=library, rubrics=RUBRICS, judge="typesafe/jev-1.14",
-                budget=dict(models=20 if specialists else 10, tools=12 if specialists else 8,
+                budget=dict(models=20 if specialists else 10, tools=12,
                             seconds=min(360 if specialists else 240, config.timeout_seconds - 10)))
 
 

@@ -342,7 +342,7 @@ def main():
     if a.no_task_feedback and a.architecture!='specialists':p.error('--no-task-feedback requires --architecture specialists')
     if a.max_model_calls is None:a.max_model_calls=20 if a.architecture=='specialists' else 10
     if a.seconds is None:a.seconds=360 if a.architecture=='specialists' else 240
-    if a.max_tools is None:a.max_tools=12 if a.architecture=='specialists' else 8
+    if a.max_tools is None:a.max_tools=12
     if not run_id.replace('-','').replace('_','').isalnum() or len(run_id)>100:raise ValueError('Invalid run ID')
     b=AgentBudget(total_seconds=a.seconds,max_tool_calls=a.max_tools,max_model_calls=a.max_model_calls,
         reserve_seconds=min(45,a.seconds/3))

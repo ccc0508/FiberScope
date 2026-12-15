@@ -5,6 +5,10 @@ import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+import sqlglot
+from sqlglot import exp
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.scope import traverse_scope
 
 from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS
 from .citation_policy import citation_records, invalid_references
@@ -136,6 +140,9 @@ describe_experiment_data returns schema metadata only and cannot publish workflo
 a clarify task or another SQL task depend on column names, units, or catalog inspection from a SQL
 task—keep field listing and related SQL queries under one SQL task (or independent SQL tasks with
 depends_on=[]).
+Prefer one combined sql task when checking multiple closely related local metrics, row counts, and
+field availability over overlapping views, with a single describe_experiment_data call covering all
+needed views instead of repeating describe_experiment_data across split SQL tasks.
 For SQL, get the view's fields as an action of the same SQL task. If SQL depends on a paper result,
 keep its catalog and value lookups under that SQL task and wait for the paper result first.
 For a named paper use a verified document ID; use read_table only
@@ -206,6 +213,63 @@ def validate_workflow(workflow, question):
                              "actual research lookup that needs them; summarize results in the final answer.")
 
 
+def _normalize_view_name(name):
+    if not isinstance(name, str):
+        return ""
+    text = name.strip().strip('"').lower()
+    if text.startswith("fiber."):
+        text = text[len("fiber."):].strip('"')
+    return text
+
+
+def _described_view_names(result, request=None):
+    raw_views = (result.get("result") or {}).get("views")
+    names = []
+    if isinstance(raw_views, dict):
+        names.extend(raw_views.keys())
+    elif isinstance(raw_views, (list, tuple, set)):
+        for item in raw_views:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, dict):
+                names.append(item.get("name") or item.get("view") or "")
+    if not names and isinstance(request, dict) and isinstance(request.get("views"), (list, tuple, set)):
+        names.extend(item for item in request["views"] if isinstance(item, str))
+    return {norm for item in names if (norm := _normalize_view_name(item))}
+
+
+def sql_referenced_views(sql_text):
+    """Return normalized physical view names referenced by a single SELECT/UNION SQL, or ``None``."""
+    if not isinstance(sql_text, str) or not sql_text.strip():
+        return None
+    try:
+        trees = sqlglot.parse(sql_text, read="postgres")
+        if len(trees) != 1 or not isinstance(trees[0], (exp.Select, exp.Union)):
+            return None
+        tree = normalize_identifiers(trees[0], dialect="postgres")
+        if tree.find(exp.With):
+            cte_refs = {
+                id(node)
+                for scope in traverse_scope(tree)
+                for _, (node, source) in scope.selected_sources.items()
+                if isinstance(node, exp.Table) and not (node.db or node.catalog)
+                and node.name in scope.cte_sources and source is scope.cte_sources[node.name]
+            }
+            tables = [table for table in tree.find_all(exp.Table) if id(table) not in cte_refs]
+        else:
+            tables = list(tree.find_all(exp.Table))
+    except Exception:
+        return None
+    if not tables:
+        return None
+    views = set()
+    for table in tables:
+        if table.catalog or table.db not in ("", "fiber") or not table.name:
+            return None
+        views.add(table.name.lower())
+    return views
+
+
 class WorkflowSchedule:
     """Unlock tasks only when their named outputs have verifiable delivered sources."""
 
@@ -219,6 +283,7 @@ class WorkflowSchedule:
         self.evidence = defaultdict(dict)
         self.attempted = set()
         self.directories = set()
+        self.described_views = set()
         self.requirements = {}
 
     def missing(self, task):
@@ -255,11 +320,12 @@ class WorkflowSchedule:
             rows.append(row)
         return rows
 
-    def record(self, task_id, tool, result):
+    def record(self, task_id, tool, result, request=None):
         if result["status"] != "completed":
             return
         if tool == "describe_experiment_data":
             self.directories.add(task_id)
+            self.described_views.update(_described_view_names(result, request))
         if tool == "query_experiment_data" or tool in {"search_literature", "read_table", "read_section", "view_image"}:
             self.attempted.add(task_id)
         for record in citation_records(tool, result):
