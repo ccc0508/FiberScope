@@ -38,11 +38,9 @@ each named paper's actual units, tables, figures, data origin, validation and au
 literature tools—never answer from memory or paper titles alone. A general explanation can fill a
 source gap only if it is clearly labeled. It cannot satisfy a missing paper-specific fact.
 
-You may inspect a directory or locator before registration. Register all required tasks with
-your first evidence lookup, in the same tool call. For literature, identify what evidence can
-change the answer. If the question supplies an observation as a premise, prioritize evidence
-needed to interpret it. Verify the observation when the user asks for confirmation, exact
-values, or a citation for it.
+For literature, identify what evidence can change the answer. If the question supplies an
+observation as a premise, prioritize evidence needed to interpret it. Verify the observation when
+the user asks for confirmation, exact values, or a citation for it.
 For each paper, group facts that one table or passage is likely to support. Use one combined
 goal when a proxy's limitation follows from the same instrument's detection limit. Keep
 related table values or conditions in one methods passage together. Split required facts
@@ -60,23 +58,10 @@ both, register separate goals for the reporting table or variable definition and
 measurement or data collection method. Use a unit-focused query with the exact variable name
 and likely table or column labels. Use a method-focused query with how the variable was
 measured, defined, or collected. Calculate conversions from user-supplied values without a
-separate literature lookup. In deliverable, name the required evidence and its conditions.
-Leave out hypothetical trends, unused metrics,
-and optional background. Reuse findings for the final comparison.
-For SQL, register the requested local result or metric as before.
-Copy source_quote as one continuous, verbatim span from the question. Multiple items may share
-that span. Put the specific result to deliver in deliverable in your own words, preserving the
-user's requested scope. For paper_quote, use the requested paper's name from the question or its
-title from the supplied directory. Omit it for unspecified sources. When registering, omit
-requirement_id and target_requirements. The tool results return the assigned need IDs and tasks.
-The checklist is fixed once the first successful lookup bound to a task is delivered. Use assigned IDs
-from then on. If no lookup has succeeded, retry with the requirements and their positions. To correct
-a rejected item, use the returned correction_id and fix the reported fields.
-Reuse evidence already collected. After registration, bind follow-up searches to assigned literature
-need IDs that still lack evidence. Use each entry's target in batch searches, and target_requirements
-when the tool offers it. Send compact coverage_updates only when a previously obtained result changes
-a finding. Prioritize uncovered papers and facts across BOTH sources. A directory or locator alone
-does not verify a scientific or numeric fact.
+separate literature lookup. Name the required evidence and its conditions in each task goal.
+Leave out hypothetical trends, unused metrics, and optional background. Reuse evidence already
+collected for the final comparison. Prioritize uncovered papers and facts across BOTH sources.
+A directory or locator alone does not verify a scientific or numeric fact.
 
 SQL: inspect relevant views and actual fields, units and enumerations before building SELECTs.
 Preserve explicit filters and requested grain. Cumulative beating revolutions are not rpm.
@@ -135,6 +120,22 @@ and leave unreported details unspecified.
 For no-tool questions, return just the requested answer or clarification.
 """
 
+LEGACY_REGISTRATION_GUIDANCE = (
+    "\nYou may inspect a directory or locator before registration. Register all required tasks with "
+    "your first evidence lookup, in the same tool call. For SQL, register the requested local result "
+    "or metric as before. Copy source_quote as one continuous, verbatim span from the question. "
+    "Multiple items may share that span. Put the specific result to deliver in deliverable in your "
+    "own words, preserving the user's requested scope. For paper_quote, use the requested paper's "
+    "name from the question or its title from the supplied directory. Omit it for unspecified sources. "
+    "When registering, omit requirement_id and target_requirements. The tool results return the "
+    "assigned need IDs and tasks. The checklist is fixed once the first successful lookup bound to a "
+    "task is delivered. Use assigned IDs from then on. If no lookup has succeeded, retry with the "
+    "requirements and their positions. To correct a rejected item, use the returned correction_id and "
+    "fix the reported fields. After registration, bind follow-up searches to assigned literature need "
+    "IDs that still lack evidence. Use each entry's target in batch searches, and target_requirements "
+    "when the tool offers it. Send compact coverage_updates only when a previously obtained result "
+    "changes a finding."
+)
 LEGACY_METRIC_GUIDANCE = (
     "\nInclude a metric contract when the SQL grain and real fields are known. For contract SQL metrics "
     "specify the actual result cells: ref, column, zero-based row and value (JSON null for NULL)."
@@ -286,13 +287,15 @@ def extract_research_submission(raw, *, issues=None):
 
 
 class ResearchChecklist(CoveragePriority):
-    def __init__(self, question, *, evidence_only=False, evidence_review=True, retain_metric_audit=False):
+    def __init__(self, question, *, evidence_only=False, evidence_review=True,
+                 retain_metric_audit=False, first_turn_intent=False):
         super().__init__([])
         self.question = question
         self.intent_scopes = None
         self.evidence_only = evidence_only
         self.evidence_review = evidence_review and evidence_only
         self.metric_audit = not evidence_only or retain_metric_audit
+        self.first_turn_intent = first_turn_intent
         self.ignored_coverage_fields = (set() if not evidence_only else
                                         {"checks"} if self.metric_audit else LEGACY_COVERAGE_FIELDS)
         self.rejections = []
@@ -317,14 +320,18 @@ class ResearchChecklist(CoveragePriority):
             "when a specific table, figure or section could resolve the gap."
             if self.evidence_review else ""
         )
+        legacy_reg_tail = (
+            "" if self.first_turn_intent else
+            " Only include requirements when correcting a rejected registration."
+        )
         return (
             "Submit one JSON object only, with answer as a string containing all user-facing content and "
             "coverage as an array with one item per requirement_id. Put any prose and inline [n] citations "
             "inside answer. Escape line breaks within JSON strings as \\n. Do not add prose outside the JSON. "
             f"Use only these coverage item fields: {fields}. Allowed status values: {COVERAGE_STATES}. "
             "Use verified when the item is complete, partial when a gap remains, and missing when unsupported. "
-            "Supply document_id for a named paper, refs for cited evidence, and gap for a partial item. "
-            "Only include requirements when correcting a rejected registration."
+            "Supply document_id for a named paper, refs for cited evidence, and gap for a partial item."
+            + legacy_reg_tail
             + evidence_format
         )
 

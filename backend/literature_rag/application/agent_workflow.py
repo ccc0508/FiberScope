@@ -4,6 +4,7 @@ import re
 from types import SimpleNamespace
 
 from .agent_session import BREAK, CONTINUE, RETURN
+from .agent_setup import insert_before_runtime_clock
 from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS, LOCATOR_READS, SECTION_TOOLS
 from .followup_tool_output import workflow_tool_output
 from .paper_directory import extract_user_question, find_referenced_papers
@@ -148,7 +149,7 @@ def initial_decision(s, schemas):
                 recovery.update(empty_retry='succeeded', status='repaired')
                 return retried, plan
 
-        repair = dict(role='user', content=json.dumps({
+        repair_payload = {
             'instruction': (
                 'Correct the first decision. Return ONLY one valid JSON object whose top-level "type" is '
                 '"answer" or "workflow". Keep the original user scope, dependencies, and independent tasks. '
@@ -157,7 +158,11 @@ def initial_decision(s, schemas):
             'problem': active_error.code,
             'previous_output_excerpt': active_error.raw[:6000],
             'valid_shapes': INITIAL_VALID_SHAPES,
-        }, ensure_ascii=False))
+        }
+        if active_error.detail:
+            repair_payload['syntax_detail'] = active_error.detail
+            recovery['initial_detail'] = active_error.detail
+        repair = dict(role='user', content=json.dumps(repair_payload, ensure_ascii=False))
         if not _can_retry_initial(s, repair):
             recovery['status'] = 'skipped_budget'
             raise error
@@ -331,7 +336,7 @@ def decide_turn(s, schemas, first_request):
     plan = None
     if first_request:
         d, plan = initial_decision(s, schemas)
-        s.messages[0]['content'] += s.research_output_guidance
+        s.messages[0]['content'] = insert_before_runtime_clock(s.messages[0]['content'], s.research_output_guidance)
     else:
         d = s.model('decide', schemas)
     s.decision = d

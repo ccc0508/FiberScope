@@ -22,9 +22,10 @@ TaskID = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")]
 
 
 class InitialDecisionFormatError(ValueError):
-    def __init__(self, code, raw, usage, finish_reason):
+    def __init__(self, code, raw, usage, finish_reason, *, detail=None):
         super().__init__(code)
         self.code, self.raw, self.usage, self.finish_reason = code, raw, usage, finish_reason
+        self.detail = detail
 
 
 class StrictModel(BaseModel):

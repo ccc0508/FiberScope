@@ -4,6 +4,7 @@ import json
 import re
 from openai import OpenAI
 from pydantic import ValidationError
+from literature_rag.application.agent_setup import insert_before_runtime_clock
 from literature_rag.application.followup_tool_output import decode_workflow_action
 from literature_rag.application.question_intent import (
     FIRST_DECISION, FIRST_DECISION_GUIDANCE, DirectAnswer, InitialDecisionFormatError, PLAN_TOOL, PUBLISH_TOOL,
@@ -44,8 +45,8 @@ def decode_initial_decision(raw, usage, finish_reason):
     """Decode only the first response's declared JSON protocol."""
     normalizations = []
 
-    def fail(code):
-        raise InitialDecisionFormatError(code, raw, usage, finish_reason)
+    def fail(code, *, detail=None):
+        raise InitialDecisionFormatError(code, raw, usage, finish_reason, detail=detail)
 
     def initial_fields(pairs):
         fields = {}
@@ -87,8 +88,18 @@ def decode_initial_decision(raw, usage, finish_reason):
         decision = FIRST_DECISION.validate_python(payload)
     except ValidationError as error:
         fail(validation_message(error))
-    except json.JSONDecodeError:
-        fail('invalid_json' if body.strip() else 'empty_response')
+    except json.JSONDecodeError as error:
+        if not body.strip():
+            fail('empty_response')
+        start = max(0, error.pos - 40)
+        end = min(len(body), error.pos + 40)
+        caret = error.pos - start
+        excerpt = body[start:end]
+        detail = (
+            f'{error.msg} at line {error.lineno}, column {error.colno} (char {error.pos}). '
+            f'Near: {excerpt[:caret]}<<<HERE>>>{excerpt[caret:]}'
+        )
+        fail('invalid_json', detail=detail)
     except (ValueError, RecursionError):
         fail('Conflicting JSON keys or invalid JSON object. Return each field once.')
     calls = []
@@ -105,6 +116,19 @@ def decode_initial_decision(raw, usage, finish_reason):
     cleaned = decision.model_dump(exclude_none=True)
     return Decision(answer, calls, {'role': 'assistant', 'content': json.dumps(cleaned, ensure_ascii=False)},
                     usage, finish_reason, tuple(dict.fromkeys(normalizations)), raw_message=raw)
+
+
+def _compact_schema(node, *, in_properties=False):
+    if isinstance(node, list):
+        return [_compact_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for key, value in node.items():
+        if not in_properties and key == 'title' and isinstance(value, str):
+            continue
+        out[key] = _compact_schema(value, in_properties=(key == 'properties'))
+    return out
 
 
 class ChatAgentAdapter:
@@ -130,12 +154,12 @@ class ChatAgentAdapter:
     @staticmethod
     def initial_context(messages, schemas):
         operations = {
-            name: dict(schema, properties={k: v for k, v in schema['properties'].items() if k != 'tool'},
-                       required=[k for k in schema.get('required', []) if k != 'tool'])
+            name: _compact_schema(dict(schema, properties={k: v for k, v in schema['properties'].items() if k != 'tool'},
+                                       required=[k for k in schema.get('required', []) if k != 'tool']))
             for name, schema in schemas.items() if name in SCHEMAS
         }
-        decision_schema = FIRST_DECISION.json_schema()
-        action_schema = WorkflowAction.model_json_schema()
+        decision_schema = _compact_schema(FIRST_DECISION.json_schema())
+        action_schema = _compact_schema(WorkflowAction.model_json_schema())
         action_schema['properties']['name']['enum'] = sorted(operations)
         decision_schema['$defs']['FirstWorkflow']['properties']['actions']['items'] = action_schema
         contract = (
@@ -156,7 +180,7 @@ class ChatAgentAdapter:
             '3) Mixed workflow with an independent everyday item (e.g. date/weekday or live weather + local lookup): {"type":"workflow","tasks":[{"id":"daily","kind":"direct","source_quote":"...","goal":"...","depends_on":[]},{"id":"t1","kind":"literature","source_quote":"...","goal":"...","depends_on":[]}],"actions":[{"task_id":"t1","name":"read_table","arguments":{"document_id":"...","table_number":"1","reason":"..."}}]}\n'
             '4) Explicit ask-first threshold/condition (e.g. "门槛先问我"): {"type":"workflow","tasks":[{"id":"ask_threshold","kind":"clarify","source_quote":"...","goal":"...","clarification":"请先确认阈值是多少？","depends_on":[]},{"id":"sql_count","kind":"sql","source_quote":"...","goal":"...","depends_on":[{"task_id":"ask_threshold","outputs":["threshold"]}]}],"actions":[]}'
         )
-        system = dict(messages[0], content=messages[0]['content'] + contract)
+        system = dict(messages[0], content=insert_before_runtime_clock(messages[0]['content'], contract))
         return [system, *messages[1:]]
 
     def decide_initial(self, messages, schemas, timeout, max_tokens, *, json_mode=True):

@@ -1103,3 +1103,84 @@ def test_multi_source_synthesis_task_and_sql_field_summary_dependency_are_reject
     assert state2["status"] == "completed", state2
     assert state2["first_decision_recovery"]["status"] == "repaired"
     assert "multiple upstream research tasks" in prompts2[1]["messages"][-1]["content"]
+
+
+def test_invalid_json_initial_decision_forwards_syntax_detail_and_repairs():
+    # Replay a607f419 FSHO-L13: missing closing '}' on actions[0].arguments before ',{"task_id":...}'.
+    q1 = "查论文A的循环单元"
+    q2 = "查论文B的淀粉添加量"
+    question = f"{q1}；{q2}"
+    broken_json = (
+        '{"type":"workflow","tasks":['
+        f'{{"id":"t1","kind":"literature","source_quote":"{q1}","goal":"查循环单元","depends_on":[]}},'
+        f'{{"id":"t2","kind":"literature","source_quote":"{q2}","goal":"查淀粉添加量","depends_on":[]}}'
+        '],"actions":['
+        f'{{"task_id":"t1","name":"read_table","arguments":{{"document_id":"{PAPER}","table_number":"1","reason":"查表1"}},'
+        f'{{"task_id":"t2","name":"read_table","arguments":{{"document_id":"{PAPER}","table_number":"2","reason":"查表2"}}'
+        '}]}'
+    )
+    fixed = decision(
+        task("t1", "literature", q1),
+        task("t2", "literature", q2),
+        actions=[propose("t1", table()), propose("t2", table())],
+    )
+    state, prompts, executed = run(
+        question,
+        broken_json,
+        fixed,
+        finish("已核对两篇论文的实验记录字段 [1]。"),
+    )
+    assert state["status"] == "completed", state
+    assert len(executed) == 2
+    assert state["first_decision_recovery"]["initial_error"] == "invalid_json"
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert "<<<HERE>>>" in state["first_decision_recovery"]["initial_detail"]
+    repair_payload = json.loads(prompts[1]["messages"][-1]["content"])
+    assert repair_payload["problem"] == "invalid_json"
+    assert "line 1, column" in repair_payload["syntax_detail"]
+    assert "<<<HERE>>>" in repair_payload["syntax_detail"]
+
+
+def test_runtime_clock_stays_trailing_and_prompt_strips_legacy_registration_and_verified_identity_source():
+    from literature_rag.application.agent_setup import RUNTIME_CLOCK_MARKER
+
+    directory_entries = [
+        dict(
+            document_id=PAPER, title="Morais 2022", authors=["F. Morais"], year=2022,
+            label="Morais与Curto（2022）", identity_status="verified_pdf_metadata",
+            identity_source={"source": "PDF title/citation page", "page": 1, "method": "manually_verified"},
+        ),
+        dict(
+            document_id="doc_unverified", title="Unknown", authors=[], year=None,
+            label="Unknown", identity_status="unverified",
+            identity_source={"source": "filename_only"},
+        ),
+    ]
+    quote = "查Morais与Curto（2022）表1宽度单位"
+    state, prompts, _ = run(
+        quote,
+        decision(task("paper", "literature", quote), actions=[propose("paper", table())]),
+        finish("宽度单位为 μm [1]。"),
+        paper_directory=directory_entries,
+    )
+    assert state["status"] == "completed", state
+    sys_turn1 = prompts[0]["messages"][0]["content"]
+    sys_turn2 = prompts[1]["messages"][0]["content"]
+    # Runtime clock sits at the very end of both Turn 1 and Turn 2 system prompts for KV prefix caching.
+    head1, sep1, tail1 = sys_turn1.rpartition(RUNTIME_CLOCK_MARKER)
+    head2, sep2, tail2 = sys_turn2.rpartition(RUNTIME_CLOCK_MARKER)
+    assert sep1 and "\n" not in tail1 and state["runtime_clock"]["iso"] in tail1
+    assert sep2 and "\n" not in tail2 and state["runtime_clock"]["iso"] in tail2
+    # Turn 1 and Turn 2 share the complete static base prefix up to the turn-specific suffix.
+    marker = "First decision JSON protocol"
+    assert marker in head1 and marker not in head2
+    shared_end = head2.index("\nThe workflow is registered.")
+    assert head1[:shared_end] == head2[:shared_end]
+    # Dead legacy registration instructions and verified identity_source boilerplate are omitted from prompts,
+    # while state['paper_directory'] preserves full metadata and unverified entries retain their identity_source.
+    for obsolete in ("target_requirements", "coverage_updates", "correction_id", "PDF title/citation page"):
+        assert obsolete not in sys_turn1
+        assert obsolete not in sys_turn2
+    assert "filename_only" in sys_turn1
+    assert state["paper_directory"][0]["identity_source"]["method"] == "manually_verified"
+    assert '"title":"Source Quote"' not in sys_turn1
