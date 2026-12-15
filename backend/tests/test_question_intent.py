@@ -1184,3 +1184,82 @@ def test_runtime_clock_stays_trailing_and_prompt_strips_legacy_registration_and_
     assert "filename_only" in sys_turn1
     assert state["paper_directory"][0]["identity_source"]["method"] == "manually_verified"
     assert '"title":"Source Quote"' not in sys_turn1
+
+
+def test_publish_task_output_ignores_redundant_cross_mode_fields_when_valid_and_explains_when_invalid():
+    # Replay a607f419/13e7e3d8 FSHO-M02 (SQL cell + redundant quote) and FSHO-M07 (literature quote + redundant column/row_index).
+    sql_q, paper_q = "查本地耐破指数最高样本", "查论文表7中Softwood最低指标"
+    table_text = "Table 7. Predicted by observed R^2. Softwood Tear index 0.695."
+
+    def execute(req):
+        if req["tool"] == "describe_experiment_data":
+            return dict(status="completed", result=dict(views={VIEW: {}}))
+        if req["tool"] == "query_experiment_data":
+            return dict(status="completed", result=dict(
+                ref="[1]", columns=["canonical_code", "burst_index"],
+                rows=[["BLEND_SW090_HW010", 7.11], ["BLEND_SW080_HW020", 5.97]],
+            ))
+        return dict(status="completed", result=dict(table=dict(ref="[2]", text=table_text)))
+
+    # 1) SQL publish: invalid column + quote gives explicit "Omit quote" error; valid column/row_index + redundant quote
+    # succeeds using the exact DB cell value (7.11, not quote "999.99") and reports ignored_fields.
+    state, _, executed = run(
+        f"{sql_q}；{paper_q}",
+        decision(
+            task("sql_top", "sql", sql_q),
+            task("lit_follow", "literature", paper_q, parent="sql_top", keys=["burst_index"]),
+            actions=[propose("sql_top", directory())],
+        ),
+        [action("query_experiment_data", task_id="sql_top", reason="查耐破最高行", sql=SQL)],
+        [action(PUBLISH_TOOL, task_id="sql_top", output="burst_index", ref="[1]",
+                column="missing_col", row_index=0, quote="7.1100")],
+        [action(PUBLISH_TOOL, task_id="sql_top", output="burst_index", ref="[1]",
+                column="burst_index", row_index=0, quote="999.99")],
+        [action("read_table", task_id="lit_follow", document_id=PAPER, table_number="7", reason="读表7")],
+        finish("最高耐破为 7.11 [1]，论文表7已核对 [2]。"),
+        executor=execute,
+    )
+    assert state["status"] == "completed", state
+    assert [req["tool"] for req in executed] == ["describe_experiment_data", "query_experiment_data", "read_table"]
+    bad_sql_pub = next(tc for tc in state["tool_calls"] if tc["result"].get("error_code") == "invalid_output_cell")
+    assert "Omit quote for SQL outputs" in bad_sql_pub["result"]["notice"]
+    ok_sql_pub = next(
+        tc for tc in state["tool_calls"]
+        if tc["request"].get("tool") == PUBLISH_TOOL and tc["status"] == "completed"
+    )
+    assert ok_sql_pub["result"]["result"]["value"] == 7.11
+    assert ok_sql_pub["result"]["result"]["ignored_fields"] == ["quote"]
+    assert state["question_intent"]["tasks"][0]["outputs"]["burst_index"] == {
+        "ref": "[1]", "column": "burst_index", "row_index": 0, "value": 7.11,
+    }
+
+    # 2) Literature publish: non-matching quote + column/row_index gives explicit "Omit column and row_index" error;
+    # exact verbatim quote + redundant column/row_index succeeds cleanly without leaking column/row_index.
+    state2, _, executed2 = run(
+        f"{paper_q}；{sql_q}",
+        decision(
+            task("lit_t7", "literature", paper_q),
+            task("sql_follow", "sql", sql_q, parent="lit_t7", keys=["lowest_metric"]),
+            actions=[propose("lit_t7", action("read_table", document_id=PAPER, table_number="7", reason="读表7"))],
+        ),
+        [action(PUBLISH_TOOL, task_id="lit_t7", output="lowest_metric", ref="[2]",
+                quote="paraphrased not in table", column="Tear index", row_index=2)],
+        [action(PUBLISH_TOOL, task_id="lit_t7", output="lowest_metric", ref="[2]",
+                quote="Softwood Tear index 0.695", column="Tear index", row_index=2)],
+        [action("describe_experiment_data", task_id="sql_follow", reason="查目录", views=[VIEW])],
+        [action("query_experiment_data", task_id="sql_follow", reason="查本地", sql=SQL)],
+        finish("表7最低为 Tear index 0.695 [2]，本地已查 [1]。"),
+        executor=execute,
+    )
+    assert state2["status"] == "completed", state2
+    assert [req["tool"] for req in executed2] == ["read_table", "describe_experiment_data", "query_experiment_data"]
+    bad_lit_pub = next(tc for tc in state2["tool_calls"] if tc["result"].get("error_code") == "invalid_output_quote")
+    assert "Omit column and row_index for literature outputs" in bad_lit_pub["result"]["notice"]
+    ok_lit_pub = next(
+        tc for tc in state2["tool_calls"]
+        if tc["request"].get("tool") == PUBLISH_TOOL and tc["status"] == "completed"
+    )
+    assert ok_lit_pub["result"]["result"]["ignored_fields"] == ["column", "row_index"]
+    assert state2["question_intent"]["tasks"][0]["outputs"]["lowest_metric"] == {
+        "ref": "[2]", "value": "Softwood Tear index 0.695",
+    }

@@ -85,11 +85,18 @@ class PublishOutput(StrictModel):
     task_id: TaskID
     output: TaskID
     ref: str = Field(pattern=r"^\[[1-9][0-9]*\]$")
-    quote: str | None = Field(default=None, min_length=1, max_length=2400,
-                              description="An exact excerpt from the source text, or a concise visual observation for a viewed figure.")
-    column: str | None = Field(default=None, min_length=1, max_length=200,
-                               description="The exact returned column name, for SQL output.")
-    row_index: int | None = Field(default=None, ge=0, description="Zero-based result row, for SQL output.")
+    quote: str | None = Field(
+        default=None, min_length=1, max_length=2400,
+        description="Literature/view_image ONLY (omit for SQL): exact verbatim excerpt from the cited paper ref, or concise visual observation for a viewed figure.",
+    )
+    column: str | None = Field(
+        default=None, min_length=1, max_length=200,
+        description="SQL ONLY (omit for literature/view_image): exact returned column name from the cited SQL result.",
+    )
+    row_index: int | None = Field(
+        default=None, ge=0,
+        description="SQL ONLY (omit for literature/view_image): zero-based result row index from the cited SQL result.",
+    )
 
 
 FIRST_DECISION = TypeAdapter(Annotated[DirectAnswer | FirstWorkflow, Field(discriminator="type")])
@@ -385,8 +392,13 @@ class WorkflowSchedule:
                                 self.outputs[task_id][key] = dict(ref=record["ref"], value=value, column=key, row_index=0)
 
     def publish(self, raw, earlier_sources):
+        cleaned = (
+            {k: (None if k in ("quote", "column") and isinstance(v, str) and not v.strip() else v)
+             for k, v in raw.items()}
+            if isinstance(raw, dict) else raw
+        )
         try:
-            proof = PublishOutput.model_validate(raw)
+            proof = PublishOutput.model_validate(cleaned)
         except ValidationError as error:
             return failure("invalid_output_selector", validation_message(error))
         if proof.output not in self.required.get(proof.task_id, ()):
@@ -398,39 +410,68 @@ class WorkflowSchedule:
             return failure("output_source_unavailable", "Use evidence already delivered for this exact task in an earlier turn.")
         tool, data = source
         extra = {}
+        ignored_fields = []
+        ignored_notice = None
         if tool == "query_experiment_data":
             cols, rows = data.get("columns", []), data.get("rows", [])
-            if (proof.quote is not None or cols.count(proof.column) != 1 or proof.row_index is None
+            if (cols.count(proof.column) != 1 or proof.row_index is None
                     or proof.row_index >= len(rows) or data.get("truncated")):
-                return failure("invalid_output_cell", "Select an exact column and row_index from a complete SQL result.")
+                msg = "Select an exact column and row_index from a complete SQL result."
+                if proof.quote is not None:
+                    msg += " Omit quote for SQL outputs; supply only column and row_index."
+                return failure("invalid_output_cell", msg)
             value = rows[proof.row_index][cols.index(proof.column)]
+            saved = dict(ref=proof.ref, column=proof.column, row_index=proof.row_index)
+            if proof.quote is not None:
+                ignored_fields = ["quote"]
+                ignored_notice = "SQL outputs use column and row_index only; redundant quote was ignored."
         elif tool == "view_image":
             value = proof.quote
-            if not value or proof.column is not None or proof.row_index is not None or data.get("ref") != proof.ref:
-                return failure("invalid_output_quote", "Provide a concise visual observation from the viewed figure.")
+            if not value or data.get("ref") != proof.ref:
+                msg = "Provide a concise visual observation in quote from the viewed figure."
+                if proof.column is not None or proof.row_index is not None:
+                    msg += " Omit column and row_index for image outputs; supply only quote."
+                return failure("invalid_output_quote", msg)
             extra = {"source_kind": "visual_interpretation"}
             asset = data.get("asset") or {}
             if asset.get("id"):
                 extra["asset_id"] = asset["id"]
             if asset.get("label"):
                 extra["label"] = asset["label"]
+            saved = dict(ref=proof.ref)
+            if proof.column is not None:
+                ignored_fields.append("column")
+            if proof.row_index is not None:
+                ignored_fields.append("row_index")
+            if ignored_fields:
+                ignored_notice = "Image outputs use quote only; redundant column/row_index were ignored."
         else:
             entries = {"search_literature": data.get("evidence", []), "read_section": data.get("sources", []),
                        "read_table": [data.get("table", {})]}.get(tool, [])
             value = proof.quote
-            if (not value or proof.column is not None or proof.row_index is not None or not any(
+            if not value or not any(
                 entry.get("ref") == proof.ref and _quote_matches_source(value, entry.get("text", ""))
                 for entry in entries
-            )):
-                return failure(
-                    "invalid_output_quote",
-                    "Copy a short verbatim prose excerpt from the specified paper reference (do not paraphrase or rewrite formulas).",
-                )
+            ):
+                msg = "Copy a short verbatim prose excerpt in quote from the specified paper reference (do not paraphrase or rewrite formulas)."
+                if proof.column is not None or proof.row_index is not None:
+                    msg += " Omit column and row_index for literature outputs; supply only quote."
+                return failure("invalid_output_quote", msg)
+            saved = dict(ref=proof.ref)
+            if proof.column is not None:
+                ignored_fields.append("column")
+            if proof.row_index is not None:
+                ignored_fields.append("row_index")
+            if ignored_fields:
+                ignored_notice = "Literature outputs use quote only; redundant column/row_index were ignored."
         if not usable(value):
             return failure("empty_output", "The selected value is empty or NULL. Obtain usable evidence before publishing this output.")
-        saved = proof.model_dump(exclude={"task_id", "output", "quote"}, exclude_none=True)
         self.outputs[proof.task_id][proof.output] = dict(saved, value=value, **extra)
-        return dict(status="completed", result=dict(task_id=proof.task_id, output=proof.output, **self.outputs[proof.task_id][proof.output]))
+        result_payload = dict(task_id=proof.task_id, output=proof.output, **self.outputs[proof.task_id][proof.output])
+        if ignored_fields:
+            result_payload["ignored_fields"] = ignored_fields
+            result_payload["notice"] = ignored_notice
+        return dict(status="completed", result=result_payload)
 
 
 _QUOTE_SPACE_RE = re.compile(r"\s+")

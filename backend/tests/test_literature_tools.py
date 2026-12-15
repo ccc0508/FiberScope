@@ -659,3 +659,50 @@ def test_decode_workflow_action_allows_matching_nested_task_id_and_rejects_misma
         'arguments': {'task_id': 'other_task', 'output': 'wrv', 'ref': '[3]', 'quote': 'Dh is a variable'},
     })
     assert mismatched.get('arguments_error') and 'Use task_id and name' in mismatched['arguments_error']
+
+
+def test_workflow_tool_output_handles_flat_actions_identical_dups_singular_action_and_json_syntax_hints():
+    from literature_rag.application.followup_tool_output import workflow_tool_output
+
+    # Replay 13e7e3d8 FSHO-M03: flat actions without "arguments" wrapper + identical duplicate task_id key.
+    fsho_m03 = (
+        '{"actions":['
+        '{"task_id":"lit_metrics","name":"publish_task_output","output":"revolutions_at_csf500",'
+        '"ref":"[1]","quote":"R1000 25.6 500","column":null,"row_index":null},'
+        '{"task_id":"lit_metrics","name":"search_literature","reason":"确认转数定义",'
+        '"query":"PFI refining revolutions","document_id":"doc_1","task_id":"lit_metrics"}'
+        ']}'
+    )
+    actions, issue = workflow_tool_output(fsho_m03, native=False)
+    assert issue is None and len(actions) == 2
+    assert actions[0] == {
+        'name': 'publish_task_output',
+        'arguments': {
+            'output': 'revolutions_at_csf500', 'ref': '[1]', 'quote': 'R1000 25.6 500',
+            'column': None, 'row_index': None, 'task_id': 'lit_metrics',
+        },
+    }
+    assert actions[1] == {
+        'name': 'search_literature',
+        'arguments': {
+            'reason': '确认转数定义', 'query': 'PFI refining revolutions',
+            'document_id': 'doc_1', 'task_id': 'lit_metrics',
+        },
+    }
+
+    # Conflicting duplicate keys must still be rejected.
+    conflicting = '{"actions":[{"task_id":"a","name":"search_literature","arguments":{"query":"x","reason":"r"},"task_id":"b"}]}'
+    _, conflict_issue = workflow_tool_output(conflicting, native=False)
+    assert conflict_issue is not None
+
+    # Replay 13e7e3d8 FSHO-M02 mc[4]: singular "action" key holding an action list (or dict).
+    singular_list = json.dumps({
+        'action': [{'task_id': 'sql_blend', 'name': 'query_experiment_data', 'arguments': {'reason': 'r', 'sql': 'SELECT 1'}}],
+    })
+    s_actions, s_issue = workflow_tool_output(singular_list, native=False)
+    assert s_issue is None and len(s_actions) == 1 and s_actions[0]['name'] == 'query_experiment_data'
+
+    # Replay 13e7e3d8 FSHO-M02 mc[2]: missing '}' gives pinpoint <<<HERE>>> syntax location.
+    broken = '{"actions":[{"task_id":"s","name":"publish_task_output","arguments":{"output":"x","ref":"[1]"},{"task_id":"s","name":"publish_task_output","arguments":{"output":"y","ref":"[1]"}}]}'
+    _, syntax_issue = workflow_tool_output(broken, native=False)
+    assert syntax_issue and 'line 1, column' in syntax_issue and '<<<HERE>>>' in syntax_issue

@@ -18,6 +18,12 @@ def decode_workflow_action(item, *, allow_nested_binding=False):
         arguments = arguments.copy()
         task_id = arguments.pop("task_id", None)
         item = dict(fields, task_id=task_id, arguments=arguments)
+    elif (allow_nested_binding and "arguments" not in fields
+          and isinstance(name, str) and isinstance(task_id, str)
+          and (fields.keys() - {"task_id", "name", "tool"})):
+        if "tool" not in fields or fields["tool"] == name:
+            flat_args = {k: v for k, v in fields.items() if k not in ("task_id", "name", "tool")}
+            item = dict(task_id=task_id, name=name, arguments=flat_args)
 
     def rejected(problem):
         return dict(name=name if isinstance(name, str) and name != PLAN_TOOL else "invalid_workflow_action",
@@ -37,9 +43,11 @@ def decode_workflow_action(item, *, allow_nested_binding=False):
 
 
 def _unique_keys(items):
-    result = dict(items)
-    if len(result) != len(items):
-        raise ValueError("JSON fields must be unique.")
+    result = {}
+    for key, value in items:
+        if key in result and (type(value) is not type(result[key]) or value != result[key]):
+            raise ValueError("Conflicting JSON fields must be unique.")
+        result[key] = value
     return result
 
 
@@ -71,10 +79,27 @@ LOCKED_PLAN_MESSAGE = (
 
 def _is_single_action_payload(payload):
     keys = payload.keys()
+    if ((keys == {"task_id", "name", "arguments"} or keys == {"name", "arguments"})
+            and isinstance(payload.get("name"), str)
+            and isinstance(payload.get("arguments"), dict)):
+        return True
     return (
-        (keys == {"task_id", "name", "arguments"} or keys == {"name", "arguments"})
-        and isinstance(payload.get("name"), str)
-        and isinstance(payload.get("arguments"), dict)
+        "arguments" not in payload and "actions" not in payload and "action" not in payload
+        and "answer" not in payload and "tasks" not in payload and "plan" not in payload
+        and isinstance(payload.get("task_id"), str) and isinstance(payload.get("name"), str)
+        and bool(keys - {"task_id", "name", "tool"})
+    )
+
+
+def _json_syntax_hint(body, error):
+    start = max(0, error.pos - 40)
+    end = min(len(body), error.pos + 40)
+    caret = error.pos - start
+    excerpt = body[start:end]
+    return (
+        f"Invalid JSON ({error.msg} at line {error.lineno}, column {error.colno}; "
+        f"near: {excerpt[:caret]}<<<HERE>>>{excerpt[caret:]}). "
+        "Use native Function Calling or one JSON object with top-level actions, or submit answer and coverage."
     )
 
 
@@ -83,7 +108,7 @@ def workflow_tool_output(text, *, native=False):
     body = _strip_json_fence(raw)
     try:
         payload = _loads_with_newline_recovery(body)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as error:
         if native:
             return [], None
         from .unified_research import extract_research_submission
@@ -93,7 +118,7 @@ def workflow_tool_output(text, *, native=False):
                 and "actions" not in recovered
                 and isinstance(recovered.get("answer"), str) and recovered["answer"].strip()):
             return [], None
-        return [], "Use native Function Calling or one JSON object with top-level actions, or submit answer and coverage."
+        return [], _json_syntax_hint(body, error)
     except (ValueError, TypeError, RecursionError):
         return [], "Use native Function Calling or one JSON object with top-level actions, or submit answer and coverage."
     if not isinstance(payload, dict):
@@ -103,9 +128,14 @@ def workflow_tool_output(text, *, native=False):
     has_nonempty_tasks = "tasks" in payload and not (isinstance(payload["tasks"], list) and not payload["tasks"])
     if payload.get("plan") is not None or has_nonempty_tasks:
         return [], LOCKED_PLAN_MESSAGE
-    if "tasks" in payload and "actions" not in payload:
+    has_actions = "actions" in payload
+    has_singular_action = (
+        not has_actions and "action" in payload
+        and isinstance(payload["action"], (list, dict))
+    )
+    if "tasks" in payload and not (has_actions or has_singular_action):
         return [], LOCKED_PLAN_MESSAGE
-    if "actions" not in payload:
+    if not (has_actions or has_singular_action):
         if _is_single_action_payload(payload):
             if native:
                 return [], "Submit either tool requests or an answer, using one tool-call channel."
@@ -122,8 +152,12 @@ def workflow_tool_output(text, *, native=False):
         return [], "Use native Function Calling, top-level actions, or answer for a final submission."
     if native or payload.get("answer"):
         return [], "Submit either tool requests or an answer, using one tool-call channel."
-    actions = payload["actions"]
-    if (payload.keys() - {"plan", "actions", "answer", "type", "tasks"}
+    actions = (
+        payload["actions"] if has_actions
+        else ([payload["action"]] if isinstance(payload["action"], dict) else payload["action"])
+    )
+    allowed_keys = {"plan", "actions", "answer", "type", "tasks"} | ({"action"} if has_singular_action else set())
+    if (payload.keys() - allowed_keys
             or payload.get("type", "workflow") not in FOLLOWUP_ACTION_TYPES
             or not isinstance(actions, list)
             or not 1 <= len(actions) <= 16 or payload.get("answer", "") != ""):
