@@ -475,19 +475,29 @@ class WorkflowSchedule:
 
 
 _QUOTE_SPACE_RE = re.compile(r"\s+")
+_QUOTE_INLINE_TAG_RE = re.compile(r"</?(?:sup|sub)\b[^>]*>", re.I)
+_QUOTE_BLOCK_TAG_RE = re.compile(r"</?(?:table|thead|tbody|tfoot|tr|td|th|br|p)\b[^>]*>", re.I)
+_QUOTE_SCRIPT_BRACE_RE = re.compile(r"\s*([\^_])\s*\{\s*([^{}]+?)\s*\}")
+_QUOTE_SCRIPT_SPACE_RE = re.compile(r"\s*([\^_])\s*")
 _QUOTE_TRANSLATE = str.maketrans({
     "“": '"', "”": '"', "‘": "'", "’": "'",
     "–": "-", "—": "-", "−": "-",
     "（": "(", "）": ")", "，": ",", "：": ":", "；": ";",
+    "⁰": "^0", "¹": "^1", "²": "^2", "³": "^3",
 })
 
 
 def _normalize_quote_text(text):
     cleaned = text.translate(_QUOTE_TRANSLATE)
+    cleaned = _QUOTE_INLINE_TAG_RE.sub("", cleaned)
+    cleaned = _QUOTE_BLOCK_TAG_RE.sub(" ", cleaned).replace("|", " ")
     cleaned = cleaned.replace(r"\(", "(").replace(r"\)", ")").replace(r"\[", "(").replace(r"\]", ")")
     cleaned = re.sub(r"\$\$?", " ", cleaned)
+    cleaned = _QUOTE_SCRIPT_BRACE_RE.sub(r"\1\2", cleaned)
+    cleaned = _QUOTE_SCRIPT_SPACE_RE.sub(r"\1", cleaned)
     cleaned = _QUOTE_SPACE_RE.sub(" ", cleaned).strip()
     cleaned = re.sub(r"\s*([()])\s*", r"\1", cleaned)
+    cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
     while "((" in cleaned and "))" in cleaned:
         cleaned = cleaned.replace("((", "(").replace("))", ")")
     return cleaned

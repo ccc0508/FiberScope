@@ -1263,3 +1263,25 @@ def test_publish_task_output_ignores_redundant_cross_mode_fields_when_valid_and_
     assert state2["question_intent"]["tasks"][0]["outputs"]["lowest_metric"] == {
         "ref": "[2]", "value": "Softwood Tear index 0.695",
     }
+
+
+def test_quote_matching_supports_html_table_rows_latex_braces_and_inline_tags_without_accepting_edits():
+    from literature_rag.application.question_intent import _quote_matches_source
+
+    html_table = (
+        "Table 7. Predicted by observed $R ^ { 2 } .$\n\n"
+        "<table><tr><td>Tensile index</td><td>Tear index</td><td>Burst index</td></tr>"
+        "<tr><td>Softwood</td><td>0.987</td><td>0.695</td><td>0.995</td></tr></table>\n"
+        "Paper strength is developed through pulp re<sup>fi</sup>ning."
+    )
+    # Replay 11e93db3 FSHO-M07 tc[5], tc[6] and 13e7e3d8 FSHO-M07 tc[10].
+    assert _quote_matches_source("Softwood | 0.987 | 0.695 | 0.995", html_table)
+    assert _quote_matches_source("| Softwood | 0.987 | 0.695 | 0.995 |", html_table)
+    assert _quote_matches_source("Table 7. Predicted by observed R^2 .", html_table)
+    assert _quote_matches_source("Table 7. Predicted by observed R².", html_table)
+    assert _quote_matches_source("Paper strength is developed through pulp refining.", html_table)
+
+    # Fabricated values, swapped columns, or model commentary must still be rejected.
+    assert not _quote_matches_source("Softwood | 0.987 | 0.500 | 0.995", html_table)
+    assert not _quote_matches_source("Softwood | 0.695 | 0.987 | 0.995", html_table)
+    assert not _quote_matches_source("lowest R² for Softwood row is Tear index = 0.695", html_table)
