@@ -13,6 +13,7 @@
 .rag-data/
 .ci/
 fiberscope-holdout*/
+fiberscope-holdout*.planning-v1.json
 *.sqlite3*
 *.lock
 .venv/

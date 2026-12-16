@@ -38,9 +38,12 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def planning_reference(spec, candidate):
+def planning_reference(spec, candidate=None):
     reference = spec.get("reference", {})
-    if ("intent_requirements" not in reference and "holdout" not in spec and candidate
+    if "holdout" in spec:
+        # Keep the planning annotations separate from the reference sent to the judge.
+        return spec["holdout"].get("planning", reference)
+    if ("intent_requirements" not in reference and candidate
             and candidate["question"] == spec.get("question") and candidate["group"] == spec.get("group")):
         return dict(reference, intent_requirements=candidate["reference"]["intent_requirements"])
     return reference
@@ -730,7 +733,7 @@ class EvaluationQueue:
                 duration = (model_calls[0].get("duration_ms") if model_calls else None) if first_round else result["end_to_end_ms"]
                 tokens, incomplete = deepseek_usage(result)
                 self.update(row, answer=encode(result), duration_ms=duration,
-                            telemetry=encode(observations(result, spec.get("reference", {}))),
+                            telemetry=encode(observations(result, planning_reference(spec))),
                             deepseek_tokens=tokens, deepseek_usage_incomplete=incomplete,
                             status=("planned" if first_round else "scoring") if complete else "answer_failed",
                             error=None if complete else (result.get("stop_reason") or "Agent 未完成"))

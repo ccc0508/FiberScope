@@ -80,6 +80,51 @@ def cases():
     yield from intent_cases()
 
 
+def _holdout_planning(root, seal, questions):
+    """Read optional private planning labels without changing the frozen answer rubric."""
+    path = root.with_name(root.name + ".planning-v1.json")
+    if not path.is_file():
+        return {}
+    pack = read_json(path)
+    if not isinstance(pack, dict) or pack.get("version") != 1 or pack.get("holdout_fingerprint") != seal:
+        raise ValueError("Holdout planning labels do not match this edition.")
+    labels = pack.get("cases")
+    if not isinstance(labels, dict) or labels.keys() != {q["id"] for q in questions}:
+        raise ValueError("Holdout planning labels must cover exactly the frozen cases.")
+    for question in questions:
+        entry = labels[question["id"]]
+        if not isinstance(entry, dict) or set(entry) != {"intent_requirements", "workflow_checks"}:
+            raise ValueError("Invalid holdout planning entry.")
+        needs = entry["intent_requirements"]
+        if not isinstance(needs, list) or not needs:
+            raise ValueError("Missing holdout requirements.")
+        tasks = {}
+        for need in needs:
+            if not isinstance(need, dict):
+                raise ValueError("Invalid holdout requirement.")
+            task, kind, anchors = need.get("task"), need.get("kind"), need.get("anchors")
+            if (not isinstance(task, str) or not task.strip() or kind not in ("literature", "sql", "direct", "clarify")
+                    or tasks.get(task, kind) != kind or not isinstance(anchors, list) or not anchors
+                    or not all(isinstance(a, str) and a.strip() and a in question["question"] for a in anchors)):
+                raise ValueError("Invalid holdout task, kind or question anchor.")
+            tasks[task] = kind
+        rule = entry["workflow_checks"]
+        mode = rule.get("type") if isinstance(rule, dict) else None
+        kinds = set(tasks.values())
+        if mode == "dependency":
+            valid = (rule.get("upstream"), rule.get("downstream")) in (
+                ("sql", "literature"), ("literature", "sql")) and kinds == {"sql", "literature"}
+        elif mode == "independent":
+            roles = rule.get("roles")
+            valid = (kinds <= {"sql", "literature"} and isinstance(roles, list)
+                     and all(isinstance(role, str) for role in roles) and sorted(roles) == sorted(kinds))
+        else:
+            valid = mode in ("direct", "clarify") and kinds == {mode}
+        if not valid:
+            raise ValueError("Inconsistent holdout workflow.")
+    return labels
+
+
 def holdout_cases(root):
     manifest = read_json(root / "manifest.json")
 
@@ -100,12 +145,15 @@ def holdout_cases(root):
     if (len(questions) != 40 or len(gold) != 40 or {row["id"] for row in questions} != gold.keys()
             or Counter(row["group"] for row in gold.values()) != expected or rubric["version"] != manifest["version"]):
         raise ValueError("Invalid Holdout case catalog.")
+    seal = fingerprint(manifest)
+    planning = _holdout_planning(root, seal, questions)
     for row in questions:
         reference = gold[row["id"]]
         group = reference["group"]
         yield dict(id=row["id"], group=group, category=reference["topic"], question=row["question"],
                    prompt=row["question"], reference=reference, holdout=dict(
-                       version=manifest["version"], fingerprint=fingerprint(manifest),
+                       version=manifest["version"], fingerprint=seal,
+                       **({"planning": planning[row["id"]]} if planning else {}),
                        rubric=dict(**rubric["scales"][group], rules=rubric["rules"]),
                        sources={key: sources[key] for key in
                                 dict.fromkeys(item["document_id"] for item in reference["literature_evidence"])},

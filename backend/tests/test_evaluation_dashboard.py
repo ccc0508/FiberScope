@@ -13,8 +13,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.evaluation import EvaluationQueue, router
-from app.evaluation_catalog import cases, holdout_cases
+from app.evaluation import EvaluationQueue, planning_reference, router
+from app.evaluation_catalog import _holdout_planning, cases, holdout_cases
+from app.evaluation_telemetry import observations
 from app.literature import LiteratureSettings
 
 
@@ -179,6 +180,42 @@ def test_holdout_catalog_runs_and_history_are_isolated(monkeypatch, tmp_path):
         rescore = client.post(api + f"/runs/{run}/rescore", json={"ids": ["FSHO-N01"]}).json()["id"]
         assert wait_for(client, rescore)["suite"] == "holdout"
         assert seen.count("A sealed prompt.") == 1
+
+
+def test_private_planning_labels_are_scoped_to_sealed_cases(tmp_path):
+    root = tmp_path / "sealed"
+    question = {"id": "Q", "question": "查本地宽度，再据此检索文献"}
+    assert _holdout_planning(root, "seal", [question]) == {}
+    labels = dict(intent_requirements=[
+        dict(task="local", kind="sql", anchors=["本地宽度"]),
+        dict(task="paper", kind="literature", anchors=["检索文献"]),
+    ], workflow_checks=dict(type="dependency", upstream="sql", downstream="literature"))
+    pack = dict(version=1, holdout_fingerprint="seal", cases={"Q": labels})
+    path = tmp_path / "sealed.planning-v1.json"
+    path.write_text(dumps(pack), encoding="utf8")
+    loaded = _holdout_planning(root, "seal", [question])
+    case = dict(**question, reference={"checks": []}, holdout={"planning": loaded["Q"]})
+    result = dict(model_calls=[dict(stage="decide", calls=[dict(
+        name="declare_question_tasks", arguments=dict(tasks=[dict(kind="sql", source_quote="查本地宽度")])
+    )])], tool_calls=[dict(request=dict(tool="search_literature"), executor_dispatched=False,
+                           dispatch_context=dict(model_call=1))])
+    measured = observations(result, planning_reference(case))
+    assert measured["first_plan"]["covered_intents"] == 1
+    assert measured["first_plan"]["expected_tasks"] == 2
+    assert measured["dispatch"]["dependency_blocked"] == 1
+    assert case["reference"] == {"checks": []}
+    historical = dict(case, holdout={})
+    assert planning_reference(historical, case) == historical["reference"]
+    with pytest.raises(ValueError, match="edition"):
+        _holdout_planning(root, "other", [question])
+    with pytest.raises(ValueError, match="exactly"):
+        _holdout_planning(root, "seal", [question, dict(question, id="Q2")])
+    with pytest.raises(ValueError, match="anchor"):
+        _holdout_planning(root, "seal", [dict(question, question="查本地宽度")])
+    labels["workflow_checks"]["downstream"] = "sql"
+    path.write_text(dumps(pack), encoding="utf8")
+    with pytest.raises(ValueError, match="workflow"):
+        _holdout_planning(root, "seal", [question])
 
 
 def test_holdout_requires_matching_seal(tmp_path):
