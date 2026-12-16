@@ -1304,7 +1304,7 @@ def test_publish_task_output_ignores_redundant_cross_mode_fields_when_valid_and_
 
 
 def test_quote_matching_supports_html_table_rows_latex_braces_and_inline_tags_without_accepting_edits():
-    from literature_rag.application.question_intent import _quote_matches_source
+    from literature_rag.application.publication_quotes import entry_quote_problem, quote_problem
 
     html_table = (
         "Table 7. Predicted by observed $R ^ { 2 } .$\n\n"
@@ -1312,14 +1312,23 @@ def test_quote_matching_supports_html_table_rows_latex_braces_and_inline_tags_wi
         "<tr><td>Softwood</td><td>0.987</td><td>0.695</td><td>0.995</td></tr></table>\n"
         "Paper strength is developed through pulp re<sup>fi</sup>ning."
     )
-    # Replay 11e93db3 FSHO-M07 tc[5], tc[6] and 13e7e3d8 FSHO-M07 tc[10].
-    assert _quote_matches_source("Softwood | 0.987 | 0.695 | 0.995", html_table)
-    assert _quote_matches_source("| Softwood | 0.987 | 0.695 | 0.995 |", html_table)
-    assert _quote_matches_source("Table 7. Predicted by observed R^2 .", html_table)
-    assert _quote_matches_source("Table 7. Predicted by observed R².", html_table)
-    assert _quote_matches_source("Paper strength is developed through pulp refining.", html_table)
+    # Table mode allows verbatim table rows (with pipes/LaTeX/footnotes) and rejects title-only/fabricated quotes.
+    assert quote_problem("Softwood | 0.987 | 0.695 | 0.995", html_table, read_table=True) is None
+    assert quote_problem("| Softwood | 0.987 | 0.695 | 0.995 |", html_table, read_table=True) is None
+    assert quote_problem("Table 7. Predicted by observed R^2 . ... Softwood | 0.987 | 0.695 | 0.995", html_table, read_table=True) is None
+    assert quote_problem("Table 7. Predicted by observed R². ... Softwood | 0.987 | 0.695 | 0.995", html_table, read_table=True) is None
+    assert quote_problem("Softwood | 0.987 | 0.695 | 0.995 ... Paper strength is developed through pulp refining.", html_table, read_table=True) is None
+    assert "table title" in quote_problem("Table 7. Predicted by observed R^2 .", html_table, read_table=True)
+
+    # Prose mode still matches normalized LaTeX and inline tags verbatim.
+    assert quote_problem("Paper strength is developed through pulp refining.", "Paper strength is developed through pulp re<sup>fi</sup>ning.") is None
+
+    # search_literature table chunk blocks title-only handoffs while permitting valid data rows.
+    search_entry = {"ref": "[1]", "text": html_table, "source_chunks": [{"kind": "table", "text": html_table}]}
+    assert "table title" in entry_quote_problem("Table 7. Predicted by observed R^2 .", search_entry, tool="search_literature")
+    assert entry_quote_problem("Softwood | 0.987 | 0.695 | 0.995", search_entry, tool="search_literature") is None
 
     # Fabricated values, swapped columns, or model commentary must still be rejected.
-    assert not _quote_matches_source("Softwood | 0.987 | 0.500 | 0.995", html_table)
-    assert not _quote_matches_source("Softwood | 0.695 | 0.987 | 0.995", html_table)
-    assert not _quote_matches_source("lowest R² for Softwood row is Tear index = 0.695", html_table)
+    assert quote_problem("Softwood | 0.987 | 0.500 | 0.995", html_table, read_table=True) is not None
+    assert quote_problem("Softwood | 0.695 | 0.987 | 0.995", html_table, read_table=True) is not None
+    assert quote_problem("lowest R² for Softwood row is Tear index = 0.695", html_table, read_table=True) is not None

@@ -13,7 +13,7 @@ from sqlglot.optimizer.scope import traverse_scope
 from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS
 from .citation_policy import citation_records, invalid_references
 from .paper_directory import extract_user_question
-from .publication_quotes import quote_problem
+from .publication_quotes import entry_quote_problem
 
 
 PLAN_TOOL = "declare_question_tasks"
@@ -459,7 +459,7 @@ class WorkflowSchedule:
             for entry in entries:
                 if entry.get("ref") != proof.ref:
                     continue
-                msg = quote_problem(value, entry.get("text", ""), read_table=tool == "read_table")
+                msg = entry_quote_problem(value, entry, tool=tool)
                 if msg is None:
                     break
             if msg:
@@ -481,11 +481,6 @@ class WorkflowSchedule:
             result_payload["ignored_fields"] = ignored_fields
             result_payload["notice"] = ignored_notice
         return dict(status="completed", result=result_payload)
-
-
-def _quote_matches_source(quote, source_text):
-    """Textual matching alone does not authorize a read_table handoff."""
-    return quote_problem(quote, source_text) is None
 
 
 def usable(value):
