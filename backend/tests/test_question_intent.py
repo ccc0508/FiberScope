@@ -893,6 +893,44 @@ def test_publish_task_output_does_not_consume_tool_budget_and_matches_normalized
     assert set(published) == {"fiber_inputs", "paper_targets"}
 
 
+def test_table_title_cannot_unlock_sql_but_corrected_row_can():
+    paper, local = "查论文原表", "按给定样本查本地"
+    source = ("Table 1. Results<table><tr><td>Sample</td><td>Level</td></tr>"
+              "<tr><td>A</td><td>8000</td></tr></table>")
+
+    def execute(request):
+        if request["tool"] == "read_table":
+            return dict(status="completed", result=dict(table=dict(ref="[1]", text=source)))
+        if request["tool"] == "describe_experiment_data":
+            return dict(status="completed", result=dict(views=[dict(name=VIEW)]))
+        return dict(status="completed", result=dict(ref="[2]", columns=["beating_revolutions"], rows=[[8000]]))
+
+    def publish(quote):
+        return action(PUBLISH_TOOL, task_id="paper", output="level", ref="[1]", quote=quote)
+
+    corrected = "Sample | Level ... A | 8000"
+    state, _, executed = run(
+        f"{paper}；{local}",
+        decision(task("paper", "literature", paper),
+                 task("local", "sql", local, parent="paper", keys=["level"]),
+                 actions=[propose("paper", table())]),
+        [publish("Table 1. Results")],
+        [action("describe_experiment_data", task_id="local", reason="Check catalog", views=[VIEW])],
+        [publish(corrected)],
+        [action("describe_experiment_data", task_id="local", reason="Check catalog", views=[VIEW])],
+        [action("query_experiment_data", task_id="local", reason="Fetch matched metric", sql=SQL)],
+        finish("论文 [1] 与本地 [2] 已核对。"),
+        executor=execute,
+    )
+    calls = state["tool_calls"]
+    assert calls[1]["result"]["error_code"] == "invalid_output_quote"
+    assert "table title" in calls[1]["result"]["recovery_guidance"]
+    # No SQL task is ready, so the catalog tool is not exposed yet.
+    assert calls[2]["result"]["error_code"] == "tool_not_allowed"
+    assert [req["tool"] for req in executed] == ["read_table", "describe_experiment_data", "query_experiment_data"]
+    assert state["question_intent"]["tasks"][0]["outputs"]["level"] == {"ref": "[1]", "value": corrected}
+
+
 def test_cross_task_sql_reuses_described_views_but_blocks_uninspected_views_and_same_turn_sql():
     rows_q, fields_q = "查本地再生循环样本数", "核对本地再生循环字段覆盖"
     view_a = "fiber.v_recycled_cycle_detail"
