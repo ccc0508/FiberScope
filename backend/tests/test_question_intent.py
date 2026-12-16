@@ -893,6 +893,44 @@ def test_publish_task_output_does_not_consume_tool_budget_and_matches_normalized
     assert set(published) == {"fiber_inputs", "paper_targets"}
 
 
+def test_table_title_cannot_unlock_sql_but_corrected_row_can():
+    paper, local = "查论文原表", "按给定样本查本地"
+    source = ("Table 1. Results<table><tr><td>Sample</td><td>Level</td></tr>"
+              "<tr><td>A</td><td>8000</td></tr></table>")
+
+    def execute(request):
+        if request["tool"] == "read_table":
+            return dict(status="completed", result=dict(table=dict(ref="[1]", text=source)))
+        if request["tool"] == "describe_experiment_data":
+            return dict(status="completed", result=dict(views=[dict(name=VIEW)]))
+        return dict(status="completed", result=dict(ref="[2]", columns=["beating_revolutions"], rows=[[8000]]))
+
+    def publish(quote):
+        return action(PUBLISH_TOOL, task_id="paper", output="level", ref="[1]", quote=quote)
+
+    corrected = "Sample | Level ... A | 8000"
+    state, _, executed = run(
+        f"{paper}；{local}",
+        decision(task("paper", "literature", paper),
+                 task("local", "sql", local, parent="paper", keys=["level"]),
+                 actions=[propose("paper", table())]),
+        [publish("Table 1. Results")],
+        [action("describe_experiment_data", task_id="local", reason="Check catalog", views=[VIEW])],
+        [publish(corrected)],
+        [action("describe_experiment_data", task_id="local", reason="Check catalog", views=[VIEW])],
+        [action("query_experiment_data", task_id="local", reason="Fetch matched metric", sql=SQL)],
+        finish("论文 [1] 与本地 [2] 已核对。"),
+        executor=execute,
+    )
+    calls = state["tool_calls"]
+    assert calls[1]["result"]["error_code"] == "invalid_output_quote"
+    assert "table title" in calls[1]["result"]["recovery_guidance"]
+    # No SQL task is ready, so the catalog tool is not exposed yet.
+    assert calls[2]["result"]["error_code"] == "tool_not_allowed"
+    assert [req["tool"] for req in executed] == ["read_table", "describe_experiment_data", "query_experiment_data"]
+    assert state["question_intent"]["tasks"][0]["outputs"]["level"] == {"ref": "[1]", "value": corrected}
+
+
 def test_cross_task_sql_reuses_described_views_but_blocks_uninspected_views_and_same_turn_sql():
     rows_q, fields_q = "查本地再生循环样本数", "核对本地再生循环字段覆盖"
     view_a = "fiber.v_recycled_cycle_detail"
@@ -1266,7 +1304,7 @@ def test_publish_task_output_ignores_redundant_cross_mode_fields_when_valid_and_
 
 
 def test_quote_matching_supports_html_table_rows_latex_braces_and_inline_tags_without_accepting_edits():
-    from literature_rag.application.question_intent import _quote_matches_source
+    from literature_rag.application.publication_quotes import entry_quote_problem, quote_problem
 
     html_table = (
         "Table 7. Predicted by observed $R ^ { 2 } .$\n\n"
@@ -1274,14 +1312,23 @@ def test_quote_matching_supports_html_table_rows_latex_braces_and_inline_tags_wi
         "<tr><td>Softwood</td><td>0.987</td><td>0.695</td><td>0.995</td></tr></table>\n"
         "Paper strength is developed through pulp re<sup>fi</sup>ning."
     )
-    # Replay 11e93db3 FSHO-M07 tc[5], tc[6] and 13e7e3d8 FSHO-M07 tc[10].
-    assert _quote_matches_source("Softwood | 0.987 | 0.695 | 0.995", html_table)
-    assert _quote_matches_source("| Softwood | 0.987 | 0.695 | 0.995 |", html_table)
-    assert _quote_matches_source("Table 7. Predicted by observed R^2 .", html_table)
-    assert _quote_matches_source("Table 7. Predicted by observed R².", html_table)
-    assert _quote_matches_source("Paper strength is developed through pulp refining.", html_table)
+    # Table mode allows verbatim table rows (with pipes/LaTeX/footnotes) and rejects title-only/fabricated quotes.
+    assert quote_problem("Softwood | 0.987 | 0.695 | 0.995", html_table, read_table=True) is None
+    assert quote_problem("| Softwood | 0.987 | 0.695 | 0.995 |", html_table, read_table=True) is None
+    assert quote_problem("Table 7. Predicted by observed R^2 . ... Softwood | 0.987 | 0.695 | 0.995", html_table, read_table=True) is None
+    assert quote_problem("Table 7. Predicted by observed R². ... Softwood | 0.987 | 0.695 | 0.995", html_table, read_table=True) is None
+    assert quote_problem("Softwood | 0.987 | 0.695 | 0.995 ... Paper strength is developed through pulp refining.", html_table, read_table=True) is None
+    assert "table title" in quote_problem("Table 7. Predicted by observed R^2 .", html_table, read_table=True)
+
+    # Prose mode still matches normalized LaTeX and inline tags verbatim.
+    assert quote_problem("Paper strength is developed through pulp refining.", "Paper strength is developed through pulp re<sup>fi</sup>ning.") is None
+
+    # search_literature table chunk blocks title-only handoffs while permitting valid data rows.
+    search_entry = {"ref": "[1]", "text": html_table, "source_chunks": [{"kind": "table", "text": html_table}]}
+    assert "table title" in entry_quote_problem("Table 7. Predicted by observed R^2 .", search_entry, tool="search_literature")
+    assert entry_quote_problem("Softwood | 0.987 | 0.695 | 0.995", search_entry, tool="search_literature") is None
 
     # Fabricated values, swapped columns, or model commentary must still be rejected.
-    assert not _quote_matches_source("Softwood | 0.987 | 0.500 | 0.995", html_table)
-    assert not _quote_matches_source("Softwood | 0.695 | 0.987 | 0.995", html_table)
-    assert not _quote_matches_source("lowest R² for Softwood row is Tear index = 0.695", html_table)
+    assert quote_problem("Softwood | 0.987 | 0.500 | 0.995", html_table, read_table=True) is not None
+    assert quote_problem("Softwood | 0.695 | 0.987 | 0.995", html_table, read_table=True) is not None
+    assert quote_problem("lowest R² for Softwood row is Tear index = 0.695", html_table, read_table=True) is not None

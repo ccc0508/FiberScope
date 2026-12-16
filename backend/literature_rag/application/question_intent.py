@@ -13,6 +13,7 @@ from sqlglot.optimizer.scope import traverse_scope
 from .evidence_acceptance import EVIDENCE_LOOKUP_TOOLS
 from .citation_policy import citation_records, invalid_references
 from .paper_directory import extract_user_question
+from .publication_quotes import entry_quote_problem
 
 
 PLAN_TOOL = "declare_question_tasks"
@@ -87,7 +88,12 @@ class PublishOutput(StrictModel):
     ref: str = Field(pattern=r"^\[[1-9][0-9]*\]$")
     quote: str | None = Field(
         default=None, min_length=1, max_length=2400,
-        description="Literature/view_image ONLY (omit for SQL): exact verbatim excerpt from the cited paper ref, or concise visual observation for a viewed figure.",
+        description=(
+            "Omit for SQL. For a viewed figure give a concise observation. For literature copy up to "
+            "4 verbatim spans in source order separated by ... or …. For read_table include the target "
+            "data row with its label and value, never just a title or header. Example: "
+            "Sample | Width ... A | 12.5. Keep each row labelled when quoting multiple rows."
+        ),
     )
     column: str | None = Field(
         default=None, min_length=1, max_length=200,
@@ -449,11 +455,14 @@ class WorkflowSchedule:
             entries = {"search_literature": data.get("evidence", []), "read_section": data.get("sources", []),
                        "read_table": [data.get("table", {})]}.get(tool, [])
             value = proof.quote
-            if not value or not any(
-                entry.get("ref") == proof.ref and _quote_matches_source(value, entry.get("text", ""))
-                for entry in entries
-            ):
-                msg = "Copy a short verbatim prose excerpt in quote from the specified paper reference (do not paraphrase or rewrite formulas)."
+            msg = "Copy a verbatim excerpt from the specified reference in quote."
+            for entry in entries:
+                if entry.get("ref") != proof.ref:
+                    continue
+                msg = entry_quote_problem(value, entry, tool=tool)
+                if msg is None:
+                    break
+            if msg:
                 if proof.column is not None or proof.row_index is not None:
                     msg += " Omit column and row_index for literature outputs; supply only quote."
                 return failure("invalid_output_quote", msg)
@@ -472,46 +481,6 @@ class WorkflowSchedule:
             result_payload["ignored_fields"] = ignored_fields
             result_payload["notice"] = ignored_notice
         return dict(status="completed", result=result_payload)
-
-
-_QUOTE_SPACE_RE = re.compile(r"\s+")
-_QUOTE_INLINE_TAG_RE = re.compile(r"</?(?:sup|sub)\b[^>]*>", re.I)
-_QUOTE_BLOCK_TAG_RE = re.compile(r"</?(?:table|thead|tbody|tfoot|tr|td|th|br|p)\b[^>]*>", re.I)
-_QUOTE_SCRIPT_BRACE_RE = re.compile(r"\s*([\^_])\s*\{\s*([^{}]+?)\s*\}")
-_QUOTE_SCRIPT_SPACE_RE = re.compile(r"\s*([\^_])\s*")
-_QUOTE_TRANSLATE = str.maketrans({
-    "“": '"', "”": '"', "‘": "'", "’": "'",
-    "–": "-", "—": "-", "−": "-",
-    "（": "(", "）": ")", "，": ",", "：": ":", "；": ";",
-    "⁰": "^0", "¹": "^1", "²": "^2", "³": "^3",
-})
-
-
-def _normalize_quote_text(text):
-    cleaned = text.translate(_QUOTE_TRANSLATE)
-    cleaned = _QUOTE_INLINE_TAG_RE.sub("", cleaned)
-    cleaned = _QUOTE_BLOCK_TAG_RE.sub(" ", cleaned).replace("|", " ")
-    cleaned = cleaned.replace(r"\(", "(").replace(r"\)", ")").replace(r"\[", "(").replace(r"\]", ")")
-    cleaned = re.sub(r"\$\$?", " ", cleaned)
-    cleaned = _QUOTE_SCRIPT_BRACE_RE.sub(r"\1\2", cleaned)
-    cleaned = _QUOTE_SCRIPT_SPACE_RE.sub(r"\1", cleaned)
-    cleaned = _QUOTE_SPACE_RE.sub(" ", cleaned).strip()
-    cleaned = re.sub(r"\s*([()])\s*", r"\1", cleaned)
-    cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
-    while "((" in cleaned and "))" in cleaned:
-        cleaned = cleaned.replace("((", "(").replace("))", ")")
-    return cleaned
-
-
-def _quote_matches_source(quote, source_text):
-    if not quote or not source_text:
-        return False
-    if quote in source_text:
-        return True
-    norm_quote = _normalize_quote_text(quote)
-    if not norm_quote or not any(ch.isalnum() for ch in norm_quote):
-        return False
-    return norm_quote in _normalize_quote_text(source_text)
 
 
 def usable(value):
