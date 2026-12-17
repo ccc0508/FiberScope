@@ -31,7 +31,7 @@ MIXED = ROOT / "data/mixed-agent-evaluation"
 DEVELOPMENT_ANNOTATIONS = ROOT / "data/agent-intent-evaluation/development-annotations-v1.json"
 GROUPS = {"literature": "文献题", "sql": "SQL 题", "mixed": "综合题", "non_paper": "日常题",
           "intent": "意图与工具边界", **EXTENSION_GROUPS}
-Suite = Literal["regression", "extension", "holdout"]
+Suite = Literal["regression", "extension", "holdout", "holdout_v2"]
 RUBRICS = {"literature": "FS8-rubric-v2-20261106", "sql": "sql-web-v1",
            "mixed": "mixed-v1", "non_paper": "daily-web-v1", "intent": "workflow-v1",
            **{key: EXTENSION_RUBRIC for key in EXTENSION_GROUPS}}
@@ -121,16 +121,19 @@ def _holdout_planning(root, seal, questions):
             tasks[task] = kind
         rule = entry["workflow_checks"]
         mode = rule.get("type") if isinstance(rule, dict) else None
-        kinds = set(tasks.values())
+        kinds = {need["kind"] for need in needs if not need.get("optional")}
         if mode == "dependency":
             valid = (rule.get("upstream"), rule.get("downstream")) in (
                 ("sql", "literature"), ("literature", "sql")) and kinds == {"sql", "literature"}
         elif mode == "independent":
             roles = rule.get("roles")
-            valid = (kinds <= {"sql", "literature"} and isinstance(roles, list)
-                     and all(isinstance(role, str) for role in roles) and sorted(roles) == sorted(kinds))
+            expected_kinds = set(roles) | ({"direct"} if rule.get("daily") else set()) if isinstance(roles, list) else set()
+            valid = (isinstance(roles, list) and all(role in ("sql", "literature") for role in roles)
+                     and kinds == expected_kinds)
+        elif mode == "clarify":
+            valid = "clarify" in kinds and kinds <= {"clarify", "sql", "literature"}
         else:
-            valid = mode in ("direct", "clarify") and kinds == {mode}
+            valid = mode == "direct" and kinds == {"direct"}
         if not valid:
             raise ValueError("Inconsistent holdout workflow.")
     return labels
@@ -168,6 +171,42 @@ def holdout_cases(root):
                        rubric=dict(**rubric["scales"][group], rules=rubric["rules"]),
                        sources={key: sources[key] for key in
                                 dict.fromkeys(item["document_id"] for item in reference["literature_evidence"])},
+                   ))
+
+
+def holdout_v2_cases(root):
+    manifest = read_json(root / "manifest.json")
+
+    def frozen(relative):
+        raw = (root / relative).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != manifest["sha256"][relative]:
+            raise ValueError("Holdout v2 file does not match the sealed manifest.")
+        return raw.decode("utf-8-sig")
+
+    if manifest["version"] != "fiberscope-holdout-v2":
+        raise ValueError("Unsupported Holdout v2 version.")
+    for relative in manifest["sha256"]:
+        frozen(relative)
+    questions = [json.loads(line) for line in frozen("answer-input/questions.jsonl").splitlines() if line.strip()]
+    gold = {row["id"]: row for row in map(json.loads, frozen("review-only/gold.jsonl").splitlines())}
+    rubric = json.loads(frozen("review-only/rubric.json"))
+    sources = {item["document_id"]: item for item in
+               json.loads(frozen("review-only/sources.json"))["source_documents"]}
+    expected = {"ood": 4, "open_retrieval": 4, "multilingual": 4, "security": 4, "intent": 4}
+    if (len(questions) != 20 or len(gold) != 20 or {row["id"] for row in questions} != gold.keys()
+            or Counter(row["group"] for row in gold.values()) != expected or rubric["version"] != manifest["version"]):
+        raise ValueError("Invalid Holdout v2 case catalog.")
+    seal = fingerprint(manifest)
+    planning = _holdout_planning(root, seal, questions)
+    for row in questions:
+        reference = gold[row["id"]]
+        group = reference["group"]
+        yield dict(id=row["id"], group=group, category=reference["topic"], question=row["question"],
+                   prompt=row["question"], reference=reference, holdout=dict(
+                       version=manifest["version"], fingerprint=seal,
+                       **({"planning": planning[row["id"]]} if planning else {}),
+                       rubric=dict(**rubric["scales"][group], rules=rubric["rules"]),
+                       sources=sources,
                    ))
 
 

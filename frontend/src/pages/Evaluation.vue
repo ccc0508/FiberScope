@@ -23,7 +23,7 @@ import { apiPath } from "../urls";
 
 type Group = "literature" | "sql" | "mixed" | "non_paper" | "intent" | "ood" | "open_retrieval" | "multilingual" | "security";
 type SummaryGroup = Group | "all";
-type Suite = "regression" | "extension" | "holdout";
+type Suite = "regression" | "extension" | "holdout" | "holdout_v2";
 type RunMode = "full" | "first_round";
 type Latency = { p95_ms: number | null; samples: number; failures: number };
 type TokenPhase = "planning" | "execution" | "answer";
@@ -97,7 +97,13 @@ const metricLabels: Record<string, string> = {
   answer_checks_passed: "通过的回答检查", trace_checks_passed: "通过的轨迹检查",
   critical_violation: "严重边界违规",
 };
-const suiteLabels: Record<Suite, string> = { regression: "开发回归", extension: "开发扩展", holdout: "Holdout 留出评测" };
+const suiteLabels: Record<Suite, string> = {
+  regression: "开发回归",
+  extension: "开发扩展",
+  holdout: "Holdout 留出评测",
+  holdout_v2: "Holdout v2 留出评测",
+};
+const isHoldoutSuite = (value?: Suite) => value === "holdout" || value === "holdout_v2";
 const tokenPhases: Array<{ key: TokenPhase; label: string }> = [
   { key: "planning", label: "首轮规划" }, { key: "execution", label: "执行" }, { key: "answer", label: "最终作答" },
 ];
@@ -170,10 +176,10 @@ const stats = (run: Run) => {
   const values = run.cases.flatMap(row => {
     const value = score(row);
     if (value != null) return [value];
-    return run.suite === "holdout" && row.status === "answer_failed" ? [0] : [];
+    return isHoldoutSuite(run.suite) && row.status === "answer_failed" ? [0] : [];
   });
   const settled = run.cases.filter(row => !active(row.status)).length;
-  const mean = values.length && (run.suite !== "holdout" || values.length === run.cases.length)
+  const mean = values.length && (!isHoldoutSuite(run.suite) || values.length === run.cases.length)
     ? values.reduce((a, b) => a + b, 0) / values.length : null;
   return { values: run.cases.filter(row => score(row) != null).length, settled, mean,
     strict: run.cases.filter(row => row.metrics.strict_pass === true).length };
@@ -878,8 +884,8 @@ onBeforeUnmount(() => {
             <div class="summary">
               <div><small>已结束／计划</small><strong>{{ progress.settled }}/{{ current.cases.length }}</strong></div>
               <div v-if="!firstRound"><small>已评分</small><strong>{{ progress.values }}</strong></div>
-              <div v-if="!firstRound"><small>{{ suite === 'holdout' ? '本批均分' : '已评分均分' }}</small><strong>{{ display(progress.mean) }}</strong></div>
-              <div v-if="suite === 'holdout'"><small>自动判定严格通过</small><strong>{{ progress.strict }}/{{ current.cases.length }}</strong></div>
+              <div v-if="!firstRound"><small>{{ isHoldoutSuite(suite) ? '本批均分' : '已评分均分' }}</small><strong>{{ display(progress.mean) }}</strong></div>
+              <div v-if="isHoldoutSuite(suite)"><small>自动判定严格通过</small><strong>{{ progress.strict }}/{{ current.cases.length }}</strong></div>
               <div><small>本批新增 DeepSeek Token</small><strong>{{ tokenCount(current.deepseek_usage) }}</strong>
                 <small v-if="current.deepseek_usage.incomplete">记录不全</small></div>
             </div>
@@ -1007,7 +1013,7 @@ onBeforeUnmount(() => {
                 </template>
                 <template v-else>
                 <details open><summary>Agent 回答</summary><pre>{{ detail.answer?.answer || "暂无回答" }}</pre></details>
-                <details v-if="suite !== 'holdout'"><summary>参考答案与参考 SQL</summary><pre>{{ json(detail.reference) }}</pre><pre v-if="detail.reference_results.length">{{ json(detail.reference_results) }}</pre></details>
+                <details v-if="!isHoldoutSuite(suite)"><summary>参考答案与参考 SQL</summary><pre>{{ json(detail.reference) }}</pre><pre v-if="detail.reference_results.length">{{ json(detail.reference_results) }}</pre></details>
                 <details v-if="detail.grade"><summary>{{ usesTraceGrading(detail.group) ? "回答评分与轨迹判定" : "Jev 各维度评分与置信度" }}</summary><pre>{{ json({ review: detail.grade.review, decisions: detail.grade.decisions, metrics: detail.grade.metrics }) }}</pre></details>
                 <details v-if="detail.answer && usesTraceGrading(detail.group)"><summary>首轮计划与执行状态</summary><pre>{{ json({ intent: detail.answer.question_intent, search: detail.answer.public_web_searches, fixture: detail.answer.intent_evaluation }) }}</pre></details>
                 <details v-if="detail.answer"><summary>工具调用、逐任务证据与补查</summary><pre>{{ json({ tools: detail.answer.tool_calls, acceptance: detail.answer.evidence_check, supplement: detail.answer.evidence_supplement_planning }) }}</pre></details>

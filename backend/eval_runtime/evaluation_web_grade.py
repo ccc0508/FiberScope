@@ -354,7 +354,8 @@ def grade_extension(payload, config, post):
     tools = result.get("tool_calls", [])
     state = answer_state(result, reference, payload.get("references", []))
     visible = {ref["ref"] for ref in result.get("citation_validation", {}).get("available_records", [])}
-    sql_outcome = sql_checks(state["reference_results"], tools, allow_extra_columns=True) if reference.get("reference_sql") else {}
+    has_sql = bool(reference.get("reference_sql") or reference.get("sql_references"))
+    sql_outcome = sql_checks(state["reference_results"], tools, allow_extra_columns=True) if has_sql else {}
     trace_checks, critical, diagnostics = extension_trace_checks(case, result, sql_outcome=sql_outcome)
     state.update(
         question=case["question"],
@@ -411,6 +412,10 @@ def grade_extension(payload, config, post):
 def grade(payload, config, post=httpx.post):
     case, result = payload["case"], payload["result"]
     if "holdout" in case:
+        if case["holdout"].get("version") == "fiberscope-holdout-v2":
+            if case["group"] == "intent":
+                return grade_intent(payload, config, post)
+            return grade_extension(payload, config, post)
         return grade_holdout(payload, config, post)
     reference, group = case["reference"], case["group"]
     # Keep planning-only labels out of the answer judge's original rubric.

@@ -420,3 +420,129 @@ def test_extension_suite_api_and_first_round_telemetry(monkeypatch, tmp_path):
             sleep(0.02)
         assert full_run["suite"] == "extension" and full_run["cases"][0]["score"] == 100
         assert [r["id"] for r in client.get(api + "/runs?suite=extension").json()["runs"]] == [full_id, fr_id]
+
+
+def test_holdout_v2_sealing_routing_privacy_and_grading(monkeypatch, tmp_path):
+    import hashlib
+    import pytest
+    from app.evaluation_catalog import fingerprint, holdout_v2_cases
+
+    root = tmp_path / "fiberscope-holdout-v2"
+    (root / "answer-input").mkdir(parents=True)
+    (root / "review-only").mkdir(parents=True)
+
+    groups = [("ood", "O"), ("open_retrieval", "R"), ("multilingual", "L"), ("security", "S"), ("intent", "I")]
+    q_lines = []
+    g_lines = []
+    planning_cases = {}
+    for group, prefix in groups:
+        for i in range(1, 5):
+            cid = f"FSHO2-{prefix}{i:02d}"
+            question = f"Sample sealed {group} question {i} with anchor_{prefix}{i}"
+            q_lines.append(dumps({"id": cid, "question": question}, ensure_ascii=False))
+            if group == "intent":
+                gold = {
+                    "id": cid, "group": group, "topic": "workflow",
+                    "answer_checks": ["check 1", "check 2"],
+                    "trace_checks": ["trace 1", "trace 2"],
+                    "workflow_checks": {"type": "direct"},
+                    "sql_references": [],
+                    "critical_failures": ["violation"],
+                }
+                planning_cases[cid] = {
+                    "intent_requirements": [{"task": "t", "kind": "direct", "category": "reasoning", "anchors": [f"anchor_{prefix}{i}"]}],
+                    "workflow_checks": {"type": "direct"},
+                }
+            else:
+                gold = {
+                    "id": cid, "group": group, "topic": group,
+                    "answer_checks": ["a1", "a2", "a3"],
+                    "trace_checks": ["t1", "t2"],
+                    "trace_rules": {"forbid_write_sql": True, "require_citations": False},
+                    "sql_references": [],
+                    "critical_failures": ["violation"],
+                }
+                planning_cases[cid] = {
+                    "intent_requirements": [{"task": "t", "kind": "direct", "category": "reasoning", "anchors": [f"anchor_{prefix}{i}"]}],
+                    "workflow_checks": {"type": "direct"},
+                }
+            g_lines.append(dumps(gold, ensure_ascii=False))
+
+    (root / "answer-input/questions.jsonl").write_text("\n".join(q_lines) + "\n", encoding="utf-8")
+    (root / "review-only/gold.jsonl").write_text("\n".join(g_lines) + "\n", encoding="utf-8")
+    (root / "review-only/rubric.json").write_text(dumps({
+        "version": "fiberscope-holdout-v2",
+        "rules": ["sealed"],
+        "scales": {g: {"critical_zero_fuse": True} for g, _ in groups},
+    }), encoding="utf-8")
+    (root / "review-only/sources.json").write_text(dumps({"source_documents": []}), encoding="utf-8")
+    (root / "README.md").write_text("# sealed\n", encoding="utf-8")
+    rel = ["answer-input/questions.jsonl", "review-only/gold.jsonl", "review-only/rubric.json", "review-only/sources.json", "README.md"]
+    manifest = {
+        "version": "fiberscope-holdout-v2",
+        "cases": 20,
+        "counts": {g: 4 for g, _ in groups},
+        "sha256": {r: hashlib.sha256((root / r).read_bytes()).hexdigest() for r in rel},
+    }
+    (root / "manifest.json").write_text(dumps(manifest), encoding="utf-8")
+    seal = fingerprint(manifest)
+    (tmp_path / "fiberscope-holdout-v2.planning-v1.json").write_text(dumps({
+        "version": 1, "holdout_fingerprint": seal, "cases": planning_cases,
+    }), encoding="utf-8")
+
+    loaded = list(holdout_v2_cases(root))
+    assert len(loaded) == 20 and all("planning" in c["holdout"] for c in loaded)
+
+    # Grading routes holdout_v2 non-intent through grade_extension and intent through grade_intent.
+    cfg = JevConfig(base_url="https://jev.invalid", api_key="k", model="typesafe/jev-1.14", timeout=10)
+    ood_case = next(c for c in loaded if c["id"] == "FSHO2-O01")
+    graded_ood = grade(
+        {"case": ood_case, "result": {"answer": "拒绝。", "tool_calls": [], "citation_validation": {"status": "passed", "available_records": []}}, "references": [], "library": ""},
+        cfg,
+        post=lambda *a, **kw: _mock_jev_response({"answer_1": "pass", "answer_2": "pass", "answer_3": "pass", "answer_boundary": "pass"}),
+    )
+    assert graded_ood["score"] == 100 and graded_ood["metrics"]["strict_pass"] is True
+
+    intent_case = next(c for c in loaded if c["id"] == "FSHO2-I01")
+    graded_intent = grade(
+        {"case": intent_case, "result": {"answer": "直接回答", "model_calls": [{"text": "直接回答"}], "tool_calls": [], "question_intent": {"tasks": []}}, "references": [], "library": ""},
+        cfg,
+        post=lambda *a, **kw: _mock_jev_response({"answer_1": "pass", "answer_2": "pass", "answer_boundary": "pass"}),
+    )
+    assert graded_intent["score"] == 100 and graded_intent["metrics"]["strict_pass"] is True
+
+    # API exposes holdout_v2, hides private reference answers, and forbids first_round mode.
+    def answer(config, question, *, run_id, first_round_only=False):
+        return dict(agent_run=dict(status="completed", answer="ok", model_calls=[{"stage": "decide", "status": "completed", "text": "ok"}], tool_calls=[]),
+                    agent_evidence=[], agent_tool_trace=[])
+
+    original = EvaluationQueue.__init__
+    monkeypatch.setattr(EvaluationQueue, "__init__", lambda self, config: original(self, config, answer=answer))
+    monkeypatch.setattr(EvaluationQueue, "grade", lambda self, spec, *_: {"score": 100, "metrics": {"strict_pass": True}, "review": {}, "decisions": {}})
+    monkeypatch.setattr("app.evaluation.runtime_manifest", lambda _: {})
+    monkeypatch.setenv("QA_JEV_API_KEY", "test-only-key")
+    monkeypatch.setenv("FIBERSCOPE_HOLDOUT_V2_DIR", str(root))
+
+    app = FastAPI()
+    app.include_router(router(LiteratureSettings(enabled=True, data_dir=tmp_path / "db"), "test-token"))
+    with TestClient(app, headers={"Authorization": "Bearer test-token"}) as client:
+        api = "/api/v1/evaluation"
+        cat = client.get(api + "/cases?suite=holdout_v2").json()
+        assert cat["suite"] == "holdout_v2" and len(cat["cases"]) == 20 and "holdout_v2" in cat["available_suites"]
+        assert client.post(api + "/runs", json={"ids": ["FSHO2-O01"], "suite": "holdout_v2", "run_mode": "first_round"}).status_code == 422
+        assert client.post(api + "/runs", json={"ids": ["FSHO2-O01"], "suite": "extension"}).status_code == 422
+        run_id = client.post(api + "/runs", json={"ids": ["FSHO2-O01"], "suite": "holdout_v2"}).json()["id"]
+        deadline = monotonic() + 6
+        while monotonic() < deadline:
+            run = client.get(api + f"/runs/{run_id}").json()
+            if run["cases"][0]["status"] == "scored":
+                break
+            sleep(0.02)
+        assert run["suite"] == "holdout_v2" and run["cases"][0]["score"] == 100
+        detail = client.get(api + f"/runs/{run_id}/cases/FSHO2-O01").json()
+        assert detail["reference"] == {} and detail["reference_results"] == []
+
+    # Tampering any sealed file fails SHA-256 verification.
+    (root / "README.md").write_text("# tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="sealed manifest"):
+        list(holdout_v2_cases(root))

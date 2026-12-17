@@ -22,7 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .agent_answer import run_agent_answer, track_agent_processes
 from .evaluation_catalog import (
-    GROUPS, ROOT, Suite, cases, database_snapshot, extension_cases, fingerprint, holdout_cases, read_json, runtime_manifest, runtime_matches,
+    GROUPS, ROOT, Suite, cases, database_snapshot, extension_cases, fingerprint, holdout_cases, holdout_v2_cases,
+    read_json, runtime_manifest, runtime_matches,
 )
 from .evaluation_telemetry import TELEMETRY_VERSION, breakdown, observations
 from .literature import LiteratureSettings
@@ -491,7 +492,7 @@ class EvaluationQueue:
             telemetry = self.telemetry(db, batch, key).get(key)
         spec = json.loads(row["spec"])
         snapshot = json.loads(run["snapshot"]) if run["snapshot"] else {}
-        private = run["suite"] == "holdout"
+        private = run["suite"] in {"holdout", "holdout_v2"}
         first_round = run["run_mode"] == "first_round"
         candidate = None if private or spec["reference"].get("intent_requirements") else next(
             (case for case in (*cases(), *extension_cases()) if case["id"] == key), None)
@@ -693,6 +694,7 @@ class EvaluationQueue:
             uses_database = not first_round and (
                 spec["group"] in {"sql", "mixed"}
                 or bool(spec.get("reference", {}).get("reference_sql"))
+                or bool(spec.get("reference", {}).get("sql_references"))
                 or bool((spec.get("reference", {}).get("trace_rules") or {}).get("require_sql_catalog"))
             )
             frozen = json.loads(row["manifest"])
@@ -800,6 +802,7 @@ def router(config=None, admin_token=None):
 
     options = dotenv_values(ROOT / "backend/.env", interpolate=False)
     holdout_dir = os.environ.get("FIBERSCOPE_HOLDOUT_DIR", options.get("FIBERSCOPE_HOLDOUT_DIR")) or ""
+    holdout_v2_dir = os.environ.get("FIBERSCOPE_HOLDOUT_V2_DIR", options.get("FIBERSCOPE_HOLDOUT_V2_DIR")) or ""
     if admin_token is None:
         admin_token = os.environ.get("FIBERSCOPE_EVALUATION_TOKEN", options.get("FIBERSCOPE_EVALUATION_TOKEN", ""))
     queue = EvaluationQueue(config)
@@ -809,6 +812,13 @@ def router(config=None, admin_token=None):
             return list(cases())
         if suite == "extension":
             return list(extension_cases())
+        if suite == "holdout_v2":
+            if not holdout_v2_dir:
+                raise HTTPException(404, "此部署未配置 Holdout v2 题库。")
+            try:
+                return list(holdout_v2_cases(Path(holdout_v2_dir)))
+            except (OSError, ValueError, KeyError, TypeError):
+                raise HTTPException(503, "Holdout v2 题库不可用或未通过封存校验。") from None
         if not holdout_dir:
             raise HTTPException(404, "此部署未配置 Holdout 题库。")
         try:
@@ -842,8 +852,13 @@ def router(config=None, admin_token=None):
     @routes.get("/cases")
     def catalog(suite: Suite = "regression"):
         pool = catalog_cases(suite)
+        available = ["regression", "extension"]
+        if holdout_dir:
+            available.append("holdout")
+        if holdout_v2_dir:
+            available.append("holdout_v2")
         return dict(groups={key: name for key, name in GROUPS.items() if any(case["group"] == key for case in pool)},
-                    suite=suite, available_suites=["regression", "extension", "holdout"] if holdout_dir else ["regression", "extension"],
+                    suite=suite, available_suites=available,
                     cases=[{k: case[k] for k in ("id", "group", "category", "question")} for case in pool],
                     manifest=runtime_manifest(config), max_concurrent_cases=MAX_CONCURRENT_CASES)
 
