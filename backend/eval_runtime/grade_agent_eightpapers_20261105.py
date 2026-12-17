@@ -12,6 +12,7 @@ if __package__ in (None, ''):
 
 from . import judge_qa_eval as j
 from . import judge_qa_jev as jev
+from . import jev_image_assets as img_assets
 from . import qa_system_judge as g
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -85,32 +86,69 @@ def prepare(case, config, *, result=None, pack=None, library=None):
     visible={item['ref'] for item in recorded} if recorded is not None else delivered_refs(x)
     claims=segments(x.get('answer',''));cites=[];texts=[]
     used={r for c in claims for r in c['citation_refs']}
-    pages={}
+    pages={};image_pages={};assets={};attached_by_path={}
     for r in case['evidence']:pages.setdefault(by_short[r['document']]['document_id'],set()).update(r['pages'])
-    for e in x.get('evidence',[]):
+    for idx,e in enumerate(x.get('evidence',[]),1):
         if e['ref'] not in visible:continue
-        c=e['content'];kind=e['kind'];doc=c.get('document_id')
+        c=e['content'];kind=e['kind'];doc=c.get('document_id');asset_key=None
         if kind=='source_text':text=c['text'];start,end=c['page_start'],c['page_end']
         elif kind=='source_image':
-            text='IMAGE metadata only; Jev cannot inspect pixels: '+json.dumps(c,ensure_ascii=False)
-            start=end=c['asset']['page'];doc=c['asset'].get('document_id',doc)
+            asset_meta=c.get('asset') or {}
+            start=end=asset_meta['page'];doc=asset_meta.get('document_id',doc)
+            resolved=img_assets.resolve_visual_asset_path(library,asset_meta)
+            expected_sha=asset_meta.get('sha256')
+            cached=attached_by_path.get(resolved) if resolved is not None else None
+            if cached is not None and (not isinstance(expected_sha,str) or not expected_sha or cached[1]==expected_sha):
+                asset_key=cached[0]
+            elif len(assets)<img_assets.MAX_ASSETS_PER_REQUEST:
+                loaded=img_assets.load_visual_asset(library,asset_meta)
+                if loaded is not None:
+                    res_path,file_sha,encoded=loaded
+                    ref_token=str(e['ref']).strip('[]') or str(idx)
+                    asset_key=f'evidence_image_{idx}_{ref_token}'
+                    while asset_key in assets:asset_key+='_dup'
+                    assets[asset_key]=encoded
+                    attached_by_path[res_path]=(asset_key,file_sha)
+            if asset_key is not None:
+                text='ATTACHED ORIGINAL FIGURE IMAGE; inspect pixels via image_asset_ref alongside metadata: '+json.dumps(c,ensure_ascii=False)
+                if doc in by_id:image_pages.setdefault(doc,set()).add(start)
+            else:
+                text='IMAGE metadata only; Jev cannot inspect pixels: '+json.dumps(c,ensure_ascii=False)
         else:text='DERIVED CALCULATION: '+json.dumps(c,ensure_ascii=False);start=end=1
-        texts.append(dict(ref=e['ref'],document_id=doc,text=text))
+        entry=dict(ref=e['ref'],document_id=doc,text=text)
+        if asset_key is not None:entry['image_asset_ref']=asset_key
+        texts.append(entry)
         if doc in by_id and kind!='calculation':pages.setdefault(doc,set()).update(range(start,end+1))
-        if e['ref'] in used:cites.append(dict(ref=e['ref'],text=text,page_start=start,page_end=end,document_id=doc,verification=dict(status='immutable_run_ledger'),evidence_kind=kind))
+        if e['ref'] in used:
+            cite_entry=dict(ref=e['ref'],text=text,page_start=start,page_end=end,document_id=doc,verification=dict(status='immutable_run_ledger'),evidence_kind=kind)
+            if asset_key is not None:cite_entry['image_asset_ref']=asset_key
+            cites.append(cite_entry)
     # Preserve invented/missing citation references as explicit unavailable citations.
     for ref in sorted(used-{c['ref'] for c in cites}):
         cites.append(dict(ref=ref,text='UNAVAILABLE: this reference was not delivered to the answer model.',page_start=1,page_end=1,verification=dict(status='unavailable')))
-    papers=[]
+    papers=[];paper_page_images=[]
     for doc,nums in pages.items():
         s=by_id[doc]
         text=reference_pdf_text(library,s,nums)
         papers.append(dict(document_id=doc,title=s['title'],text=text,pages=sorted(nums)))
+    for doc,nums in image_pages.items():
+        remaining=img_assets.MAX_ASSETS_PER_REQUEST-len(assets)
+        if remaining<=0:break
+        for pno,encoded in img_assets.render_reference_pdf_pages(library,by_id[doc],nums,max_pages=remaining):
+            key=f'ref_pdf_{doc}_p{pno}'
+            while key in assets:key+='_dup'
+            assets[key]=encoded
+            paper_page_images.append(dict(document_id=doc,page=pno,image_asset_ref=key))
     ref=dict(question=case['question'],category=case['group'],expected_behavior=case['tool_expectation'],reference_answer=case['reference_answer'],
         key_points=[dict(id=f'K{i}',text=p,optional=False,capability='text') for i,p in enumerate(case['key_points'],1)],critical_errors=case['critical_errors'])
     candidate=dict(answer=x.get('answer',''),claims=claims,citations=cites,available_context=dict(kind='supplied_excerpts',texts=texts))
     state,questions,targets=g.packet(dict(candidate=candidate,reference_case=ref,task=dict(capabilities=['text'])),dict(source_documents=sources),dict(reference_evidence=[],paper_texts=papers),{})
-    state['policy']['evidence']='Verified original PDF pages below establish truth, alongside the supplied reference. They are not automatically seen or cited by the answer model. Do not assume unprovided pages are absent from the full paper. Image metadata is not pixels; uncertain visual claims require manual review.'
+    if paper_page_images:
+        state['paper_page_images']=paper_page_images
+    if assets:
+        state['policy']['evidence']='Verified original PDF pages and attached original figure images (referenced by image_asset_ref keys in candidate citations/context and paper_page_images) establish truth, alongside the supplied reference. They are not automatically seen or cited by the answer model. Do not assume unprovided pages are absent from the full paper. Inspect attached image pixels directly to verify visual claims.'
+    else:
+        state['policy']['evidence']='Verified original PDF pages below establish truth, alongside the supplied reference. They are not automatically seen or cited by the answer model. Do not assume unprovided pages are absent from the full paper. Image metadata is not pixels; uncertain visual claims require manual review.'
     state['reference_case']['grading_notes']=case['grading_notes']
     state['suite_rubric']=j.read_json(pack/'rubric.json')
     if case['group']=='no_paper':
@@ -118,7 +156,7 @@ def prepare(case, config, *, result=None, pack=None, library=None):
         for k in list(questions):
             if targets[k]['kind'] in {'group','citation'}:del questions[k];del targets[k]
             elif targets[k]['kind']=='claim_type':questions[k]['criteria']={'fact':'Verifiable arithmetic, conversion, or claim about the provided input.','scope':'Greeting, clarification request, purely stylistic transformation or nonfactual instruction.'}
-    request=g.request_for('jev',config,state,questions)
+    request=g.request_for('jev',config,state,questions,assets=assets)
     return dict(request=request,questions=questions,targets=targets,state=state,
                 result_sha256=j.digest(RUN/(tid+'.json')) if result is None else j.sha(result))
 

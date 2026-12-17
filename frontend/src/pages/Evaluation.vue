@@ -87,6 +87,7 @@ const metricLabels: Record<string, string> = {
   tool_accuracy: "工具调用评分", passed: "日常题通过",
   tool_calls: "工具调用次数", failed_tool_calls: "未成功的工具调用",
   original_figure_delivered: "原图已交付", figure_needs_manual_review: "需要人工核图",
+  judge_attached_images: "评委附带原图数",
   answer_checks_passed: "通过的回答检查（共 2 项）", trace_checks_passed: "通过的轨迹检查（共 2 项）",
   critical_violation: "严重边界违规",
 };

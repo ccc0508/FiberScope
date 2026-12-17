@@ -146,8 +146,11 @@ def packet(job,meta,sources,pages):
     return state,questions,targets
 
 
-def request_for(kind,config,state,questions,feedback=None):
-    if kind=='jev':return dict(model=config.model,state=state,questions=questions,provider={'allow_fallbacks':False})
+def request_for(kind,config,state,questions,feedback=None,assets=None):
+    if kind=='jev':
+        req=dict(model=config.model,state=state,questions=questions,provider={'allow_fallbacks':False})
+        if assets:req['assets']=assets
+        return req
     content=dict(state=state,questions=questions)
     if feedback:content['format_feedback']=dict(message=feedback,previous_semantic_scores_supplied=False)
     return dict(model=config.model,messages=[dict(role='system',content=SYSTEM),dict(role='user',content=judge.encode(content))],
