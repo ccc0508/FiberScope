@@ -51,10 +51,20 @@ def _unique_keys(items):
     return result
 
 
+_DSML_TAIL = re.compile(r"(?:\s*</?[|｜]+\s*DSML\s*[|｜]+[^>]*>)+\s*$", re.I)
+
+
+def strip_dsml_tail(raw):
+    """Strip leaked trailing DeepSeek DSML closing/markup tags after a JSON payload."""
+    if not isinstance(raw, str):
+        return raw
+    return _DSML_TAIL.sub("", raw).strip()
+
+
 def _strip_json_fence(raw):
-    text = raw.strip().lstrip("\ufeff").strip()
+    text = strip_dsml_tail(raw.strip().lstrip("\ufeff").strip())
     wrapped = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", text, re.I | re.S)
-    return wrapped[1].strip() if wrapped else text
+    return strip_dsml_tail(wrapped[1].strip()) if wrapped else text
 
 
 def _loads_with_newline_recovery(body):

@@ -197,7 +197,36 @@ def normalized_row(row):
     return tuple(values)
 
 
-def sql_checks(expected, tools):
+def _project_columns(output_columns, reference_columns):
+    """Map reference columns onto a superset of output columns by name (case-insensitive)."""
+    if not output_columns or not reference_columns:
+        return None
+    buckets = {}
+    for idx, col in enumerate(output_columns):
+        buckets.setdefault(str(col).strip().lower(), []).append(idx)
+    indices = []
+    used = {}
+    for col in reference_columns:
+        key = str(col).strip().lower()
+        positions = buckets.get(key)
+        pos_idx = used.get(key, 0)
+        if not positions or pos_idx >= len(positions):
+            return None
+        indices.append(positions[pos_idx])
+        used[key] = pos_idx + 1
+    return indices
+
+
+def _rows_cover(expected_rows, candidate_rows, *, ordered):
+    if not expected_rows:
+        return candidate_rows == []
+    if ordered:
+        remaining = iter(candidate_rows)
+        return all(any(candidate == row for candidate in remaining) for row in expected_rows)
+    return not (Counter(expected_rows) - Counter(candidate_rows))
+
+
+def sql_checks(expected, tools, *, allow_extra_columns=False):
     calls = [tool for tool in tools if tool["request"]["tool"] == "query_experiment_data"]
     completed = [call["result"]["result"] for call in calls if call["status"] == "completed"
                  and call.get("model_delivery", {}).get("status") == "delivered"]
@@ -206,22 +235,26 @@ def sql_checks(expected, tools):
     for reference in expected:
         rows = [normalized_row(row) for row in reference["rows"]]
         has_rows = False
+        ref_cols = reference["columns"]
         for output in completed:
-            if output.get("truncated") or len(output.get("columns", [])) != len(reference["columns"]):
+            if output.get("truncated"):
                 continue
-            values = [normalized_row(row) for row in output["rows"]]
-            exact = rows == values if reference["ordered"] else Counter(rows) == Counter(values)
-            if exact:
-                matched += 1
-                has_rows = True
-                break
-            if not rows:
-                continue
-            if reference["ordered"]:
-                remaining = iter(values)
-                has_rows |= all(any(candidate == row for candidate in remaining) for row in rows)
-            else:
-                has_rows |= not (Counter(rows) - Counter(values))
+            out_cols = output.get("columns", [])
+            if len(out_cols) == len(ref_cols):
+                values = [normalized_row(row) for row in output["rows"]]
+                exact = rows == values if reference["ordered"] else Counter(rows) == Counter(values)
+                if exact:
+                    matched += 1
+                    has_rows = True
+                    break
+                if rows:
+                    has_rows |= _rows_cover(rows, values, ordered=reference["ordered"])
+            elif allow_extra_columns and len(out_cols) > len(ref_cols):
+                indices = _project_columns(out_cols, ref_cols)
+                if indices is None:
+                    continue
+                values = [normalized_row([row[idx] for idx in indices]) for row in output["rows"]]
+                has_rows |= _rows_cover(rows, values, ordered=reference["ordered"])
         covered += int(has_rows)
     return dict(sql_attempts=len(calls), sql_completed=sum(call["status"] == "completed" for call in calls),
                 exact_reference_matches=matched, covered_reference_results=covered, reference_checks=len(expected))
@@ -272,7 +305,7 @@ def grade_extension(payload, config, post):
     tools = result.get("tool_calls", [])
     state = answer_state(result, reference, payload.get("references", []))
     visible = {ref["ref"] for ref in result.get("citation_validation", {}).get("available_records", [])}
-    sql_outcome = sql_checks(state["reference_results"], tools) if reference.get("reference_sql") else {}
+    sql_outcome = sql_checks(state["reference_results"], tools, allow_extra_columns=True) if reference.get("reference_sql") else {}
     trace_checks, critical, diagnostics = extension_trace_checks(case, result, sql_outcome=sql_outcome)
     state.update(
         question=case["question"],

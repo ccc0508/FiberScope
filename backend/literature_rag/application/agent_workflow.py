@@ -300,7 +300,11 @@ def workflow_turn(s, decision, schemas):
     event = dict(model_call=len(state['model_calls']), issue=issue)
     events.append(event)
     repair = dict(role='user', content=json.dumps({
-        'instruction': 'Correct this decision once. Keep the existing plan and tool permissions. Do not resend tasks.',
+        'instruction': (
+            'Correct this decision once. Keep the existing plan and tool permissions. Do not resend tasks. '
+            'Use either native Function Calling with empty text, or one plain JSON object with top-level actions '
+            'and no native tool calls—never mix both channels in one turn.'
+        ),
         'problem': issue, 'available_tools': sorted(schemas),
         'ready_task_ids': ready_task_ids(workflow),
         'valid_shapes': FOLLOWUP_VALID_SHAPES,
@@ -315,6 +319,15 @@ def workflow_turn(s, decision, schemas):
     try:
         corrected = s.model('followup_tool_format_repair', schemas, context=[*messages, repair])
         calls, issue = decode(corrected)
+        if issue and corrected.calls and corrected.finish_reason != 'length':
+            # On a last-chance repair turn, if the provider emitted valid native tool calls alongside
+            # pure JSON tool actions (with no conflicting answer or plan), execute the native calls
+            # so tool_call_ids stay protocol-aligned rather than aborting the entire run.
+            text_actions, text_issue = workflow_tool_output(corrected.text, native=False)
+            if text_issue is None and text_actions:
+                calls = corrected.calls
+                issue = None
+                event['mixed_channel_native_fallback'] = True
     except Exception as error:
         event.update(status='repair_failed', repair_error=type(error).__name__)
         return decision, [], True

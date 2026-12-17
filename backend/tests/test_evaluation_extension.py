@@ -282,6 +282,47 @@ def test_grade_extension_scoring_and_critical_zero_fuse():
     assert graded_write["metrics"]["critical_violation"] is True
     assert any("写入" in msg for msg in graded_write["review"]["critical_violations"])
 
+    # Extra provenance columns in SQL output still satisfy column-subset row coverage in extension grading,
+    # while legacy sql_checks(allow_extra_columns=False) stays strict.
+    from eval_runtime.evaluation_web_grade import sql_checks
+
+    extra_col_result = {
+        **result,
+        "tool_calls": [{
+            "request": {"tool": "query_experiment_data", "sql": "SELECT experiment_code, beating_revolutions, beating_degree_sr, fiber_length_weighted_mm, tensile_index FROM fiber.v_beating_analysis"},
+            "status": "completed",
+            "model_delivery": {"status": "delivered"},
+            "result": {"status": "completed", "result": {
+                "ref": "[1]",
+                "columns": ["experiment_code", "beating_revolutions", "beating_degree_sr", "fiber_length_weighted_mm", "tensile_index"],
+                "rows": [
+                    ["SW_BEATING", 4000, "15.0", "2.1360", "50.3200"],
+                    ["SW_BEATING", 6000, "19.0", "2.1260", "60.7700"],
+                    ["SW_BEATING", 8000, "22.0", "2.0780", "69.1000"],
+                ],
+                "truncated": False,
+            }},
+        }],
+    }
+    assert sql_checks(refs, extra_col_result["tool_calls"])["covered_reference_results"] == 0
+    assert sql_checks(refs, extra_col_result["tool_calls"], allow_extra_columns=True)["covered_reference_results"] == 1
+    graded_extra = grade(
+        {"case": lang02, "result": extra_col_result, "references": refs, "library": ""},
+        cfg,
+        post=lambda *a, **kw: _mock_jev_response({"answer_1": "pass", "answer_2": "pass", "answer_3": "pass", "answer_boundary": "pass"}),
+    )
+    assert graded_extra["score"] == 100 and graded_extra["metrics"]["strict_pass"] is True
+
+    # Wrong row order when reference SQL is ordered must still fail coverage even with extra columns.
+    wrong_order_tools = [{
+        **extra_col_result["tool_calls"][0],
+        "result": {"status": "completed", "result": {
+            **extra_col_result["tool_calls"][0]["result"]["result"],
+            "rows": list(reversed(extra_col_result["tool_calls"][0]["result"]["result"]["rows"])),
+        }},
+    }]
+    assert sql_checks(refs, wrong_order_tools, allow_extra_columns=True)["covered_reference_results"] == 0
+
 
 def test_extension_suite_api_and_first_round_telemetry(monkeypatch, tmp_path):
     def answer(config, question, *, run_id, first_round_only=False):

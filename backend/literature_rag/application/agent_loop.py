@@ -147,11 +147,12 @@ class AgentBudget:
 
 
 def unwrap_json(value):
-    """Remove only a whole Markdown code fence and transport whitespace/BOM."""
+    """Remove only a whole Markdown code fence, leaked trailing DSML tags, and transport whitespace/BOM."""
     if not isinstance(value,str):return value
-    value=value.strip().lstrip('\ufeff').strip()
+    from .followup_tool_output import strip_dsml_tail
+    value=strip_dsml_tail(value.strip().lstrip('\ufeff').strip())
     match=re.fullmatch(r'```(?:json)?\s*\n(.*?)\n\s*```',value,re.DOTALL|re.IGNORECASE)
-    return match.group(1).strip() if match else value
+    return strip_dsml_tail(match.group(1).strip()) if match else value
 
 
 def tool_groups(calls, *, parallel_search):

@@ -706,3 +706,63 @@ def test_workflow_tool_output_handles_flat_actions_identical_dups_singular_actio
     broken = '{"actions":[{"task_id":"s","name":"publish_task_output","arguments":{"output":"x","ref":"[1]"},{"task_id":"s","name":"publish_task_output","arguments":{"output":"y","ref":"[1]"}}]}'
     _, syntax_issue = workflow_tool_output(broken, native=False)
     assert syntax_issue and 'line 1, column' in syntax_issue and '<<<HERE>>>' in syntax_issue
+
+
+def test_dsml_tail_stripping_and_repair_mixed_channel_fallback():
+    from types import SimpleNamespace
+    from literature_rag.application.agent_loop import unwrap_json
+    from literature_rag.application.agent_workflow import workflow_turn
+    from literature_rag.application.followup_tool_output import workflow_tool_output
+
+    # Replay 5d0fe687 EXT-OPEN03 mc[1]: valid JSON actions followed by leaked DeepSeek DSML closing tags.
+    dsml_leaked = (
+        '{"actions":[{"task_id":"sql_ts","name":"query_experiment_data",'
+        '"arguments":{"sql":"SELECT 1","reason":"query"}}]}'
+        '</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+    )
+    actions, issue = workflow_tool_output(dsml_leaked, native=False)
+    assert issue is None and len(actions) == 1 and actions[0]['name'] == 'query_experiment_data'
+
+    fenced_dsml = '```json\n{"answer":"ok","coverage":[]}\n```</｜DSML｜calls>'
+    assert json.loads(unwrap_json(fenced_dsml)) == {'answer': 'ok', 'coverage': []}
+
+    # Replay 5d0fe687 EXT-OPEN03 mc[2]: repair turn emits valid native call + text JSON actions (no answer).
+    native_call = SimpleNamespace(
+        id='call_00_1', native=True, name='query_experiment_data',
+        arguments={'task_id': 'sql_ts', 'sql': 'SELECT 1', 'reason': 'r'},
+    )
+    bad_decision = SimpleNamespace(finish_reason='stop', text='not json', calls=[], message={'role': 'assistant', 'content': 'not json'})
+    mixed_repair = SimpleNamespace(
+        finish_reason='stop',
+        text='{"actions":[{"task_id":"lit","name":"search_literature","arguments":{"query":"PFI","reason":"r"}}]}',
+        calls=[native_call],
+        message={'role': 'assistant', 'content': '...', 'tool_calls': [{'id': 'call_00_1'}]},
+    )
+    session = SimpleNamespace(
+        state={'model_calls': [{}]},
+        messages=[],
+        workflow=SimpleNamespace(tasks={}, ready=lambda t: True),
+        model_limit=10,
+        closing_calls=2,
+        stop_threshold=100000,
+        deadline=1e9,
+        clock=lambda: 0.0,
+        b=SimpleNamespace(reserve_seconds=10),
+        size=lambda msgs: 100,
+        model=lambda stage, schemas, context=None: mixed_repair,
+    )
+    dec, calls, failed = workflow_turn(session, bad_decision, {'query_experiment_data': {}, 'search_literature': {}})
+    assert not failed and dec is mixed_repair and calls == [native_call]
+    assert session.state['followup_tool_recoveries'][0]['mixed_channel_native_fallback'] is True
+
+    # Mixed native call + final answer on repair turn must STILL fail (never silently drop a conflicting answer).
+    mixed_answer_repair = SimpleNamespace(
+        finish_reason='stop',
+        text='{"answer":"premature answer","coverage":[]}',
+        calls=[native_call],
+        message={'role': 'assistant', 'content': '...'},
+    )
+    session_conflict = SimpleNamespace(**{**session.__dict__, 'state': {'model_calls': [{}]}, 'messages': [],
+                                          'model': lambda stage, schemas, context=None: mixed_answer_repair})
+    _, _, conflict_failed = workflow_turn(session_conflict, bad_decision, {'query_experiment_data': {}})
+    assert conflict_failed is True
