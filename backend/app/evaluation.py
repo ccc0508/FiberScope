@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .agent_answer import run_agent_answer, track_agent_processes
 from .evaluation_catalog import (
-    GROUPS, ROOT, Suite, cases, database_snapshot, fingerprint, holdout_cases, read_json, runtime_manifest, runtime_matches,
+    GROUPS, ROOT, Suite, cases, database_snapshot, extension_cases, fingerprint, holdout_cases, read_json, runtime_manifest, runtime_matches,
 )
 from .evaluation_telemetry import TELEMETRY_VERSION, breakdown, observations
 from .literature import LiteratureSettings
@@ -390,7 +390,7 @@ class EvaluationQueue:
         missing = db.execute("""SELECT id, spec, answer FROM evaluations WHERE batch=? AND answer IS NOT NULL
             AND json_extract(telemetry, '$.version') IS NOT ? AND (? IS NULL OR id=?)""",
                              (batch, TELEMETRY_VERSION, key, key)).fetchall()
-        references = {item["id"]: item for item in cases()} if missing else {}
+        references = {item["id"]: item for item in (*cases(), *extension_cases())} if missing else {}
         for row in missing:
             spec = json.loads(row["spec"])
             reference = planning_reference(spec, references.get(row["id"]))
@@ -494,7 +494,7 @@ class EvaluationQueue:
         private = run["suite"] == "holdout"
         first_round = run["run_mode"] == "first_round"
         candidate = None if private or spec["reference"].get("intent_requirements") else next(
-            (case for case in cases() if case["id"] == key), None)
+            (case for case in (*cases(), *extension_cases()) if case["id"] == key), None)
         return dict(**self.summary(row, first_round=first_round, batch_active=batch_active),
                     question=spec["question"], reference={} if private else planning_reference(spec, candidate),
                     reference_results=[] if private else snapshot.get("references", {}).get(key, []),
@@ -529,8 +529,8 @@ class EvaluationQueue:
             else:
                 rows = [row for row in rows if answer_complete(row["answer"], first_round=False)]
         else:
-            if first_round and (parent["suite"] != "regression" or self.config.agent_architecture != "single"):
-                raise HTTPException(422, "仅首轮评测适用于单 Agent 的开发回归题。")
+            if first_round and (parent["suite"] not in {"regression", "extension"} or self.config.agent_architecture != "single"):
+                raise HTTPException(422, "仅首轮评测适用于单 Agent 的开发回归或开发扩展题。")
             rows = [row for row in rows if row_can_retry(row, first_round=first_round)]
         if not rows:
             raise HTTPException(422, "没有符合条件的题目。")
@@ -690,8 +690,11 @@ class EvaluationQueue:
         try:
             config = self.config
             spec = json.loads(row["spec"])
-            uses_database = not first_round and (spec["group"] in {"sql", "mixed"}
-                                                or bool(spec.get("reference", {}).get("reference_sql")))
+            uses_database = not first_round and (
+                spec["group"] in {"sql", "mixed"}
+                or bool(spec.get("reference", {}).get("reference_sql"))
+                or bool((spec.get("reference", {}).get("trace_rules") or {}).get("require_sql_catalog"))
+            )
             frozen = json.loads(row["manifest"])
             manifest = runtime_manifest(config)
             if not runtime_matches(frozen, manifest):
@@ -804,6 +807,8 @@ def router(config=None, admin_token=None):
     def catalog_cases(suite):
         if suite == "regression":
             return list(cases())
+        if suite == "extension":
+            return list(extension_cases())
         if not holdout_dir:
             raise HTTPException(404, "此部署未配置 Holdout 题库。")
         try:
@@ -838,15 +843,15 @@ def router(config=None, admin_token=None):
     def catalog(suite: Suite = "regression"):
         pool = catalog_cases(suite)
         return dict(groups={key: name for key, name in GROUPS.items() if any(case["group"] == key for case in pool)},
-                    suite=suite, available_suites=["regression", "holdout"] if holdout_dir else ["regression"],
+                    suite=suite, available_suites=["regression", "extension", "holdout"] if holdout_dir else ["regression", "extension"],
                     cases=[{k: case[k] for k in ("id", "group", "category", "question")} for case in pool],
                     manifest=runtime_manifest(config), max_concurrent_cases=MAX_CONCURRENT_CASES)
 
     @routes.post("/runs", status_code=202)
     def create(selection: RunSelection):
         if selection.run_mode == "first_round":
-            if selection.suite != "regression" or config.agent_architecture != "single":
-                raise HTTPException(422, "仅首轮评测适用于单 Agent 的开发回归题。")
+            if selection.suite not in {"regression", "extension"} or config.agent_architecture != "single":
+                raise HTTPException(422, "仅首轮评测适用于单 Agent 的开发回归或开发扩展题。")
         else:
             require_jev_key()
         pool = catalog_cases(selection.suite)

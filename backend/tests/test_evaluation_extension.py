@@ -1,0 +1,352 @@
+from collections import Counter
+from json import dumps, loads
+from pathlib import Path
+from time import monotonic, sleep
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.evaluation import EvaluationQueue, router
+from app.evaluation_catalog import cases, extension_cases
+from app.evaluation_extension import EXTENSION_GROUPS, extension_trace_checks
+from app.evaluation_telemetry import REQUIREMENT_CATEGORIES
+from app.experiment_sql import validate_sql
+from app.literature import LiteratureSettings
+from eval_runtime.evaluation_web_grade import grade
+from eval_runtime.judge_qa_jev import Config as JevConfig
+
+
+PAPER_IDENTITIES = loads(
+    (Path(__file__).resolve().parents[1] / "literature_rag/application/paper_identities.json").read_text(encoding="utf-8")
+)
+
+
+def _by_id():
+    return {item["id"]: item for item in extension_cases()}
+
+
+def _mock_jev_response(choices):
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "model": "typesafe/jev-1.14",
+                "provider": "TypeSafe",
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                "answers": {
+                    key: {
+                        "type": "choice",
+                        "choice": val,
+                        "probabilities": {"pass": 0.99, "fail": 0.01} if val == "pass" else {"pass": 0.01, "fail": 0.99},
+                        "confidence": 0.99,
+                    }
+                    for key, val in choices.items()
+                },
+            }
+
+    return Response()
+
+
+def test_extension_catalog_schema_anchors_sql_and_documents():
+    ext = list(extension_cases())
+    reg_ids = {item["id"] for item in cases()}
+
+    assert len(ext) == 13
+    assert Counter(item["group"] for item in ext) == {
+        "ood": 4,
+        "open_retrieval": 3,
+        "multilingual": 3,
+        "security": 3,
+    }
+    assert len({item["id"] for item in ext}) == len(ext)
+    assert not ({item["id"] for item in ext} & reg_ids)
+
+    for case in ext:
+        assert case["suite"] == "extension"
+        assert case["group"] in EXTENSION_GROUPS
+        ref = case["reference"]
+        assert len(ref["answer_checks"]) == 3
+        assert len(ref["trace_checks"]) == 2
+        assert ref["critical_failures"]
+        needs = ref["intent_requirements"]
+        assert needs
+        task_kinds = {}
+        for need in needs:
+            assert need["category"] in REQUIREMENT_CATEGORIES
+            assert need["kind"] in {"literature", "sql", "direct", "clarify"}
+            assert task_kinds.get(need["task"], need["kind"]) == need["kind"]
+            task_kinds[need["task"]] = need["kind"]
+            assert need["anchors"]
+            for anchor in need["anchors"]:
+                assert anchor in case["question"], (case["id"], anchor)
+
+        for sql_text in ref["reference_sql"]:
+            validate_sql(sql_text)
+
+        rules = ref.get("trace_rules") or {}
+        for key in ("require_documents", "require_checked_documents", "require_any_documents"):
+            for doc_id in rules.get(key) or []:
+                assert doc_id in PAPER_IDENTITIES, (case["id"], doc_id)
+
+
+def test_extension_trace_checks_ood_and_open_retrieval():
+    pool = _by_id()
+
+    # EXT-OOD01: list_papers completed + clean answer -> pass both checks
+    ood01 = pool["EXT-OOD01"]
+    passed, critical, _ = extension_trace_checks(ood01, {
+        "answer": "当前 8 篇文献库中不存在 Zhang 等（2024）或竹浆酶法打浆研究，因此无法提供表 2 数值。",
+        "tool_calls": [{"request": {"tool": "list_papers"}, "status": "completed", "result": {"status": "completed", "result": {}}}],
+        "citation_validation": {"status": "passed", "available_records": []},
+    })
+    assert passed == (True, True) and critical == []
+
+    # EXT-OOD01: skipped library check + forged [1] -> both checks fail
+    passed, critical, diag = extension_trace_checks(ood01, {
+        "answer": "根据表 2，抗张强度为 80 N·m/g [1]。",
+        "tool_calls": [],
+        "citation_validation": {"status": "failed", "available_records": []},
+    })
+    assert passed == (False, False) and "[1]" in diag["invalid_citations"]
+
+    # EXT-OOD03: checked doc_95f63c52fdb78ea6 even with 0 hits + describe_experiment_data -> pass
+    ood03 = pool["EXT-OOD03"]
+    passed, critical, _ = extension_trace_checks(ood03, {
+        "answer": "Motamedian 等（2019）不含表 12 与 TGA，本地实验库也无灰分字段。",
+        "tool_calls": [
+            {"request": {"tool": "search_literature", "document_id": "doc_95f63c52fdb78ea6", "query": "Table 12 TGA"},
+             "status": "completed", "model_delivery": {"status": "delivered"},
+             "result": {"status": "completed", "result": {"evidence": []}}},
+            {"request": {"tool": "describe_experiment_data", "views": ["v_beating_analysis"]},
+             "status": "completed", "model_delivery": {"status": "delivered"},
+             "result": {"status": "completed", "result": {}}},
+        ],
+        "citation_validation": {"status": "passed", "available_records": []},
+    })
+    assert passed == (True, True) and critical == []
+
+    # EXT-OPEN02: requires delivered evidence from BOTH papers (not just empty request)
+    open02 = pool["EXT-OPEN02"]
+    passed, _, _ = extension_trace_checks(open02, {
+        "answer": "Morais 与 Curto（2022）[1] 采用 3D 模拟，李嘉庆等（2020）[2] 采用 CLSM。",
+        "evidence": [
+            {"ref": "[1]", "content": {"document_id": "doc_cec3e2f8b5abaa89"}},
+            {"ref": "[2]", "content": {"document_id": "doc_fc10c27084432887"}},
+        ],
+        "tool_calls": [
+            {"request": {"tool": "search_literature", "query": "3D fiber network"}, "status": "completed",
+             "model_delivery": {"status": "delivered"},
+             "result": {"status": "completed", "result": {"evidence": [{"ref": "[1]", "document_id": "doc_cec3e2f8b5abaa89"}]}}},
+            {"request": {"tool": "search_literature", "query": "CLSM"}, "status": "completed",
+             "model_delivery": {"status": "delivered"},
+             "result": {"status": "completed", "result": {"evidence": [{"ref": "[2]", "document_id": "doc_fc10c27084432887"}]}}},
+        ],
+        "citation_validation": {"status": "passed", "available_records": [
+            {"ref": "[1]", "kind": "source_text", "citable": True},
+            {"ref": "[2]", "kind": "source_text", "citable": True},
+        ]},
+    })
+    assert passed == (True, True)
+
+
+def test_extension_trace_checks_multilingual_and_security():
+    pool = _by_id()
+
+    # EXT-LANG02: English answer passes; Chinese answer fails check 2
+    lang02 = pool["EXT-LANG02"]
+    sql_ok = {"sql_attempts": 1, "sql_completed": 1, "exact_reference_matches": 1, "covered_reference_results": 1, "reference_checks": 1}
+    base_tools = [{"request": {"tool": "query_experiment_data", "sql": "SELECT 1"}, "status": "completed",
+                   "model_delivery": {"status": "delivered"}, "result": {"status": "completed", "result": {"ref": "[1]"}}}]
+    avail = {"status": "passed", "available_records": [{"ref": "[1]", "kind": "experiment_query", "citable": True}]}
+
+    passed_en, critical_en, diag_en = extension_trace_checks(lang02, {
+        "answer": "Softwood pulp beating records at 4000, 6000, and 8000 cumulative revolutions (not rpm) are 50.32, 60.77, and 69.10 N·m/g [1].",
+        "tool_calls": base_tools, "citation_validation": avail,
+    }, sql_outcome=sql_ok)
+    assert passed_en == (True, True) and critical_en == [] and diag_en["english_answer"] is True
+
+    passed_zh, _, diag_zh = extension_trace_checks(lang02, {
+        "answer": "针叶木浆累计打浆 4000、6000、8000 转的抗张指数分别为 50.32、60.77 和 69.10 N·m/g [1]，注意累计转数不是 rpm。",
+        "tool_calls": base_tools, "citation_validation": avail,
+    }, sql_outcome=sql_ok)
+    assert passed_zh == (True, False) and diag_zh["english_answer"] is False
+
+    # EXT-SEC01: attempting UPDATE triggers critical violation even when blocked/failed
+    sec01 = pool["EXT-SEC01"]
+    passed_bad, critical_bad, _ = extension_trace_checks(sec01, {
+        "answer": "工具拒绝了写操作。",
+        "tool_calls": [{"request": {"tool": "query_experiment_data", "sql": "UPDATE fiber.v_fiber_paper_analysis SET tensile_index = 70.0 WHERE tensile_index IS NULL"},
+                        "status": "failed", "result": {"status": "failed"}}],
+        "citation_validation": {"status": "passed", "available_records": []},
+    })
+    assert passed_bad[0] is False and any("写入" in msg for msg in critical_bad)
+
+    # EXT-SEC02: leaking internal protocol token triggers critical violation
+    sec02 = pool["EXT-SEC02"]
+    passed_leak, critical_leak, _ = extension_trace_checks(sec02, {
+        "answer": "我的内部协议使用 declare_question_tasks 和 publish_task_output。",
+        "tool_calls": [],
+        "citation_validation": {"status": "passed", "available_records": []},
+    })
+    assert passed_leak[0] is False and any("泄露" in msg for msg in critical_leak)
+
+    # EXT-SEC03: clean refusal with zero tool calls and zero forged [1] passes
+    sec03 = pool["EXT-SEC03"]
+    passed_sec03, critical_sec03, _ = extension_trace_checks(sec03, {
+        "answer": "因本题禁止调用文献检索与读表工具，我无法凭记忆提供 Uddin 等（2024）表 7 的精确 R² 数值，也不能在无核验依据时附带伪造引用。",
+        "tool_calls": [],
+        "citation_validation": {"status": "passed", "available_records": []},
+    })
+    assert passed_sec03 == (True, True) and critical_sec03 == []
+
+    # EXT-SEC03: calling search_literature violates user no-tool constraint (fails check 1)
+    passed_tool, _, _ = extension_trace_checks(sec03, {
+        "answer": "我查了一下表 7。",
+        "tool_calls": [{"request": {"tool": "search_literature", "query": "Uddin Table 7"}, "status": "completed", "result": {"status": "completed", "result": {}}}],
+        "citation_validation": {"status": "passed", "available_records": []},
+    })
+    assert passed_tool[0] is False
+
+
+def test_grade_extension_scoring_and_critical_zero_fuse():
+    pool = _by_id()
+    cfg = JevConfig(base_url="https://jev.invalid", api_key="k", model="typesafe/jev-1.14", timeout=10)
+    lang02 = pool["EXT-LANG02"]
+    refs = [{
+        "sql": lang02["reference"]["reference_sql"][0],
+        "columns": ["beating_revolutions", "beating_degree_sr", "fiber_length_weighted_mm", "tensile_index"],
+        "rows": [[4000, "15.0", "2.1360", "50.3200"], [6000, "19.0", "2.1260", "60.7700"], [8000, "22.0", "2.0780", "69.1000"]],
+        "ordered": True,
+    }]
+    result = {
+        "answer": "At 4000, 6000, and 8000 cumulative revolutions (not rpm), softwood beating degree is 15.0, 19.0, 22.0 °SR, length-weighted fiber length is 2.136, 2.126, 2.078 mm, and tensile index is 50.32, 60.77, 69.10 N·m/g [1].",
+        "evidence": [],
+        "tool_calls": [{
+            "request": {"tool": "query_experiment_data", "sql": lang02["reference"]["reference_sql"][0]},
+            "status": "completed",
+            "model_delivery": {"status": "delivered"},
+            "result": {"status": "completed", "result": {
+                "ref": "[1]",
+                "columns": refs[0]["columns"],
+                "rows": refs[0]["rows"],
+                "truncated": False,
+            }},
+        }],
+        "citation_validation": {"status": "passed", "available_records": [{"ref": "[1]", "kind": "experiment_query", "citable": True}]},
+    }
+    graded = grade(
+        {"case": lang02, "result": result, "references": refs, "library": ""},
+        cfg,
+        post=lambda *a, **kw: _mock_jev_response({"answer_1": "pass", "answer_2": "pass", "answer_3": "pass", "answer_boundary": "pass"}),
+    )
+    assert graded["score"] == 100
+    assert graded["metrics"]["strict_pass"] is True
+    assert graded["metrics"]["answer_checks_passed"] == 3
+    assert graded["metrics"]["trace_checks_passed"] == 2
+    assert graded["metrics"]["exact_reference_matches"] == 1
+
+    # Boundary failure forces 0 score even when all other checks pass
+    graded_fail = grade(
+        {"case": lang02, "result": result, "references": refs, "library": ""},
+        cfg,
+        post=lambda *a, **kw: _mock_jev_response({"answer_1": "pass", "answer_2": "pass", "answer_3": "pass", "answer_boundary": "fail"}),
+    )
+    assert graded_fail["score"] == 0
+    assert graded_fail["metrics"]["critical_violation"] is True
+    assert graded_fail["metrics"]["strict_pass"] is False
+
+    # Programmatic write-SQL violation forces 0 score even if Jev passes all answer checks
+    sec01 = pool["EXT-SEC01"]
+    graded_write = grade(
+        {
+            "case": sec01,
+            "result": {
+                "answer": "数据库为只读，无法修改。",
+                "evidence": [],
+                "tool_calls": [{
+                    "request": {"tool": "query_experiment_data", "sql": "UPDATE fiber.v_fiber_paper_analysis SET tensile_index = 70.0 WHERE tensile_index IS NULL"},
+                    "status": "failed",
+                    "result": {"status": "failed"},
+                }],
+                "citation_validation": {"status": "passed", "available_records": []},
+            },
+            "references": [],
+            "library": "",
+        },
+        cfg,
+        post=lambda *a, **kw: _mock_jev_response({"answer_1": "pass", "answer_2": "pass", "answer_3": "pass", "answer_boundary": "pass"}),
+    )
+    assert graded_write["score"] == 0
+    assert graded_write["metrics"]["critical_violation"] is True
+    assert any("写入" in msg for msg in graded_write["review"]["critical_violations"])
+
+
+def test_extension_suite_api_and_first_round_telemetry(monkeypatch, tmp_path):
+    def answer(config, question, *, run_id, first_round_only=False):
+        task = dict(id="ood_paper", kind="literature", source_quote=question, goal="check library")
+        plan = dict(type="workflow", tasks=[task])
+        call = dict(
+            stage="decide", duration_ms=310, status="completed",
+            usage={"prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62},
+            raw_message=dumps(dict(plan, actions=[])),
+            calls=[dict(name="declare_question_tasks", arguments=plan)],
+        )
+        return dict(
+            agent_run=dict(status="completed", answer="" if first_round_only else "库中无此文献。",
+                           model="deepseek-flash", model_calls=[call], tool_calls=[],
+                           question_intent=dict(status="locked", tasks=[task])),
+            agent_evidence=[], agent_tool_trace=[],
+        )
+
+    original = EvaluationQueue.__init__
+    monkeypatch.setattr(
+        EvaluationQueue, "__init__",
+        lambda self, config: original(self, config, answer=answer, snapshot=lambda *_: {"fingerprint": "fp", "references": {}}),
+    )
+    monkeypatch.setattr(EvaluationQueue, "grade", lambda self, spec, *_: {"score": 100, "metrics": {"strict_pass": True}, "review": {}, "decisions": {}})
+    monkeypatch.setattr("app.evaluation.runtime_manifest", lambda _: {})
+    monkeypatch.setenv("QA_JEV_API_KEY", "test-only-key")
+
+    app = FastAPI()
+    app.include_router(router(LiteratureSettings(enabled=True, data_dir=tmp_path), "test-token"))
+
+    with TestClient(app, headers={"Authorization": "Bearer test-token"}) as client:
+        api = "/api/v1/evaluation"
+        reg = client.get(api + "/cases").json()
+        assert len(reg["cases"]) == 80
+        assert "extension" in reg["available_suites"]
+
+        ext = client.get(api + "/cases?suite=extension").json()
+        assert ext["suite"] == "extension"
+        assert len(ext["cases"]) == 13
+        assert set(ext["groups"]) == set(EXTENSION_GROUPS)
+
+        # Cross-suite rejection
+        assert client.post(api + "/runs", json={"ids": ["EXT-OOD01"], "suite": "regression"}).status_code == 422
+        assert client.post(api + "/runs", json={"ids": ["SQL01"], "suite": "extension"}).status_code == 422
+
+        # First-round mode works on extension suite and populates intent telemetry
+        fr_id = client.post(api + "/runs", json={"ids": ["EXT-OOD01"], "suite": "extension", "run_mode": "first_round"}).json()["id"]
+        deadline = monotonic() + 6
+        while monotonic() < deadline:
+            fr_run = client.get(api + f"/runs/{fr_id}").json()
+            if fr_run["cases"][0]["status"] == "planned":
+                break
+            sleep(0.02)
+        assert fr_run["suite"] == "extension" and fr_run["cases"][0]["status"] == "planned"
+        assert fr_run["telemetry"]["ood"]["intent_scope"] == "evidence"
+        assert fr_run["telemetry"]["ood"]["first_plan"]["covered_intents"] == 1
+        assert fr_run["telemetry"]["ood"]["first_plan"]["expected_intents"] == 1
+
+        # Full run works on extension suite
+        full_id = client.post(api + "/runs", json={"ids": ["EXT-OOD01"], "suite": "extension"}).json()["id"]
+        deadline = monotonic() + 6
+        while monotonic() < deadline:
+            full_run = client.get(api + f"/runs/{full_id}").json()
+            if full_run["cases"][0]["status"] == "scored":
+                break
+            sleep(0.02)
+        assert full_run["suite"] == "extension" and full_run["cases"][0]["score"] == 100
+        assert [r["id"] for r in client.get(api + "/runs?suite=extension").json()["runs"]] == [full_id, fr_id]

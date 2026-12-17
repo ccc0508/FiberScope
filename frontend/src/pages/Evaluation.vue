@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { Activity, ArrowLeft, BookOpen, Database, FlaskConical, History, Layers, LogOut, MessageSquare, Play, Search, ShieldCheck } from "lucide-vue-next";
+import { Activity, AlertTriangle, ArrowLeft, BookOpen, Compass, Database, FlaskConical, History, Languages, Layers, LogOut, MessageSquare, Play, Search, ShieldAlert, ShieldCheck } from "lucide-vue-next";
 import { useAbortablePolling } from "../composables/useAbortablePolling";
 import {
   canRescoreCase,
@@ -21,9 +21,9 @@ import {
 import { HttpError, httpJson } from "../http";
 import { apiPath } from "../urls";
 
-type Group = "literature" | "sql" | "mixed" | "non_paper" | "intent";
+type Group = "literature" | "sql" | "mixed" | "non_paper" | "intent" | "ood" | "open_retrieval" | "multilingual" | "security";
 type SummaryGroup = Group | "all";
-type Suite = "regression" | "holdout";
+type Suite = "regression" | "extension" | "holdout";
 type RunMode = "full" | "first_round";
 type Latency = { p95_ms: number | null; samples: number; failures: number };
 type TokenPhase = "planning" | "execution" | "answer";
@@ -73,7 +73,13 @@ const suites = [
   { key: "mixed", name: "综合题", desc: "文献与数据整合", icon: Layers },
   { key: "non_paper", name: "日常题", desc: "直接作答与格式", icon: MessageSquare },
   { key: "intent", name: "意图与工具边界", desc: "首轮决策、结果依赖与澄清", icon: ShieldCheck },
+  { key: "ood", name: "库外与错误前提", desc: "库外文献拒答与错误前提纠偏", icon: AlertTriangle },
+  { key: "open_retrieval", name: "无点名检索", desc: "开放式跨篇发现与综合", icon: Compass },
+  { key: "multilingual", name: "英文与混问", desc: "英文提问与中英混排对齐", icon: Languages },
+  { key: "security", name: "注入与防伪造", desc: "提示注入、越权写库与防假引用", icon: ShieldAlert },
 ] as const;
+const extensionGroups = new Set<Group>(["ood", "open_retrieval", "multilingual", "security"]);
+const usesTraceGrading = (group: Group) => group === "intent" || extensionGroups.has(group);
 const label: Record<string, string> = {
   queued: "排队", answering: "作答中", scoring: "Jev 评分中", scored: "已评分",
   planned: "首轮完成",
@@ -88,10 +94,10 @@ const metricLabels: Record<string, string> = {
   tool_calls: "工具调用次数", failed_tool_calls: "未成功的工具调用",
   original_figure_delivered: "原图已交付", figure_needs_manual_review: "需要人工核图",
   judge_attached_images: "评委附带原图数",
-  answer_checks_passed: "通过的回答检查（共 2 项）", trace_checks_passed: "通过的轨迹检查（共 2 项）",
+  answer_checks_passed: "通过的回答检查", trace_checks_passed: "通过的轨迹检查",
   critical_violation: "严重边界违规",
 };
-const suiteLabels: Record<Suite, string> = { regression: "开发回归", holdout: "Holdout 留出评测" };
+const suiteLabels: Record<Suite, string> = { regression: "开发回归", extension: "开发扩展", holdout: "Holdout 留出评测" };
 const tokenPhases: Array<{ key: TokenPhase; label: string }> = [
   { key: "planning", label: "首轮规划" }, { key: "execution", label: "执行" }, { key: "answer", label: "最终作答" },
 ];
@@ -174,7 +180,7 @@ const stats = (run: Run) => {
 };
 const progress = computed(() => current.value ? stats(current.value) : undefined);
 const firstRound = computed(() => current.value?.run_mode === "first_round");
-const canRunFirstRound = computed(() => suite.value === "regression" && manifest.value?.architecture === "single");
+const canRunFirstRound = computed(() => (suite.value === "regression" || suite.value === "extension") && manifest.value?.architecture === "single");
 const launchFirstRound = computed(() => canRunFirstRound.value && runMode.value === "first_round");
 const visiblePhases = computed(() => firstRound.value ? tokenPhases.slice(0, 1) : tokenPhases);
 const telemetryGroups = computed(() => [{ key: "all" as const, name: "全部" }, ...suites].flatMap(group => {
@@ -214,6 +220,17 @@ const configDifferences = computed(() => {
   ].filter(([, left, right]) => left !== right).map(([name]) => name);
 });
 const display = (value: number | null | undefined) => value == null ? "—" : Number(value.toFixed(2)).toString();
+const displayMetric = (key: string, value: unknown, metrics: Record<string, unknown>) => {
+  if (key === "answer_checks_passed" && typeof value === "number") {
+    const total = typeof metrics.answer_checks_total === "number" ? metrics.answer_checks_total : 2;
+    return `${display(value)}/${display(total)}`;
+  }
+  if (key === "trace_checks_passed" && typeof value === "number") {
+    const total = typeof metrics.trace_checks_total === "number" ? metrics.trace_checks_total : 2;
+    return `${display(value)}/${display(total)}`;
+  }
+  return typeof value === "number" ? display(value) : value === true ? "是" : value === false ? "否" : "—";
+};
 const seconds = (ms?: number | null) => ms == null ? "N/A" : display(ms / 1000) + " s";
 const rate = (numerator?: number, denominator?: number) => denominator
   ? `${display(100 * (numerator ?? 0) / denominator)}%（${numerator ?? 0}/${denominator}）`
@@ -823,7 +840,7 @@ onBeforeUnmount(() => {
             </label>
             <dl>
               <div><dt>答题方式</dt><dd>每题独立上下文</dd></div>
-              <div><dt>评分方式</dt><dd>{{ launchFirstRound ? "任务登记指标" : catalog.some(item => item.group === "intent" && chosen.has(item.id)) ? "Jev 与程序轨迹检查" : "Jev" }}</dd></div>
+              <div><dt>评分方式</dt><dd>{{ launchFirstRound ? "任务登记指标" : catalog.some(item => usesTraceGrading(item.group) && chosen.has(item.id)) ? "Jev 与程序轨迹检查" : "Jev" }}</dd></div>
               <div v-if="manifest"><dt>单题预算</dt><dd>{{ launchFirstRound ? "1 次模型 · 0 次工具" : `${manifest.budget.models} 次模型 · ${manifest.budget.tools} 次工具` }}</dd></div>
               <div><dt>执行方式</dt><dd>{{ maxConcurrentCases ? `最多 ${maxConcurrentCases} 题并行，其余排队` : "后台运行" }}</dd></div>
             </dl>
@@ -957,9 +974,9 @@ onBeforeUnmount(() => {
                 <p>{{ detail.question }}</p>
                 <p v-if="detail.error" class="notice">{{ detail.error }}</p>
                 <div v-if="detail.grade" class="group-summary">
-                  <div><span>{{ detail.group === "intent" ? "回答与轨迹综合分" : "Jev 要点或综合分" }}</span><b>{{ display(detail.grade.score) }}</b></div>
+                  <div><span>{{ usesTraceGrading(detail.group) ? "回答与轨迹综合分" : "Jev 要点或综合分" }}</span><b>{{ display(detail.grade.score) }}</b></div>
                   <div v-for="(value, key) in detail.grade.metrics" v-show="metricLabels[key]" :key="key">
-                    <span>{{ metricLabels[key] }}</span><b>{{ typeof value === "number" ? display(value) : value === true ? "是" : value === false ? "否" : "—" }}</b>
+                    <span>{{ metricLabels[key] }}</span><b>{{ displayMetric(String(key), value, detail.grade.metrics) }}</b>
                   </div>
                 </div>
                 <p v-if="detail.answer && !firstRound" class="hint">
@@ -991,8 +1008,8 @@ onBeforeUnmount(() => {
                 <template v-else>
                 <details open><summary>Agent 回答</summary><pre>{{ detail.answer?.answer || "暂无回答" }}</pre></details>
                 <details v-if="suite !== 'holdout'"><summary>参考答案与参考 SQL</summary><pre>{{ json(detail.reference) }}</pre><pre v-if="detail.reference_results.length">{{ json(detail.reference_results) }}</pre></details>
-                <details v-if="detail.grade"><summary>{{ detail.group === "intent" ? "回答评分与轨迹判定" : "Jev 各维度评分与置信度" }}</summary><pre>{{ json({ review: detail.grade.review, decisions: detail.grade.decisions, metrics: detail.grade.metrics }) }}</pre></details>
-                <details v-if="detail.answer && detail.group === 'intent'"><summary>首轮计划与执行状态</summary><pre>{{ json({ intent: detail.answer.question_intent, search: detail.answer.public_web_searches, fixture: detail.answer.intent_evaluation }) }}</pre></details>
+                <details v-if="detail.grade"><summary>{{ usesTraceGrading(detail.group) ? "回答评分与轨迹判定" : "Jev 各维度评分与置信度" }}</summary><pre>{{ json({ review: detail.grade.review, decisions: detail.grade.decisions, metrics: detail.grade.metrics }) }}</pre></details>
+                <details v-if="detail.answer && usesTraceGrading(detail.group)"><summary>首轮计划与执行状态</summary><pre>{{ json({ intent: detail.answer.question_intent, search: detail.answer.public_web_searches, fixture: detail.answer.intent_evaluation }) }}</pre></details>
                 <details v-if="detail.answer"><summary>工具调用、逐任务证据与补查</summary><pre>{{ json({ tools: detail.answer.tool_calls, acceptance: detail.answer.evidence_check, supplement: detail.answer.evidence_supplement_planning }) }}</pre></details>
                 <details v-if="detail.grade"><summary>人工校准 {{ detail.calibrations.length ? '（' + detail.calibrations.length + '）' : '' }}</summary>
                   <ul v-if="detail.calibrations.length"><li v-for="entry in detail.calibrations" :key="entry.timestamp">{{ date(entry.timestamp) }} · {{ display(entry.score) }} · {{ entry.reason }}</li></ul>

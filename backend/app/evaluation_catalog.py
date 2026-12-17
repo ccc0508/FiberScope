@@ -16,6 +16,9 @@ from dotenv import dotenv_values
 from psycopg import sql
 from sqlglot import parse_one
 
+from .evaluation_extension import (
+    EXTENSION_GROUPS, EXTENSION_RUBRIC, FILES as EXTENSION_FILES, extension_cases,
+)
 from .evaluation_intent import FILES as INTENT_FILES, intent_cases
 from .evaluation_telemetry import REQUIREMENT_CATEGORIES
 from .experiment_sql import ALLOWED, connect, validate_sql
@@ -27,10 +30,11 @@ SQL = ROOT / "data/text-to-sql-evaluation/cases-v1.json"
 MIXED = ROOT / "data/mixed-agent-evaluation"
 DEVELOPMENT_ANNOTATIONS = ROOT / "data/agent-intent-evaluation/development-annotations-v1.json"
 GROUPS = {"literature": "文献题", "sql": "SQL 题", "mixed": "综合题", "non_paper": "日常题",
-          "intent": "意图与工具边界"}
-Suite = Literal["regression", "holdout"]
+          "intent": "意图与工具边界", **EXTENSION_GROUPS}
+Suite = Literal["regression", "extension", "holdout"]
 RUBRICS = {"literature": "FS8-rubric-v2-20261106", "sql": "sql-web-v1",
-           "mixed": "mixed-v1", "non_paper": "daily-web-v1", "intent": "workflow-v1"}
+           "mixed": "mixed-v1", "non_paper": "daily-web-v1", "intent": "workflow-v1",
+           **{key: EXTENSION_RUBRIC for key in EXTENSION_GROUPS}}
 
 
 def read_json(path):
@@ -184,7 +188,7 @@ def runtime_manifest(config):
                      ROOT / "backend/app/experiment_semantics.json",
                      *sorted((ROOT / "backend/eval_runtime").glob("*.py")),
                      PAPERS / "rubric.json", PAPERS / "sources.json", MIXED / "rubric-v1.json",
-                     DEVELOPMENT_ANNOTATIONS, *INTENT_FILES]
+                     DEVELOPMENT_ANNOTATIONS, *INTENT_FILES, *EXTENSION_FILES]
     for path in runtime_paths:
         digest.update(path.relative_to(ROOT).as_posix().encode())
         digest.update(path.read_bytes())
