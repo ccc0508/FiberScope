@@ -235,8 +235,14 @@ def grade(payload, config, post=httpx.post):
     if "holdout" in case:
         return grade_holdout(payload, config, post)
     reference, group = case["reference"], case["group"]
+    # Keep planning-only labels out of the answer judge's original rubric.
+    if reference.get("intent_requirements"):
+        reference = dict(reference, intent_requirements=[
+            {key: value for key, value in need.items() if key != "category"}
+            for need in reference["intent_requirements"]
+        ])
     if group == "intent":
-        return grade_intent(payload, config, post)
+        return grade_intent(dict(payload, case=dict(case, reference=reference)), config, post)
     outcome = {}
     if group == "literature":
         saved = paper_judge.prepare(reference, config, result=result, library=Path(payload["library"]))

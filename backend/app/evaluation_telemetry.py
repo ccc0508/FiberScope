@@ -9,6 +9,7 @@ from literature_rag.application.question_intent import PLAN_TOOL, PUBLISH_TOOL, 
 from literature_rag.application.unified_research import extract_research_submission
 
 PHASES = ("planning", "execution", "answer")
+REQUIREMENT_CATEGORIES = {"evidence", "reasoning", "output"}
 TELEMETRY_VERSION = 4
 PLANNING_STAGES = {"route", "route_format_repair", "initial_empty_retry", "initial_format_repair"}
 INITIAL_REPAIR_STAGES = {"initial_empty_retry", "initial_format_repair"}
@@ -123,7 +124,10 @@ def plan_counts(result, reference, *, accepted=False):
         if not all(need.get("optional") for need in needs):
             continue
         match(need_id, set())
-    required_intents = [need for need in expected if not need.get("optional")]
+    # Task matching still uses every requirement. Pre-classification snapshots
+    # retain their original denominator when replayed without new labels.
+    required_intents = [need for need in expected if not need.get("optional")
+                        and need.get("category", "evidence") == "evidence"]
     return dict(matched_tasks=len(assigned), recalled_tasks=matched_required, proposed_tasks=len(tasks), expected_tasks=len(required),
                 covered_intents=sum(any(covers(task, need) for task in tasks) for need in required_intents),
                 expected_intents=len(required_intents))
@@ -170,7 +174,10 @@ def dispatch_counts(result, reference):
 
 
 def observations(result, reference):
+    needs = reference.get("intent_requirements") or []
+    classified = bool(needs) and all(need.get("category") in REQUIREMENT_CATEGORIES for need in needs)
     return dict(version=TELEMETRY_VERSION, tokens=token_usage(result.get("model_calls") or []), dispatch=dispatch_counts(result, reference),
+                intent_scope="evidence" if classified else "all",
                 first_plan=plan_counts(result, reference), accepted_plan=plan_counts(result, reference, accepted=True))
 
 
@@ -194,8 +201,11 @@ def breakdown(rows, telemetry):
 def totals(entries):
     tokens = {phase: Counter() for phase in PHASES}
     dispatch = Counter()
+    scopes = set()
     plans = {key: Counter() for key in ("first_plan", "accepted_plan")}
     for entry in entries:
+        if entry["first_plan"] is not None:
+            scopes.add(entry.get("intent_scope", "all"))
         dispatch.update(entry["dispatch"])
         for phase in PHASES:
             tokens[phase].update(entry["tokens"][phase])
@@ -203,4 +213,5 @@ def totals(entries):
             if entry[key] is not None:
                 counts.update(entry[key])
                 counts["cases"] += 1
-    return dict(tokens=tokens, dispatch=dispatch, **plans)
+    return dict(tokens=tokens, dispatch=dispatch,
+                intent_scope="mixed" if len(scopes) > 1 else next(iter(scopes), None), **plans)

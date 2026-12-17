@@ -31,6 +31,7 @@ type TokenUsage = Partial<Record<"calls" | "input" | "output" | "missing_input" 
 type Counts = Partial<Record<"cases" | "matched_tasks" | "recalled_tasks" | "proposed_tasks" | "expected_tasks" | "covered_intents" |
   "expected_intents" | "dispatched" | "invalid" | "dependency_invalid" | "dependency_blocked" | "unrecorded", number>>;
 type CaseTelemetry = {
+  intent_scope?: "all" | "evidence" | "mixed" | null;
   tokens: Record<TokenPhase, TokenUsage>; dispatch: Counts; first_plan: Counts | null; accepted_plan: Counts | null;
 };
 type GroupTelemetry = CaseTelemetry & { answer: Latency; grade: Latency; cases: number; observed_cases: number };
@@ -889,7 +890,7 @@ onBeforeUnmount(() => {
               <details class="measurement" open>
                 <summary>{{ firstRound ? '任务登记' : '任务登记与工具派发' }}</summary>
                 <div class="results"><table>
-                  <thead><tr><th>题组</th><th>标注样本</th><th>意图覆盖率</th><th>任务精确率</th><th>任务召回率</th><th v-if="!firstRound">违规依赖拦截率</th><th v-if="!firstRound">非法派发率</th><th v-if="!firstRound">缺派发记录</th></tr></thead>
+                  <thead><tr><th>题组</th><th>标注样本</th><th>{{ current.telemetry?.all?.intent_scope === 'evidence' ? '意图覆盖率（取证）' : '意图覆盖率' }}</th><th>任务精确率</th><th>任务召回率</th><th v-if="!firstRound">违规依赖拦截率</th><th v-if="!firstRound">非法派发率</th><th v-if="!firstRound">缺派发记录</th></tr></thead>
                   <tbody><tr v-for="group in telemetryGroups" :key="group.key">
                     <th scope="row">{{ group.name }}</th>
                     <td>{{ group.values.first_plan?.cases ?? 0 }} / {{ group.values.cases }}</td>
@@ -901,7 +902,12 @@ onBeforeUnmount(() => {
                     <td v-if="!firstRound">{{ group.values.dispatch.unrecorded ?? 0 }}</td>
                   </tr></tbody>
                 </table></div>
-                <p class="hint">登记指标以第一次输出与已标注的用户要求为准。<template v-if="!firstRound">派发比率仅统计有明确派发状态的请求。</template></p>
+                <p class="hint">登记指标以第一次输出为准。
+                  <template v-if="current.telemetry?.all?.intent_scope === 'evidence'">意图覆盖率只统计必需的取证需求，排除推理和输出要求。没有必需取证项时显示 N/A。任务精确率和召回率仍按完整任务统计。</template>
+                  <template v-else-if="current.telemetry?.all?.intent_scope === 'mixed'">本批包含两种意图标注口径，请查看逐题统计。</template>
+                  <template v-else-if="current.telemetry?.all?.first_plan?.cases">历史口径统计全部必需需求。</template>
+                  <template v-if="!firstRound">派发比率仅统计有明确派发状态的请求。</template>
+                </p>
               </details>
               <section v-if="groupTokens" class="measurement" aria-label="分阶段模型用量">
                 <div class="panel-title"><h3>{{ firstRound ? '首轮 Token 用量' : '分阶段 Token 用量' }}</h3><label>题组 <select v-model="tokenGroup">
@@ -966,7 +972,7 @@ onBeforeUnmount(() => {
                 <details v-if="detail.telemetry?.first_plan">
                   <summary>{{ firstRound ? '首轮登记指标' : '首轮与接受计划的登记指标' }}</summary>
                   <div class="results"><table>
-                    <thead><tr><th>计划</th><th>意图覆盖率</th><th>任务精确率</th><th>任务召回率</th></tr></thead>
+                    <thead><tr><th>计划</th><th>{{ detail.telemetry.intent_scope === 'evidence' ? '意图覆盖率（取证）' : '意图覆盖率' }}</th><th>任务精确率</th><th>任务召回率</th></tr></thead>
                     <tbody><tr v-for="(plan, index) in (firstRound ? [detail.telemetry.first_plan] : [detail.telemetry.first_plan, detail.telemetry.accepted_plan])" :key="index">
                       <th scope="row">{{ index === 0 ? '首轮' : '接受计划' }}</th>
                       <td>{{ rate(plan?.covered_intents, plan?.expected_intents) }}</td>

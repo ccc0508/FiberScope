@@ -17,6 +17,7 @@ from psycopg import sql
 from sqlglot import parse_one
 
 from .evaluation_intent import FILES as INTENT_FILES, intent_cases
+from .evaluation_telemetry import REQUIREMENT_CATEGORIES
 from .experiment_sql import ALLOWED, connect, validate_sql
 from literature_rag.application.tools import encode
 
@@ -91,6 +92,7 @@ def _holdout_planning(root, seal, questions):
     labels = pack.get("cases")
     if not isinstance(labels, dict) or labels.keys() != {q["id"] for q in questions}:
         raise ValueError("Holdout planning labels must cover exactly the frozen cases.")
+    classified = None
     for question in questions:
         entry = labels[question["id"]]
         if not isinstance(entry, dict) or set(entry) != {"intent_requirements", "workflow_checks"}:
@@ -102,6 +104,11 @@ def _holdout_planning(root, seal, questions):
         for need in needs:
             if not isinstance(need, dict):
                 raise ValueError("Invalid holdout requirement.")
+            if classified is None:
+                classified = "category" in need
+            if classified != ("category" in need) or (classified and (
+                    not isinstance(need["category"], str) or need["category"] not in REQUIREMENT_CATEGORIES)):
+                raise ValueError("Missing or invalid holdout requirement category.")
             task, kind, anchors = need.get("task"), need.get("kind"), need.get("anchors")
             if (not isinstance(task, str) or not task.strip() or kind not in ("literature", "sql", "direct", "clarify")
                     or tasks.get(task, kind) != kind or not isinstance(anchors, list) or not anchors

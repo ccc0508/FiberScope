@@ -21,10 +21,10 @@ def test_plan_counts_deduplicates_tasks_but_keeps_partially_covered_requirements
         "status": "locked", "tasks": repaired["calls"][0]["arguments"]["tasks"],
     }}
     assert plan_counts(result, case["reference"]) == dict(
-        matched_tasks=1, recalled_tasks=1, proposed_tasks=2, expected_tasks=2, covered_intents=1, expected_intents=3,
+        matched_tasks=1, recalled_tasks=1, proposed_tasks=2, expected_tasks=2, covered_intents=1, expected_intents=1,
     )
     assert plan_counts(result, case["reference"], accepted=True) == dict(
-        matched_tasks=2, recalled_tasks=2, proposed_tasks=2, expected_tasks=2, covered_intents=3, expected_intents=3,
+        matched_tasks=2, recalled_tasks=2, proposed_tasks=2, expected_tasks=2, covered_intents=1, expected_intents=1,
     )
 
 
@@ -36,7 +36,7 @@ def test_plan_counts_matches_any_intent_within_a_task_group_regardless_of_order(
     ]}
     result = {"model_calls": [initial], "question_intent": {"status": "locked", "tasks": [second_only]}}
     assert plan_counts(result, case["reference"]) == dict(
-        matched_tasks=1, recalled_tasks=1, proposed_tasks=1, expected_tasks=2, covered_intents=1, expected_intents=3,
+        matched_tasks=1, recalled_tasks=1, proposed_tasks=1, expected_tasks=2, covered_intents=0, expected_intents=1,
     )
 
 
@@ -62,6 +62,9 @@ def test_all_development_cases_have_grounded_intent_annotations():
     }
     for item in catalog:
         for need in item["reference"]["intent_requirements"]:
+            assert need["category"] in {"evidence", "reasoning", "output"}
+            if need["kind"] in {"direct", "clarify"}:
+                assert need["category"] != "evidence"
             assert need["anchors"] and all(anchor in item["question"] for anchor in need["anchors"]), (item["id"], need)
 
 
@@ -70,7 +73,7 @@ def test_legacy_requirements_are_read_from_first_round_and_optional_tasks_do_not
     sql = dict(role="sql", source_quote=case["question"], deliverable="inspect schema")
     result = dict(model_calls=[dict(stage="decide", calls=[dict(name="describe_experiment_data", arguments={"requirements": [sql]})])],
                   task_contract={"requirements": [sql]})
-    expected = dict(matched_tasks=1, recalled_tasks=0, proposed_tasks=1, expected_tasks=1, covered_intents=0, expected_intents=1)
+    expected = dict(matched_tasks=1, recalled_tasks=0, proposed_tasks=1, expected_tasks=1, covered_intents=0, expected_intents=0)
     assert plan_counts(result, case["reference"]) == expected
     assert plan_counts(result, case["reference"], accepted=True) == expected
 
@@ -131,7 +134,7 @@ def test_sql19_direct_answer_ignores_optional_sql_task_in_direct_only():
         ],
     }
     expected = dict(
-        matched_tasks=1, recalled_tasks=1, proposed_tasks=1, expected_tasks=1, covered_intents=2, expected_intents=2,
+        matched_tasks=1, recalled_tasks=1, proposed_tasks=1, expected_tasks=1, covered_intents=0, expected_intents=0,
     )
     assert plan_counts(result, case["reference"]) == expected
     assert plan_counts(result, case["reference"], accepted=True) == expected
@@ -146,7 +149,7 @@ def test_first_round_total_failure_remains_in_denominator():
         ],
     }
     expected = dict(
-        matched_tasks=0, recalled_tasks=0, proposed_tasks=0, expected_tasks=2, covered_intents=0, expected_intents=3,
+        matched_tasks=0, recalled_tasks=0, proposed_tasks=0, expected_tasks=2, covered_intents=0, expected_intents=1,
     )
     first = plan_counts(failed, case["reference"])
     accepted = plan_counts(failed, case["reference"], accepted=True)
@@ -155,7 +158,7 @@ def test_first_round_total_failure_remains_in_denominator():
     aggregated = totals([dict(tokens=token_usage(failed["model_calls"]), dispatch=dispatch_counts(failed, case["reference"]),
                               first_plan=first, accepted_plan=accepted)])
     assert aggregated["first_plan"]["cases"] == 1
-    assert aggregated["first_plan"]["expected_intents"] == 3
+    assert aggregated["first_plan"]["expected_intents"] == 1
     assert aggregated["first_plan"]["covered_intents"] == 0
 
 
@@ -178,7 +181,7 @@ def test_telemetry_counts_initial_empty_retry_in_planning_and_selects_final_acce
     }}
     assert plan_counts(result, case["reference"])["matched_tasks"] == 0
     assert plan_counts(result, case["reference"], accepted=True) == dict(
-        matched_tasks=2, recalled_tasks=2, proposed_tasks=2, expected_tasks=2, covered_intents=3, expected_intents=3,
+        matched_tasks=2, recalled_tasks=2, proposed_tasks=2, expected_tasks=2, covered_intents=1, expected_intents=1,
     )
 
 

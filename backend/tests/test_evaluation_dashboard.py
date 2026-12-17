@@ -67,7 +67,8 @@ def test_first_round_batch_saves_existing_metrics_without_sql_snapshot_or_jev(mo
         row = client.get(url + "/cases/SQL01").json()
         assert result["run_mode"] == "first_round" and result["database_fingerprint"] is None
         assert result["telemetry"]["sql"]["answer"]["p95_ms"] == 420
-        assert result["telemetry"]["sql"]["first_plan"]["covered_intents"] == 3
+        assert result["telemetry"]["sql"]["intent_scope"] == "evidence"
+        assert result["telemetry"]["sql"]["first_plan"]["covered_intents"] == 2
         assert result["telemetry"]["sql"]["tokens"]["planning"]["output"] == 15
         assert row["grade"] is None and row["answer"]["model_calls"][0]["raw_message"]
         assert client.post(url + "/rescore", json={"ids": ["SQL01"]}).status_code == 422
@@ -200,6 +201,7 @@ def test_private_planning_labels_are_scoped_to_sealed_cases(tmp_path):
     )])], tool_calls=[dict(request=dict(tool="search_literature"), executor_dispatched=False,
                            dispatch_context=dict(model_call=1))])
     measured = observations(result, planning_reference(case))
+    assert measured["intent_scope"] == "all"
     assert measured["first_plan"]["covered_intents"] == 1
     assert measured["first_plan"]["expected_tasks"] == 2
     assert measured["dispatch"]["dependency_blocked"] == 1
@@ -212,6 +214,16 @@ def test_private_planning_labels_are_scoped_to_sealed_cases(tmp_path):
         _holdout_planning(root, "seal", [question, dict(question, id="Q2")])
     with pytest.raises(ValueError, match="anchor"):
         _holdout_planning(root, "seal", [dict(question, question="查本地宽度")])
+    labels["intent_requirements"][0]["category"] = "evidence"
+    path.write_text(dumps(pack), encoding="utf8")
+    with pytest.raises(ValueError, match="category"):
+        _holdout_planning(root, "seal", [question])
+    labels["intent_requirements"][1]["category"] = "evidence"
+    labels["intent_requirements"].append(dict(task="paper", kind="literature", anchors=["据此"], category="reasoning"))
+    path.write_text(dumps(pack), encoding="utf8")
+    updated = observations(result, _holdout_planning(root, "seal", [question])["Q"])
+    assert updated["intent_scope"] == "evidence"
+    assert updated["first_plan"] == measured["first_plan"]
     labels["workflow_checks"]["downstream"] = "sql"
     path.write_text(dumps(pack), encoding="utf8")
     with pytest.raises(ValueError, match="workflow"):
