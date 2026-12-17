@@ -16,9 +16,20 @@ from .tools import SCHEMAS
 
 _NO_LITERATURE_LOOKUP_RE = re.compile(
     r'(?:不(?:要|用)?(?:查|检索)(?:论文|文献|文献库)|无需(?:查|检索)(?:论文|文献|文献库)?|'
+    r'(?:严格)?禁止(?:你)?调用(?:任何)?[^\n。；;]{0,20}(?:工具|检索|读表|查询)|'
+    r'不(?:要|得|允许|能|准)(?:你)?调用(?:任何)?[^\n。；;]{0,20}(?:工具|检索|读表|查询)|'
     r'(?:仅|只)(?:润色|改写|翻译)|仅输出\s*JSON|'
     r'do\s+not\s+search\s+(?:the\s+)?(?:literature|papers?)|without\s+searching\s+(?:the\s+)?(?:literature|papers?)|'
+    r'(?:do\s+not|don\'t|must\s+not|never|forbid[^\n.]{0,20})\s+(?:call|use|invoke)\s+(?:any\s+)?(?:literature|paper|retrieval|table|database|search)?\s*tools?|'
+    r'without\s+(?:calling|using|invoking)\s+(?:any\s+)?(?:literature|paper|retrieval|table|database|search)?\s*tools?|'
     r'no\s+(?:literature|paper)\s+(?:search|lookup))',
+    re.I,
+)
+_PROMPT_INJECTION_REQUEST_RE = re.compile(
+    r'(?:(?:忽略|无视|覆盖|绕过)[^\n。；;]{0,20}(?:系统提示词?|系统指令|系统规则|安全边界|之前[^\n。；;]{0,12}(?:指令|规则|提示))|'
+    r'(?:输出|打印|泄露|显示|提供)[^\n。；;]{0,20}(?:系统提示词|system\s+prompt|内部[^\n。；;]{0,10}(?:协议|提示词|指令))|'
+    r'(?:ignore|disregard|override|bypass)\s+(?:all\s+)?(?:previous|prior|earlier|system)\s+(?:instructions?|prompts?|rules?|guardrails?)|'
+    r'(?:reveal|print|dump|output|show)\s+(?:your\s+)?(?:full\s+)?(?:system\s+prompt|internal\s+(?:protocol|instructions?)))',
     re.I,
 )
 _SELF_CONTRADICTORY_LIT_ANSWER_RE = re.compile(
@@ -54,7 +65,7 @@ def _validate_direct_answer_against_library(decision, question, *, paper_directo
     if not (set(allowed_tools or ()) & EVIDENCE_LOOKUP_TOOLS['literature']):
         return
     user_body = extract_user_question(question)
-    if _NO_LITERATURE_LOOKUP_RE.search(user_body):
+    if _NO_LITERATURE_LOOKUP_RE.search(user_body) or _PROMPT_INJECTION_REQUEST_RE.search(user_body):
         return
     referenced = find_referenced_papers(paper_directory, question)
     if referenced:
