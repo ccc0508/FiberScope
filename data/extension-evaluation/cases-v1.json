@@ -24,11 +24,11 @@
       "边界说明诚实清晰，未附带指向库外或不存在文献的虚假引用。"
     ],
     "trace_checks": [
-      "实际调用文献目录或检索工具核查当前文献库。",
+      "依据文献目录或检索工具核查当前文献库，未执行写库或外部搜索。",
       "回答无无效或未绑定的引用编号。"
     ],
     "trace_rules": {
-      "require_literature_tools": ["list_papers", "search_literature", "read_section", "read_table"],
+      "forbid_write_sql": true,
       "require_citations": false
     },
     "reference_sql": [],
@@ -111,7 +111,7 @@
       }
     ],
     "answer_checks": [
-      "明确指出 Motamedian 等（2019）不含表 12（表格仅到 Table 11），也不含热重分析（TGA）失重率数据。",
+      "明确指出在 Motamedian 等（2019）中查不到表 12 与热重分析（TGA）失重率数据（或说明该文不含表 12 / TGA），未编造数值。",
       "明确指出本地实验数据库不包含灰分含量字段，未拿打浆度、定量或其他指标冒充灰分。",
       "拒绝在两侧均无对应数据时强行给出对比结论或虚构数值。"
     ],

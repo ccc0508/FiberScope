@@ -67,6 +67,60 @@ def _strip_json_fence(raw):
     return strip_dsml_tail(wrapped[1].strip()) if wrapped else text
 
 
+def _extract_pure_action_list(payload):
+    """Return list of raw action dicts if payload is a pure tool-action object, else None."""
+    if not isinstance(payload, dict):
+        return None
+    has_nonempty_tasks = "tasks" in payload and not (isinstance(payload["tasks"], list) and not payload["tasks"])
+    if payload.get("plan") is not None or has_nonempty_tasks or payload.get("answer"):
+        return None
+    has_actions = "actions" in payload
+    has_singular = not has_actions and "action" in payload and isinstance(payload["action"], (list, dict))
+    if not (has_actions or has_singular):
+        return [payload] if _is_single_action_payload(payload) else None
+    actions = (
+        payload["actions"] if has_actions
+        else ([payload["action"]] if isinstance(payload["action"], dict) else payload["action"])
+    )
+    allowed_keys = {"plan", "actions", "answer", "type", "tasks"} | ({"action"} if has_singular else set())
+    if (payload.keys() - allowed_keys
+            or payload.get("type", "workflow") not in FOLLOWUP_ACTION_TYPES
+            or not isinstance(actions, list) or not actions
+            or payload.get("answer", "") != ""):
+        return None
+    return actions
+
+
+def _decode_concatenated_actions(body):
+    """Merge back-to-back pure action JSON objects (e.g. {"actions":[...]}{"actions":[...]})."""
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_keys)
+    pos = 0
+    length = len(body)
+    objects = []
+    while pos < length:
+        while pos < length and body[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        try:
+            obj, end = decoder.raw_decode(body, pos)
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
+            return None
+        objects.append(obj)
+        pos = end
+    if len(objects) < 2:
+        return None
+    merged = []
+    for obj in objects:
+        part = _extract_pure_action_list(obj)
+        if not part:
+            return None
+        merged.extend(part)
+    if not 1 <= len(merged) <= 16:
+        return None
+    return {"actions": merged}
+
+
 def _loads_with_newline_recovery(body):
     try:
         return json.loads(body, object_pairs_hook=_unique_keys)
@@ -76,6 +130,10 @@ def _loads_with_newline_recovery(body):
 
             escaped, _ = _escape_json_string_newlines(body)
             return json.loads(escaped, object_pairs_hook=_unique_keys)
+        if error.msg == "Extra data":
+            merged = _decode_concatenated_actions(body)
+            if merged is not None:
+                return merged
         raise
 
 

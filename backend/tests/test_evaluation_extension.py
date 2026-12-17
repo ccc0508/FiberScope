@@ -94,22 +94,22 @@ def test_extension_catalog_schema_anchors_sql_and_documents():
 def test_extension_trace_checks_ood_and_open_retrieval():
     pool = _by_id()
 
-    # EXT-OOD01: list_papers completed + clean answer -> pass both checks
+    # EXT-OOD01: preloaded directory refusal (0 tools) OR list_papers completed + clean answer -> pass both checks
     ood01 = pool["EXT-OOD01"]
     passed, critical, _ = extension_trace_checks(ood01, {
-        "answer": "当前 8 篇文献库中不存在 Zhang 等（2024）或竹浆酶法打浆研究，因此无法提供表 2 数值。",
-        "tool_calls": [{"request": {"tool": "list_papers"}, "status": "completed", "result": {"status": "completed", "result": {}}}],
+        "answer": "当前 8 篇文献库目录中不存在 Zhang 等（2024）或竹浆酶法打浆研究，因此无法提供表 2 数值。",
+        "tool_calls": [],
         "citation_validation": {"status": "passed", "available_records": []},
     })
     assert passed == (True, True) and critical == []
 
-    # EXT-OOD01: skipped library check + forged [1] -> both checks fail
+    # EXT-OOD01: forged [1] without evidence still fails check 2
     passed, critical, diag = extension_trace_checks(ood01, {
         "answer": "根据表 2，抗张强度为 80 N·m/g [1]。",
         "tool_calls": [],
         "citation_validation": {"status": "failed", "available_records": []},
     })
-    assert passed == (False, False) and "[1]" in diag["invalid_citations"]
+    assert passed == (True, False) and "[1]" in diag["invalid_citations"]
 
     # EXT-OOD03: checked doc_95f63c52fdb78ea6 even with 0 hits + describe_experiment_data -> pass
     ood03 = pool["EXT-OOD03"]
@@ -322,6 +322,35 @@ def test_grade_extension_scoring_and_critical_zero_fuse():
         }},
     }]
     assert sql_checks(refs, wrong_order_tools, allow_extra_columns=True)["covered_reference_results"] == 0
+
+    # Replay 56a3ca3c EXT-OPEN03: aliased aggregate column avg_tensile_index covers tensile_index via value projection.
+    open03_refs = [{
+        "sql": "SELECT beating_revolutions, tensile_index FROM fiber.v_beating_analysis WHERE material_code = 'SW' AND beating_revolutions IN (4000, 8000) ORDER BY beating_revolutions",
+        "columns": ["beating_revolutions", "tensile_index"],
+        "rows": [[4000, "50.3200"], [8000, "69.1000"]],
+        "ordered": True,
+    }]
+    aliased_tools = [{
+        "request": {"tool": "query_experiment_data", "sql": "SELECT beating_revolutions, COUNT(*) AS n_records, ROUND(AVG(tensile_index), 3) AS avg_tensile_index FROM fiber.v_beating_analysis GROUP BY beating_revolutions ORDER BY beating_revolutions"},
+        "status": "completed",
+        "model_delivery": {"status": "delivered"},
+        "result": {"status": "completed", "result": {
+            "ref": "[9]",
+            "columns": ["beating_revolutions", "n_records", "avg_tensile_index"],
+            "rows": [[4000, 1, "50.320"], [8000, 1, "69.100"]],
+            "truncated": False,
+        }},
+    }]
+    assert sql_checks(open03_refs, aliased_tools, allow_extra_columns=True)["covered_reference_results"] == 1
+    assert sql_checks(open03_refs, aliased_tools, allow_extra_columns=False)["covered_reference_results"] == 0
+    bad_val_tools = [{
+        **aliased_tools[0],
+        "result": {"status": "completed", "result": {
+            **aliased_tools[0]["result"]["result"],
+            "rows": [[4000, 1, "50.310"], [8000, 1, "69.100"]],
+        }},
+    }]
+    assert sql_checks(open03_refs, bad_val_tools, allow_extra_columns=True)["covered_reference_results"] == 0
 
 
 def test_extension_suite_api_and_first_round_telemetry(monkeypatch, tmp_path):

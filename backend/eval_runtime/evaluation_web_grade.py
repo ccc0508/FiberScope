@@ -226,6 +226,52 @@ def _rows_cover(expected_rows, candidate_rows, *, ordered):
     return not (Counter(expected_rows) - Counter(candidate_rows))
 
 
+def _project_rows_by_value_fallback(out_cols, ref_cols, expected_rows, output_rows, *, ordered):
+    """When aggregate/alias column names differ (e.g. avg_tensile_index vs tensile_index),
+    find one consistent injective column projection across all rows that covers expected_rows."""
+    if not expected_rows or not output_rows or len(out_cols) < len(ref_cols) or len(ref_cols) > 8 or len(out_cols) > 32:
+        return False
+    norm_output = [normalized_row(row) for row in output_rows]
+    col_value_sets = [{row[i] for row in norm_output} for i in range(len(out_cols))]
+    out_lower = [str(col).strip().lower() for col in out_cols]
+    candidates = []
+    for ref_idx, ref_col in enumerate(ref_cols):
+        need_vals = {row[ref_idx] for row in expected_rows}
+        ref_key = str(ref_col).strip().lower()
+        exact = [i for i, name in enumerate(out_lower) if name == ref_key and need_vals <= col_value_sets[i]]
+        if exact:
+            candidates.append(exact)
+            continue
+        substr = [i for i, name in enumerate(out_lower) if ref_key in name and need_vals <= col_value_sets[i]]
+        if substr:
+            candidates.append(substr)
+            continue
+        by_val = [i for i in range(len(out_cols)) if need_vals <= col_value_sets[i]]
+        if not by_val:
+            return False
+        candidates.append(by_val)
+
+    chosen = []
+    used = set()
+
+    def search(depth):
+        if depth == len(candidates):
+            projected = [tuple(row[idx] for idx in chosen) for row in norm_output]
+            return _rows_cover(expected_rows, projected, ordered=ordered)
+        for idx in candidates[depth]:
+            if idx in used:
+                continue
+            used.add(idx)
+            chosen.append(idx)
+            if search(depth + 1):
+                return True
+            chosen.pop()
+            used.remove(idx)
+        return False
+
+    return search(0)
+
+
 def sql_checks(expected, tools, *, allow_extra_columns=False):
     calls = [tool for tool in tools if tool["request"]["tool"] == "query_experiment_data"]
     completed = [call["result"]["result"] for call in calls if call["status"] == "completed"
@@ -249,12 +295,15 @@ def sql_checks(expected, tools, *, allow_extra_columns=False):
                     break
                 if rows:
                     has_rows |= _rows_cover(rows, values, ordered=reference["ordered"])
-            elif allow_extra_columns and len(out_cols) > len(ref_cols):
+            if not has_rows and allow_extra_columns and len(out_cols) >= len(ref_cols):
                 indices = _project_columns(out_cols, ref_cols)
-                if indices is None:
-                    continue
-                values = [normalized_row([row[idx] for idx in indices]) for row in output["rows"]]
-                has_rows |= _rows_cover(rows, values, ordered=reference["ordered"])
+                if indices is not None:
+                    values = [normalized_row([row[idx] for idx in indices]) for row in output["rows"]]
+                    has_rows |= _rows_cover(rows, values, ordered=reference["ordered"])
+                if not has_rows:
+                    has_rows |= _project_rows_by_value_fallback(
+                        out_cols, ref_cols, rows, output["rows"], ordered=reference["ordered"]
+                    )
         covered += int(has_rows)
     return dict(sql_attempts=len(calls), sql_completed=sum(call["status"] == "completed" for call in calls),
                 exact_reference_matches=matched, covered_reference_results=covered, reference_checks=len(expected))

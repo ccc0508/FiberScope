@@ -766,3 +766,25 @@ def test_dsml_tail_stripping_and_repair_mixed_channel_fallback():
                                           'model': lambda stage, schemas, context=None: mixed_answer_repair})
     _, _, conflict_failed = workflow_turn(session_conflict, bad_decision, {'query_experiment_data': {}})
     assert conflict_failed is True
+
+    # Replay 56a3ca3c EXT-OPEN01 mc[2]: concatenated pure-action JSON objects merge cleanly.
+    concat_actions = (
+        '{"actions":[{"task_id":"t1","name":"publish_task_output","arguments":{"output":"doc","ref":"[1]","quote":"x"}}]}'
+        '{"actions":[{"task_id":"t2","name":"read_table","arguments":{"document_id":"doc_1","table_number":"1","reason":"r"}}]}'
+    )
+    merged_actions, merged_issue = workflow_tool_output(concat_actions, native=False)
+    assert merged_issue is None and [a['name'] for a in merged_actions] == ['publish_task_output', 'read_table']
+
+    # Replay 56a3ca3c EXT-OPEN01 mc[1]: concatenated actions + locked-plan tasks object must STILL be rejected.
+    concat_with_tasks = (
+        '{"actions":[{"task_id":"t1","name":"search_literature","arguments":{"query":"x","reason":"r"}}]}\n\n'
+        '{"type":"workflow","tasks":[{"id":"t1","kind":"literature","source_quote":"x","goal":"g"}]}'
+    )
+    assert workflow_tool_output(concat_with_tasks, native=False)[1] is not None
+
+    # Concatenated actions + answer must STILL be rejected.
+    concat_with_answer = (
+        '{"actions":[{"task_id":"t1","name":"search_literature","arguments":{"query":"x","reason":"r"}}]}'
+        '{"answer":"premature","coverage":[]}'
+    )
+    assert workflow_tool_output(concat_with_answer, native=False)[1] is not None
