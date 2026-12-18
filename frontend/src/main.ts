@@ -118,5 +118,14 @@ watch(
   { immediate: true },
 );
 
+// Prevent clicking or rapid collapse/expand clicks on <summary> from initiating
+// browser text selection that spills across the newly expanded <details> body.
+document.addEventListener("mousedown", (event) => {
+  if (event.button !== 0 || !(event.target instanceof Element)) return;
+  if (event.target.closest("summary") && !event.target.closest("input, textarea, select, a, button")) {
+    event.preventDefault();
+  }
+});
+
 const app = createApp(App).use(router);
 void router.isReady().finally(() => app.mount("#app"));

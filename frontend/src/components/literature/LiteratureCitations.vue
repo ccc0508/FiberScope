@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, reactive, ref, watch, type ComponentPublicInstance } from "vue";
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch, type ComponentPublicInstance } from "vue";
 import { ChevronDown, ExternalLink } from "lucide-vue-next";
 import EvidenceExcerpt from "../EvidenceExcerpt.vue";
 import { reducedMotion } from "../../mode";
@@ -16,6 +16,8 @@ import {
 const props = defineProps<{
   citations: Citation[];
   selected: HistoryRecord | null;
+  collapsible?: boolean;
+  defaultOpen?: boolean;
 }>();
 
 const PREVIEW_HEIGHT = 190;
@@ -23,6 +25,7 @@ const openCites = reactive(new Set<string>());
 const tallCites = reactive(new Set<string>());
 const highlighted = ref<string | null>(null);
 const citeEls = new Map<string, HTMLElement>();
+const drawerOpen = ref(props.collapsible ? (props.defaultOpen ?? true) : true);
 
 const citeObserver =
   typeof ResizeObserver === "undefined"
@@ -50,12 +53,24 @@ function trackExcerpt(key: string, el: Element | ComponentPublicInstance | null)
 }
 
 watch(
+  () => props.selected?.id,
+  () => {
+    drawerOpen.value = props.collapsible ? (props.defaultOpen ?? true) : true;
+  },
+);
+
+watch(
   () => props.citations,
   () => {
     openCites.clear();
     highlighted.value = null;
   },
 );
+
+const idPrefix = computed(() =>
+  props.selected?.id ? `lit-cite-${props.selected.id}` : "literature-citation",
+);
+const headingId = computed(() => `${idPrefix.value}-title`);
 
 const collapsed = (c: Citation) => tallCites.has(c.ref) && !openCites.has(c.ref);
 function toggleCite(key: string) {
@@ -65,12 +80,16 @@ function toggleCite(key: string) {
 function revealCite(key: string) {
   if (tallCites.has(key)) openCites.add(key);
 }
-function focusCitation(token: string) {
+async function focusCitation(token: string) {
+  if (props.collapsible && !drawerOpen.value) {
+    drawerOpen.value = true;
+    await nextTick();
+  }
   openCites.add(token);
   highlighted.value = token;
-  const el = document.getElementById(`literature-citation-${token.slice(1, -1)}`);
+  const el = document.getElementById(`${idPrefix.value}-${token.slice(1, -1)}`);
   if (!el) return;
-  el.scrollIntoView({ block: "start", behavior: reducedMotion.value ? "auto" : "smooth" });
+  el.scrollIntoView({ block: "nearest", behavior: reducedMotion.value ? "auto" : "smooth" });
   el.focus({ preventScroll: true });
 }
 const toggleLabel = (c: Citation) => {
@@ -97,13 +116,28 @@ defineExpose({ focusCitation });
   <section
     v-if="citations.length"
     class="lit-cites"
-    aria-labelledby="literature-cites-title"
+    :class="{ 'is-collapsible': collapsible, 'is-closed': collapsible && !drawerOpen }"
+    :aria-labelledby="headingId"
   >
-    <h3 id="literature-cites-title">引用与原文片段 <span class="lit-cites-n">{{ citations.length }}</span></h3>
-    <ol>
+    <button
+      v-if="collapsible"
+      :id="headingId"
+      type="button"
+      class="lit-cites-drawer-btn"
+      :aria-expanded="drawerOpen"
+      @click="drawerOpen = !drawerOpen"
+    >
+      <span class="lit-cites-drawer-label">引用与原文片段 <span class="lit-cites-n">{{ citations.length }}</span></span>
+      <span class="lit-cites-drawer-action">
+        {{ drawerOpen ? "收起" : "展开查看" }}
+        <ChevronDown :size="14" :class="{ open: drawerOpen }" aria-hidden="true" />
+      </span>
+    </button>
+    <h3 v-else :id="headingId">引用与原文片段 <span class="lit-cites-n">{{ citations.length }}</span></h3>
+    <ol v-if="!collapsible || drawerOpen">
       <li
         v-for="c in citations"
-        :id="`literature-citation-${c.ref.slice(1, -1)}`"
+        :id="`${idPrefix}-${c.ref.slice(1, -1)}`"
         :key="c.ref"
         class="lit-cite"
         :class="[`k-${citationKind(c)}`, { hl: highlighted === c.ref }]"
@@ -125,7 +159,7 @@ defineExpose({ focusCitation });
           /></a>
         </div>
         <div
-          :id="`literature-excerpt-${c.ref.slice(1, -1)}`"
+          :id="`${idPrefix}-excerpt-${c.ref.slice(1, -1)}`"
           class="lit-cite-body"
           :class="{ collapsed: collapsed(c) }"
           @focusin="revealCite(c.ref)"
@@ -159,7 +193,7 @@ defineExpose({ focusCitation });
           type="button"
           class="lit-cite-toggle"
           :aria-expanded="openCites.has(c.ref)"
-          :aria-controls="`literature-excerpt-${c.ref.slice(1, -1)}`"
+          :aria-controls="`${idPrefix}-excerpt-${c.ref.slice(1, -1)}`"
           @click="toggleCite(c.ref)"
         >
           <ChevronDown :size="14" aria-hidden="true" />{{ toggleLabel(c) }}
@@ -175,6 +209,59 @@ defineExpose({ focusCitation });
   margin-top: 22px;
   padding-top: 18px;
   border-top: 1px solid var(--line-soft);
+}
+.lit-cites.is-collapsible {
+  margin-top: 14px;
+  padding-top: 12px;
+}
+.lit-cites-drawer-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-soft, var(--line));
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  color: var(--text-2);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.16s, background 0.16s, color 0.16s;
+}
+.lit-cites-drawer-btn:hover {
+  color: var(--text);
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+}
+:root[data-mode="garden"] .lit-cites-drawer-btn {
+  background: var(--surface-2);
+  border-color: transparent;
+}
+.lit-cites-drawer-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  color: var(--text);
+}
+.lit-cites-drawer-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.lit-cites-drawer-action svg {
+  transition: transform 0.18s;
+}
+.lit-cites-drawer-action svg.open {
+  transform: rotate(180deg);
+}
+.lit-cites.is-collapsible > ol {
+  margin-top: 12px;
 }
 .lit-cites > h3 {
   display: flex;

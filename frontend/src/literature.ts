@@ -1,4 +1,10 @@
-import { HttpError, httpJson, type HttpErrorOptions } from "./http";
+import {
+  HttpError,
+  httpErrorFromResponse,
+  httpFetch,
+  httpJson,
+  type HttpErrorOptions,
+} from "./http";
 import { apiPath } from "./urls";
 
 export interface CitationImage {
@@ -45,14 +51,47 @@ export interface Answer {
 export interface HistoryItem {
   id: string;
   question: string;
+  latest_question?: string | null;
+  started_at?: string | null;
   status: "processing" | "answered" | "refused" | "failed" | "interrupted";
   created_at: string;
   completed_at: string | null;
   latency_ms: number | null;
   reason_code: string | null;
+  conversation_id?: string;
+  turn_index?: number;
+  parent_id?: string | null;
+  turn_count?: number;
+}
+export interface ProgressTask {
+  id: string;
+  kind: string;
+  kind_label: string;
+  summary: string;
+  status: string;
+}
+export interface ProgressStep {
+  id: string;
+  kind: string;
+  status: "running" | "completed" | "blocked";
+  label: string;
+  detail: string;
+}
+export interface LiveProgress {
+  phase: string;
+  headline: string;
+  elapsed_ms: number | null;
+  evidence_count: number;
+  tasks: ProgressTask[];
+  steps: ProgressStep[];
 }
 export interface HistoryRecord extends HistoryItem {
   result: Answer | null;
+  progress?: LiveProgress | null;
+}
+export interface ConversationThread {
+  conversation_id: string;
+  turns: HistoryRecord[];
 }
 export const stateNames: Record<HistoryItem["status"], string> = {
   processing: "处理中", answered: "已回答", refused: "未能可靠回答", failed: "处理失败", interrupted: "处理中断",
@@ -141,6 +180,165 @@ export async function literatureRequest<T>(
       });
     }
     throw error;
+  }
+}
+
+export interface SseEvent {
+  event: string;
+  data: string;
+}
+
+/**
+ * Incrementally parse complete SSE frames (`\n\n`-delimited) from a text buffer,
+ * returning parsed events and any trailing incomplete frame fragment.
+ */
+export function parseSseFrames(buffer: string): { events: SseEvent[]; remainder: string } {
+  const normalized = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const blocks = normalized.split("\n\n");
+  const remainder = blocks.pop() ?? "";
+  const events: SseEvent[] = [];
+
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of block.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      const sep = line.indexOf(":");
+      const field = sep === -1 ? line : line.slice(0, sep);
+      const rawValue = sep === -1 ? "" : line.slice(sep + 1);
+      const value = rawValue.startsWith(" ") ? rawValue.slice(1) : rawValue;
+      if (field === "event") {
+        eventName = value || "message";
+      } else if (field === "data") {
+        dataLines.push(value);
+      }
+    }
+    if (dataLines.length) {
+      events.push({ event: eventName, data: dataLines.join("\n") });
+    }
+  }
+  return { events, remainder };
+}
+
+export interface StreamLiteratureHandlers {
+  onProgress?: (progress: LiveProgress) => void;
+  onComplete?: (record: HistoryRecord) => void;
+  onServerError?: (payload: { status?: number; detail?: string }) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Subscribe to the SSE live-progress stream for a literature history record.
+ * Resolves to `"completed"` when the server emits `event: complete`, or `"ended"`
+ * if the stream closes early (so the caller can seamlessly fall back to polling).
+ */
+export async function streamLiteratureRecord(
+  id: string,
+  handlers: StreamLiteratureHandlers = {},
+): Promise<"completed" | "ended"> {
+  const url = apiPath(`literature/history/${encodeURIComponent(id)}/stream`);
+  let response: Response;
+  try {
+    response = await httpFetch(url, {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+      signal: handlers.signal,
+      timeoutMs: 0,
+      fallbackMessage: (status) => `实时进度连接暂不可用（HTTP ${status}）。`,
+      networkMessage: "暂时无法连接实时进度服务，将切换为定时刷新。",
+    });
+  } catch (error) {
+    if (error instanceof HttpError && !(error instanceof LiteratureRequestError)) {
+      throw new LiteratureRequestError(error.message, {
+        status: error.status,
+        requestId: error.requestId,
+        code: error.code,
+        transient: error.transient,
+        timedOut: error.timedOut,
+        cause: error,
+      });
+    }
+    throw error;
+  }
+
+  if (!response.ok) {
+    const httpErr = await httpErrorFromResponse(
+      response,
+      (status) => `实时进度连接暂不可用（HTTP ${status}）。`,
+      handlers.signal,
+    );
+    throw new LiteratureRequestError(httpErr.message, {
+      status: httpErr.status,
+      requestId: httpErr.requestId,
+      code: httpErr.code,
+      transient: httpErr.transient,
+      timedOut: httpErr.timedOut,
+      cause: httpErr,
+    });
+  }
+
+  if (!response.body) return "ended";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  handlers.signal?.addEventListener("abort", onAbort, { once: true });
+
+  const dispatchEvent = (evt: SseEvent): "completed" | "ended" | null => {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(evt.data);
+    } catch {
+      return null;
+    }
+    if (evt.event === "progress" && payload && typeof payload === "object") {
+      handlers.onProgress?.(payload as LiveProgress);
+      return null;
+    }
+    if (evt.event === "complete" && payload && typeof payload === "object") {
+      handlers.onComplete?.(payload as HistoryRecord);
+      return "completed";
+    }
+    if (evt.event === "error" && payload && typeof payload === "object") {
+      handlers.onServerError?.(payload as { status?: number; detail?: string });
+      return "ended";
+    }
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        const parsed = parseSseFrames(buffer);
+        buffer = parsed.remainder;
+        for (const evt of parsed.events) {
+          const outcome = dispatchEvent(evt);
+          if (outcome) {
+            await reader.cancel().catch(() => undefined);
+            return outcome;
+          }
+        }
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          const parsed = parseSseFrames(`${buffer}\n\n`);
+          for (const evt of parsed.events) {
+            const outcome = dispatchEvent(evt);
+            if (outcome) return outcome;
+          }
+        }
+        return "ended";
+      }
+    }
+  } finally {
+    handlers.signal?.removeEventListener("abort", onAbort);
+    reader.releaseLock();
   }
 }
 

@@ -1,6 +1,7 @@
 """Read-only literature catalogue and bounded document-QA worker."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -23,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from filelock import FileLock, Timeout as LockTimeout
 from .qa_history import HistoryStore
+from .qa_progress import read_live_progress
 from .citation_reader import citation_regions
 from literature_rag.diagnostics import configuration_snapshot
 
@@ -59,6 +61,7 @@ class Question(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     question: str = Field(min_length=2, max_length=2000)
     request_id: UUID = Field(default_factory=uuid4)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 @contextmanager
@@ -197,22 +200,27 @@ class QuestionRunner:
                                 max_age=180 * 86400, path='/api/v1/literature')
         return owner
 
-    def perform(self, record_id, question, configuration, started):
+    def perform(self, record_id, question, configuration, started, run_id=None, conversation_history=None):
         with step("qa.background_job", record_id=record_id):
-            self._perform(record_id, question, configuration, started)
+            self._perform(record_id, question, configuration, started, run_id=run_id,
+                          conversation_history=conversation_history)
 
-    def _perform(self, record_id, question, configuration, started):
-        from .agent_answer import track_agent_processes
+    def _perform(self, record_id, question, configuration, started, run_id=None, conversation_history=None):
+        from .agent_answer import bind_agent_run_id, bind_conversation_history, track_agent_processes
         try:
             try:
                 if self.config.supports_general_questions:
-                    with track_agent_processes(self._register_process, self._unregister_process):
+                    with (bind_agent_run_id(run_id),
+                          bind_conversation_history(conversation_history),
+                          track_agent_processes(self._register_process, self._unregister_process)):
                         result = run_answer(self.config, question)
                 else:
                     with step('qa.library_check'):
                         available_documents = documents(self.config)
                     if available_documents:
-                        with track_agent_processes(self._register_process, self._unregister_process):
+                        with (bind_agent_run_id(run_id),
+                              bind_conversation_history(conversation_history),
+                              track_agent_processes(self._register_process, self._unregister_process)):
                             result = run_answer(self.config, question)
                     else:
                         result = {'status': 'refused', 'answer': '文献库中暂无已完成导入的文献，请先补充文献。', 'citations': [],
@@ -244,17 +252,20 @@ class QuestionRunner:
 
     def submit(self, owner, body, started):
         key = str(body.request_id)
+        conv_id = body.conversation_id or None
         # Serialize the check/create/schedule boundary for idempotent submissions.
         with self.lock:
             existing = self.store.by_key(owner, key)
             if existing:
-                if existing['question'] != body.question:
-                    raise HTTPException(409, '同一提交编号不能用于不同问题。')
+                if not self.store.same_submission(existing, body.question, conv_id):
+                    raise HTTPException(409, '同一提交编号不能更换问题或对话。新建对话请使用新的提交编号。')
                 if existing['id'] in self.save_errors:
                     raise HTTPException(503, '回答保存失败，请重新提交问题。')
                 return existing
             if self.executor is None:
                 raise HTTPException(503, '文献问答服务正在关闭。')
+            if conv_id and not self.store.conversation_exists(conv_id):
+                raise HTTPException(404, '没有找到这段对话记录。')
             if not self.slot.acquire(blocking=False):
                 raise HTTPException(429, '已有文献问答正在处理，请稍后再试。')
             record = None
@@ -264,10 +275,19 @@ class QuestionRunner:
                 except Exception:
                     configuration = {'pipeline_version': 'literature-history-v1', 'configuration_available': False}
                 if context():configuration['observability']=context()
+                run_id = 'web-' + uuid4().hex
                 with step('qa.create_record'):
-                    record = self.store.create(owner, key, body.question, configuration)
+                    record = self.store.create(owner, key, body.question, configuration,
+                                               run_id=run_id, conversation_id=conv_id)
+                prior_history = (
+                    self.store.recent_completed_turns(record['conversation_id'], before_record_id=record['id'])
+                    if record.get('turn_index', 1) > 1 else []
+                )
                 with step('qa.schedule', record_id=record['id']):
-                    self.executor.submit(copy_context().run, self.perform, record['id'], body.question, configuration, started)
+                    self.executor.submit(
+                        copy_context().run, self.perform, record['id'], body.question,
+                        configuration, started, run_id, prior_history,
+                    )
                 return record
             except Exception:
                 self.slot.release()
@@ -322,6 +342,9 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
             raise HTTPException(404, '没有找到这条问答记录。')
         if runner.has_save_error(record_id):
             raise HTTPException(503, '回答保存失败，请重新提交问题。')
+        if item.get('status') == 'processing':
+            run_id = runner.database(runner.store.get_run_id, record_id)
+            item['progress'] = read_live_progress(config.root, run_id, created_at=item.get('created_at'), status='processing')
         return item
 
     @routes.get('/documents')
@@ -332,7 +355,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
             supports_general = config.supports_general_questions
             items = ([] if supports_general and not (config.library_root / 'metadata.sqlite3').is_file()
                      else documents(config))
-            message = ('科研问题使用平台文献和实验数据，每次提问独立处理。' if supports_general
+            message = ('科研问题使用平台文献和实验数据，支持连续追问与新开对话。' if supports_general
                        else '仅依据当前文献库回答，每次提问独立处理。')
             return {'enabled': True, 'documents': items, 'message': message,
                     'supports_general_questions': supports_general}
@@ -370,9 +393,11 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
 
     @routes.get('/history')
     def history(request: Request, response: Response, page: int = Query(1, ge=1, le=100000),
-                page_size: int = Query(10, ge=1, le=100), q: str = Query('', max_length=200)):
+                page_size: int = Query(10, ge=1, le=100), q: str = Query('', max_length=200),
+                grouped: bool = Query(False)):
         owner = runner.session(request, response)
-        return runner.database(runner.store.list, owner, page, page_size, q)
+        method = runner.store.list_conversations if grouped else runner.store.list
+        return runner.database(method, owner, page, page_size, q)
 
     @routes.get('/history/export')
     def export(request: Request):
@@ -389,6 +414,82 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         owner = runner.session(request, response)
         with step('qa.read_history', record_id=record_id):
             return detail(owner, record_id)
+
+    @routes.get('/conversations/{conversation_id}')
+    def conversation(conversation_id: str, request: Request, response: Response):
+        runner.session(request, response)
+        turns = runner.database(runner.store.conversation_turns, conversation_id)
+        if not turns:
+            raise HTTPException(404, '没有找到这段对话记录。')
+        for turn in turns:
+            if runner.has_save_error(turn['id']):
+                raise HTTPException(503, '回答保存失败，请重新提交问题。')
+            if turn.get('status') == 'processing':
+                run_id = runner.database(runner.store.get_run_id, turn['id'])
+                turn['progress'] = read_live_progress(
+                    config.root, run_id, created_at=turn.get('created_at'), status='processing',
+                )
+        return {'conversation_id': conversation_id, 'turns': turns}
+
+    @routes.get('/history/{record_id}/stream')
+    async def stream_record(record_id: str, request: Request):
+        setup_response = Response()
+        owner = runner.session(request, setup_response)
+        initial = detail(owner, record_id)
+        run_id = runner.database(runner.store.get_run_id, record_id)
+        # The temporary response has Content-Length: 0. Let the ASGI server
+        # frame the stream and copy only the session cookie below.
+        headers = {
+            'Cache-Control': 'no-cache, no-store',
+            'X-Accel-Buffering': 'no',
+        }
+
+        def _sse(event_name: str, payload: dict) -> str:
+            return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        async def event_stream():
+            if initial.get('status') != 'processing':
+                yield _sse('complete', initial)
+                return
+            last_signature = None
+            last_emit = perf_counter()
+            initial_progress = initial.get('progress') or read_live_progress(
+                config.root, run_id, created_at=initial.get('created_at'), status='processing',
+            )
+            sig = json.dumps({k: v for k, v in initial_progress.items() if k != 'elapsed_ms'}, ensure_ascii=False, sort_keys=True)
+            last_signature = sig
+            yield _sse('progress', initial_progress)
+            while True:
+                if await request.is_disconnected():
+                    return
+                await asyncio.sleep(0.35)
+                if await request.is_disconnected():
+                    return
+                try:
+                    current = await asyncio.to_thread(detail, owner, record_id)
+                except HTTPException as exc:
+                    yield _sse('error', {'status': exc.status_code, 'detail': exc.detail})
+                    return
+                if current.get('status') != 'processing':
+                    yield _sse('complete', current)
+                    return
+                progress = current.get('progress') or read_live_progress(
+                    config.root, run_id, created_at=current.get('created_at'), status='processing',
+                )
+                sig = json.dumps({k: v for k, v in progress.items() if k != 'elapsed_ms'}, ensure_ascii=False, sort_keys=True)
+                now_ts = perf_counter()
+                if sig != last_signature:
+                    last_signature = sig
+                    last_emit = now_ts
+                    yield _sse('progress', progress)
+                elif now_ts - last_emit >= 15.0:
+                    last_emit = now_ts
+                    yield ': keepalive\n\n'
+
+        stream = StreamingResponse(event_stream(), media_type='text/event-stream', headers=headers)
+        for cookie in setup_response.headers.getlist('set-cookie'):
+            stream.headers.append('set-cookie', cookie)
+        return stream
 
     @routes.get('/history/{record_id}/citations/{reference}/location')
     def citation_location(record_id: str, reference: int, request: Request, response: Response):

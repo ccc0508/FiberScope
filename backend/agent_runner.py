@@ -327,6 +327,7 @@ def main():
     p.add_argument('--first-round-only',action='store_true',help='Record the first JSON decision and stop before dispatch.')
     p.add_argument('--no-task-feedback',action='store_true',help='Specialists only: limit each selected role to one invocation for comparison.')
     a=p.parse_args();run_id=a.run_id or str(uuid4())
+    history = None
     if a.question_stdin:
         try:
             stdin_payload=json.loads(sys.stdin.read())
@@ -335,6 +336,11 @@ def main():
         if not isinstance(stdin_payload,dict) or not isinstance(stdin_payload.get('question'),str):
             p.error('--question-stdin requires a JSON object with a string "question" field')
         question=stdin_payload['question']
+        raw_history = stdin_payload.get('history')
+        if raw_history is not None:
+            if not isinstance(raw_history, list):
+                p.error('--question-stdin field "history" must be a list when provided')
+            history = raw_history
     else:
         question=a.question
     if a.first_round_only and (a.architecture!='single' or a.prompt_file):
@@ -358,7 +364,10 @@ def main():
         if a.first_round_only:args.append('--first-round-only')
         if a.no_task_feedback:args.append('--no-task-feedback')
         if a.prompt_file:args.extend(['--prompt-file',str(a.prompt_file.resolve())])
-        child_input=json.dumps({'question':question},ensure_ascii=False).encode('utf-8')
+        child_payload={'question':question}
+        if history:
+            child_payload['history']=history
+        child_input=json.dumps(child_payload,ensure_ascii=False).encode('utf-8')
         proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
             start_new_session=os.name!='nt',
             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
@@ -464,6 +473,8 @@ def main():
                            evidence_supplement_enabled=False,
                            parallel_search_executor=parallel_search if unified else None))
         run_options = {'first_round_only': True} if a.first_round_only else {}
+        if history and a.architecture == 'single':
+            run_options['conversation_history'] = history
         result=loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,**options).run(question,run_id,**run_options)
         checkpoint(result)
     finally:
