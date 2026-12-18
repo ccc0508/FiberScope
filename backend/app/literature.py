@@ -136,6 +136,7 @@ class ActiveQuestion:
     resume_digest: str | None = None
     previous_ms: int = 0
     recover_since: str | None = None
+    reconciled_at: float | None = None
     closing: bool = False
     pausing: bool = False
     process: subprocess.Popen | None = None
@@ -190,7 +191,7 @@ class QuestionRunner:
             pause_signal(rid).with_suffix('.handoff').unlink(missing_ok=True)
             if not keep:
                 folder = web_run_folder(rid)
-                for file in ('checkpoint.json', 'checkpoint.tmp'):
+                for file in ('checkpoint.json', 'checkpoint.tmp', 'checkpoint.next.json', 'checkpoint.next.tmp'):
                     (folder / file).unlink(missing_ok=True)
         except OSError:
             logger.warning('Unable to clean pause files for %s', rid)
@@ -319,10 +320,16 @@ class QuestionRunner:
         from .qa_recovery import reconcile
         from literature_rag.application.agent_recovery import RecoveryJournal
         recovering = bool(job.recover_since)
+        timed_out = False
         while True:
             if recovering:
+                from_restart = bool(job.recover_since)
                 with step('qa.reconcile', record_id=job.record_id):
-                    result = reconcile(self.store, job, question, timeout=self.config.timeout_seconds + 30)
+                    result = reconcile(self.store, job, question, timeout=self.config.timeout_seconds + 30,
+                                       timed_out=timed_out)
+                if from_restart and not job.recover_since:
+                    # previous_ms already includes the surviving worker's time through commit.
+                    job.reconciled_at = perf_counter()
                 if result is not None:
                     return result
             with self.lock:
@@ -334,11 +341,14 @@ class QuestionRunner:
                       track_agent_processes(self._register_process, self._unregister_process)):
                     return run_answer(self.config, question)
             except (HTTPException, OSError, subprocess.SubprocessError) as error:
-                if isinstance(error, HTTPException) and error.status_code != 503:
+                if isinstance(error, HTTPException) and error.status_code not in (503, 504):
                     raise
-                if (not self.config.supports_general_questions or self._closing or job.cancelling
-                        or not RecoveryJournal(self.store.path, job.run_id).read()):
+                if not self.config.supports_general_questions or self._closing or job.cancelling:
                     raise
+                entry = RecoveryJournal(self.store.path, job.run_id).read()
+                if not entry:
+                    raise
+                timed_out = isinstance(error, HTTPException) and error.status_code == 504
                 # Only an interrupted worker can reach this path. A normal model
                 # error is already a terminal result, never a reason to replay.
                 recovering = True
@@ -380,7 +390,8 @@ class QuestionRunner:
             # the worker releases the slot, after the child process has been reaped.
             with self.lock:
                 job = self.active
-                elapsed = job.previous_ms + int((perf_counter() - started) * 1000)
+                active_start = job.reconciled_at if job.reconciled_at is not None else started
+                elapsed = job.previous_ms + int((perf_counter() - active_start) * 1000)
                 from literature_rag.application.agent_recovery import RecoveryJournal
                 # A service shutdown is different from the user pressing Stop.
                 # Leave an unfinished journal for the next owner of the process lock.

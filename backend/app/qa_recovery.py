@@ -15,7 +15,7 @@ def interrupted(reason):
     return dict(status='interrupted', reason_code=reason)
 
 
-def reconcile(store, job, question, *, timeout):
+def reconcile(store, job, question, *, timeout, timed_out=False):
     """Return a terminal result, or None with a committed restart authorization."""
     rid = job.run_id
     folder = web_run_folder(rid)
@@ -56,10 +56,21 @@ def reconcile(store, job, question, *, timeout):
             return adapt_saved_run(state, rid, job.previous_ms)
         if phase in ('model', 'tools'):
             return interrupted('recovery_uncertain')
+        if timed_out and phase != 'paused':
+            # A hard deadline cannot authorize another dispatch.
+            from fastapi import HTTPException
+            raise HTTPException(504, '文献问答超时。')
         if phase not in ('ready', 'paused', 'restoring', 'resuming'):
             return interrupted('service_restarted')
         digest = entry['digest']
-        read_snapshot(folder / 'checkpoint.json', digest, rid, question)
+        path = folder / 'checkpoint.json'
+        try:
+            read_snapshot(path, digest, rid, question)
+        except InvalidCheckpoint:
+            # SQLite committed but promotion of the staged file was interrupted.
+            pending = folder / 'checkpoint.next.json'
+            read_snapshot(pending, digest, rid, question)
+            pending.replace(path)
         if phase == 'paused' or job.pausing or pause_signal(rid).exists():
             return dict(status='paused', pause_digest=digest, reason_code='user_paused')
         if phase != 'ready' or entry['attempts']:

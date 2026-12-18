@@ -124,9 +124,14 @@ class PauseController:
             remaining=remaining, workflow=_workflow(s.workflow), research=_research(s.research),
             accounting=_accounting(s),
         )
-        save_state(self.path, frame.model_dump(mode='json'))
         if self.journal:
-            self.journal.mark('paused' if requested else 'ready', self.path)
+            # Keep the last committed file intact until SQLite authorizes its successor.
+            pending = self.path.with_name('checkpoint.next.json')
+            save_state(pending, frame.model_dump(mode='json'))
+            self.journal.mark('paused' if requested else 'ready', pending)
+            pending.replace(self.path)
+        else:
+            save_state(self.path, frame.model_dump(mode='json'))
         if not requested:
             if self.journal and self.signal.with_suffix('.handoff').exists():
                 s.state.update(status='handoff', stop_reason='service_shutdown')

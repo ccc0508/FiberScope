@@ -95,7 +95,12 @@ def test_recovery_is_automatic_and_bounded(setup, monkeypatch, phase):
 
 
 def test_surviving_worker_finishes_without_second_dispatch(setup, monkeypatch):
+    from datetime import datetime
+    import literature_rag.application.agent_recovery as journal_module
     config, store, row, journal, path = setup
+    clock = [30.]
+    monkeypatch.setattr(literature, 'perf_counter', lambda: clock[0])
+    monkeypatch.setattr(journal_module, 'time', lambda: datetime.fromisoformat(row['created_at']).timestamp() + clock[0])
     journal.mark('model')
     calls = []
     monkeypatch.setattr(literature, 'run_answer', lambda *_: calls.append('duplicate'))
@@ -105,6 +110,7 @@ def test_surviving_worker_finishes_without_second_dispatch(setup, monkeypatch):
             runner.ensure()
             job = runner.active
             assert not job.finished.wait(.3)
+            clock[0] = 40.
             result = path.parent / 'state.json'
             result.write_text(json.dumps(dict(run_id=journal.run_id, question=row['question'],
                                               status='completed', answer='原任务完成')), encoding='utf8')
@@ -112,8 +118,66 @@ def test_surviving_worker_finishes_without_second_dispatch(setup, monkeypatch):
         assert job.finished.wait(3)
         assert store.get('', row['id'])['status'] == 'answered'
         assert not calls
+        assert store.get('', row['id'])['latency_ms'] == 40000
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize('phase', ['finished', 'model', 'tools', 'ready'])
+def test_timeout_after_commit(setup, monkeypatch, phase):
+    config, store, row, journal, path = setup
+    runner = literature.QuestionRunner(config)
+    calls = []
+    def timeout(*args):
+        calls.append(1)
+        result = path.parent / 'state.json'
+        result.write_text(json.dumps(dict(run_id=journal.run_id, question=row['question'],
+                                          status='completed', answer='saved')), encoding='utf8')
+        if phase == 'finished':
+            journal.mark('finished', result)
+        elif phase != 'ready':
+            journal.mark(phase)
+        raise literature.HTTPException(504, 'timeout')
+    monkeypatch.setattr(literature, 'run_answer', timeout)
+    runner.active = literature.ActiveQuestion(row['id'], journal.run_id)
+    assert runner.slot.acquire(False)
+    runner._perform(row['id'], row['question'], {}, literature.perf_counter(), journal.run_id)
+    record = store.get('', row['id'])
+    assert calls == [1]
+    if phase == 'finished':
+        assert record['status'] == 'answered'
+        assert record['result']['answer'] == 'saved'
+    elif phase == 'ready':
+        assert record['reason_code'] == 'timeout'
+    else:
+        assert record['reason_code'] == 'recovery_uncertain'
+
+
+@pytest.mark.parametrize('committed', [False, True])
+def test_crash_before_checkpoint_promotion(setup, monkeypatch, committed):
+    from types import SimpleNamespace
+    from app.qa_recovery import reconcile
+    from literature_rag.application import agent_checkpoint as cp
+    config, store, row, journal, path = setup
+    original = path.read_bytes()
+    control = cp.PauseController(path.parent, {}, lambda _: [], journal=journal)
+    monkeypatch.setattr(control, 'runtime', lambda _: 'fixture')
+    monkeypatch.setattr(cp, '_research', lambda _: {})
+    monkeypatch.setattr(cp, '_accounting', lambda _: {})
+    mark = journal.mark
+    def crash(*args):
+        if committed:
+            mark(*args)
+        raise SystemExit('simulated crash')
+    monkeypatch.setattr(journal, 'mark', crash)
+    s = SimpleNamespace(remaining=lambda: 70., run_id=journal.run_id, workflow=None, research=None,
+                        state=dict(run_id=journal.run_id, question=row['question']), messages=[])
+    with pytest.raises(SystemExit):
+        control.boundary(s, 'finalize')
+    job = literature.ActiveQuestion(row['id'], journal.run_id)
+    assert reconcile(store, job, row['question'], timeout=1) is None
+    assert (path.read_bytes() == original) == (not committed)
+    assert job.resume_digest == sha256(path.read_bytes()).hexdigest()
 
 
 @pytest.mark.parametrize('second_crash', [False, True])
