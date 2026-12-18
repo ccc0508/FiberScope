@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
 import { apiPrefix, normalizeBasePath, normalizeBaseUrl, routeUrl } from "./smoke-helpers.mjs";
 
@@ -166,6 +167,12 @@ async function testLiteratureRoute(context) {
   const pageErrors = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
 
+  let renamed = null;
+  let deleted = false;
+  const pendingTurn = {
+    id: "rec-3", conversation_id: "rec-1", turn_index: 3, status: "processing",
+    question: "停止后编辑这轮问题", created_at: "2026-05-01T09:10:00Z", result: null,
+  };
   let askCount = 0;
   let releasePost;
   const waitingForRelease = new Promise((resolve) => { releasePost = resolve; });
@@ -217,11 +224,29 @@ async function testLiteratureRoute(context) {
         ],
       });
     }
+    if (rel === "literature/conversations/rec-1/manage") {
+      const change = route.request().postDataJSON();
+      if (change.action === "rename") renamed = change.title;
+      if (change.action === "delete") deleted = true;
+      if (change.action === "restore") deleted = false;
+      return fulfillJson(route, { title: renamed });
+    }
+    if (rel === "literature/history/rec-3/cancel") {
+      assert.equal(route.request().method(), "POST");
+      return fulfillJson(route, { ...pendingTurn, status: "cancelled", reason_code: "user_cancelled" });
+    }
+    if (rel === "literature/history/rec-3/stream") {
+      return route.fulfill({ status: 200, contentType: "text/event-stream", body: ": keepalive\n\n" });
+    }
+    if (rel === "literature/history/rec-3") return fulfillJson(route, pendingTurn);
     if (rel === "literature/history") {
+      if (deleted !== (new URL(route.request().url()).searchParams.get("deleted") === "true")) {
+        return fulfillJson(route, { data: [], pagination: { page: 1, total: 0, total_pages: 0 } });
+      }
       return fulfillJson(route, {
         data: [
           {
-            id: baseRecord.id,
+            id: baseRecord.id, title: renamed,
             question: baseRecord.question,
             status: baseRecord.status,
             created_at: baseRecord.created_at,
@@ -238,6 +263,7 @@ async function testLiteratureRoute(context) {
     }
     if (rel === "literature/ask" && route.request().method() === "POST") {
       askCount += 1;
+      if (askCount === 2) return fulfillJson(route, pendingTurn);
       if (askCount === 1) {
         await waitingForRelease;
         return fulfillJson(route, {
@@ -333,6 +359,29 @@ async function testLiteratureRoute(context) {
     const headers = await page.locator("#lit-cite-rec-2-2 .eq-table th").allTextContents();
     assert.match(headers[0], /抗张指数 · sw_tensile/);
     assert.match(headers[1], /抗张指数 · hw_tensile/);
+    async function downloadText(name) {
+      const download = page.waitForEvent("download");
+      await page.getByRole("button", { name, exact: true }).click();
+      return readFile(await (await download).path(), "utf8");
+    }
+    assert.match(await downloadText("下载 CSV"), /72\.5/);
+    const note = await downloadText("整段笔记");
+    assert.ok(note.includes("[1-1]") && note.includes("[2-2]") && note.includes("PFI_Beating_Cellulose.pdf"));
+    assert.match(await downloadText("对话 CSV"), /针叶木纤维平均长度/);
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
+    await page.locator("#lit-turn-rec-2").getByRole("button", { name: "复制 Markdown" }).click();
+    assert.match(await page.getByLabel("手动复制回答").inputValue(), /参考来源/);
+    await page.locator(".lh-more").click();
+    await page.getByRole("button", { name: "重命名" }).click();
+    await page.getByLabel("对话名称").fill("打浆机理");
+    await page.getByRole("button", { name: "保存名称" }).click();
+    await page.locator(".lit-chat-head h2").filter({ hasText: "打浆机理" }).waitFor();
+    await page.locator("#literature-question").fill(pendingTurn.question);
+    await page.getByRole("button", { name: "发送追问" }).click();
+    await page.getByRole("button", { name: "停止生成" }).click();
+    await page.locator("#lit-turn-rec-3").getByText("已停止生成").waitFor();
+    await page.getByRole("button", { name: "编辑问题" }).click();
+    assert.equal(await page.locator("#literature-question").inputValue(), pendingTurn.question);
     assert.equal(await historyRow.isEnabled(), true);
     assert.equal(await page.locator("#literature-question").isEnabled(), true);
     await page.getByRole("button", { name: "新建对话" }).click();
@@ -356,6 +405,15 @@ async function testLiteratureRoute(context) {
     assert.match(exportAlertText, /req-export-503/);
     assert.equal(page.url(), beforeExportUrl, "Failed export must not navigate the SPA away");
 
+    await page.locator(".lh-more").click();
+    await page.getByRole("button", { name: "删除", exact: true }).click();
+    await page.getByRole("button", { name: "移入回收站" }).click();
+    await page.locator(".history-row").waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "回收站", exact: true }).click();
+    await page.getByRole("button", { name: "恢复", exact: true }).click();
+    await page.getByText("回收站为空。").waitFor();
+    await page.getByRole("button", { name: "返回历史" }).click();
+    await page.locator(".history-row").filter({ hasText: "打浆机理" }).waitFor();
     assert.deepEqual(pageErrors, [], `Uncaught page errors on /literature: ${pageErrors.join("; ")}`);
   } finally {
     releasePost();

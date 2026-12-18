@@ -199,18 +199,21 @@ def test_single_agent_answers_directly_without_a_library(configured, monkeypatch
 
 
 def test_worker_deadline_and_error_redaction(configured, monkeypatch):
-    def timeout(*args, **kwargs):
-        assert args[0][1:4] == ['-I', '-X', 'utf8']
+    def timeout(**kwargs):
         assert kwargs['timeout'] == 90
         assert 'shell' not in kwargs
         assert json.loads(kwargs['input'])['question'] == '打浆影响？'
         assert json.loads(kwargs['input'])['request_timeout_seconds'] == 90
         raise subprocess.TimeoutExpired('worker', 90)
-    monkeypatch.setattr(subprocess, 'run', timeout)
+    def deadline_process(args, **kwargs):
+        assert args[1:4] == ['-I', '-X', 'utf8']
+        return SimpleNamespace(communicate=lambda **kw: timeout(**kw) if 'input' in kw else None, poll=lambda: 1)
+    monkeypatch.setattr(subprocess, 'Popen', deadline_process)
     with pytest.raises(HTTPException) as error:
         literature.run_answer(configured, '打浆影响？')
     assert error.value.status_code == 504
-    monkeypatch.setattr(subprocess, 'run', lambda *a,**k: SimpleNamespace(returncode=1,stdout='',stderr='secret-api-key-and-provider-url'))
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **k: SimpleNamespace(
+        returncode=1, poll=lambda: 1, communicate=lambda **kw: ('', 'secret-api-key-and-provider-url')))
     with pytest.raises(HTTPException) as error:
         literature.run_answer(configured, '打浆影响？')
     assert 'secret' not in str(error.value.detail)
@@ -219,14 +222,16 @@ def test_worker_deadline_and_error_redaction(configured, monkeypatch):
 
 def test_answer_serialization_and_bad_worker_output(configured, monkeypatch):
     body={'status':'answered','answer':'有依据的回答 [1]','citations':[{'ref':'[1]','document_id':'doc1','page_start':3,'excerpt':'original evidence'}],'latency_ms':20}
-    monkeypatch.setattr(subprocess, 'run', lambda *a,**k: SimpleNamespace(returncode=0,stdout=json.dumps(body)))
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **k: SimpleNamespace(
+        returncode=0, poll=lambda: 0, communicate=lambda **kw: (json.dumps(body), '')))
     client = client_for(configured)
     response = client.post('/api/v1/literature/ask',json={'question':'打浆影响？'})
     record = finished(client, response.json()['id'])
     assert record['result']['answer'] == body['answer']
     assert record['result']['citations'] == body['citations']
     assert record['latency_ms'] is not None
-    monkeypatch.setattr(subprocess, 'run', lambda *a,**k: SimpleNamespace(returncode=0,stdout='not-json'))
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **k: SimpleNamespace(
+        returncode=0, poll=lambda: 0, communicate=lambda **kw: ('not-json', '')))
     response = client.post('/api/v1/literature/ask',json={'question':'打浆影响？'})
     record = finished(client, response.json()['id'])
     assert record['status'] == 'failed'
@@ -354,3 +359,92 @@ def test_question_runner_close_terminates_active_agent_subprocess(configured, mo
     elapsed = time.monotonic() - t0
     assert elapsed < 5
     assert spawned and spawned[0].poll() is not None
+
+
+@pytest.mark.parametrize('engine', ['legacy', 'agent'])
+def test_cancel_reaps_worker_and_only_affects_selected_record(configured, monkeypatch, engine):
+    import sys
+    from app import agent_answer
+
+    base = '/api/v1/literature'
+    started = Event()
+    real_popen = subprocess.Popen
+    spawned = []
+
+    def slow_worker(args, **kwargs):
+        if not any(str(arg).endswith(('agent_runner.py', 'literature_worker.py')) for arg in args):
+            return real_popen(args, **kwargs)
+        proc = real_popen([sys.executable, '-c', 'import time; time.sleep(30)'], **kwargs)
+        spawned.append(proc)
+        started.set()
+        return proc
+
+    monkeypatch.setattr(agent_answer.subprocess, 'Popen', slow_worker)
+    config = configured.model_copy(update={'engine': engine})
+    client = client_for(config)
+    record = client.post(base + '/ask', json={'question': '测试停止'}).json()
+    assert started.wait(5)
+    rid = record['id']
+    url = f'{base}/history/{rid}/cancel'
+    assert client.post(base + '/history/wrong/cancel').status_code == 404
+    assert client.post(url, headers={'Origin': 'https://example.invalid'}).status_code == 403
+    assert client.post(f'{base}/conversations/{rid}/manage', json={'action': 'delete'}).status_code == 409
+    assert spawned[0].poll() is None
+    for _ in range(2):
+        result = client.post(url).json()
+        assert result['status'] == 'cancelled' and result['result'] is None
+    assert spawned[0].poll() is not None
+    assert 'cancelled' in client.get(f'{base}/history/{rid}/stream').text
+    for grouped in ['true', 'false']:
+        assert client.get(base + '/history?grouped=' + grouped).json()['data'][0]['status'] == 'cancelled'
+    assert json.loads(client.get(base + '/history/export').text)['status'] == 'cancelled'
+    assert not literature.HistoryStore(config.root / 'qa_history.sqlite3').recent_completed_turns(rid)
+    monkeypatch.setattr(literature, 'run_answer', lambda *_: dict(
+        status='answered', answer='ok', citations=[], latency_ms=1))
+    new = client.post(base + '/ask', json={'question': '继续测试', 'conversation_id': rid})
+    assert new.status_code == 202
+    second = new.json()['id']
+    assert finished(client, second)['status'] == 'answered'
+    assert client.post(f'{base}/history/{second}/cancel').json()['status'] == 'answered'
+
+
+def test_cancel_before_process_registration_cannot_publish_late_result(configured, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from app import agent_answer
+
+    entered, release = Event(), Event()
+    killed = []
+    def delayed_worker(*args):
+        entered.set()
+        assert release.wait(5)
+        returncode, _ = agent_answer.run_tracked_worker(['mock'], None, '', 3)
+        pytest.fail(f'registration should reject the late worker ({returncode})')
+
+    def stop(proc):
+        killed.append(proc)
+        proc.returncode = -1
+
+    fake = SimpleNamespace(returncode=None, communicate=lambda **kw: ('', ''), poll=lambda: fake.returncode)
+    monkeypatch.setattr(agent_answer.subprocess, 'Popen', lambda *a, **kw: fake)
+    monkeypatch.setattr(agent_answer, 'terminate_process_tree', stop)
+    monkeypatch.setattr(literature, 'run_answer', delayed_worker)
+    runner = literature.QuestionRunner(configured)
+    runner.ensure()
+    try:
+        owner, _ = runner.store.session(None)
+        record = runner.submit(owner, literature.Question(question='启动前取消'), time.perf_counter())
+        assert entered.wait(5)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(runner.cancel, record['id'])
+            for _ in range(200):
+                with runner.lock:
+                    if runner.active.cancelling:
+                        break
+                time.sleep(0.005)
+            release.set()
+            future.result(timeout=5)
+        assert killed == [fake]
+        assert runner.store.get(owner, record['id'])['status'] == 'cancelled'
+    finally:
+        release.set()
+        runner.close()

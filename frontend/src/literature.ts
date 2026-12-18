@@ -51,9 +51,12 @@ export interface Answer {
 export interface HistoryItem {
   id: string;
   question: string;
+  title?: string | null;
+  pinned_at?: string | null;
+  deleted_at?: string | null;
   latest_question?: string | null;
   started_at?: string | null;
-  status: "processing" | "answered" | "refused" | "failed" | "interrupted";
+  status: "processing" | "answered" | "refused" | "failed" | "interrupted" | "cancelled";
   created_at: string;
   completed_at: string | null;
   latency_ms: number | null;
@@ -90,11 +93,12 @@ export interface HistoryRecord extends HistoryItem {
   progress?: LiveProgress | null;
 }
 export interface ConversationThread {
+  title?: string | null;
   conversation_id: string;
   turns: HistoryRecord[];
 }
 export const stateNames: Record<HistoryItem["status"], string> = {
-  processing: "处理中", answered: "已回答", refused: "未能可靠回答", failed: "处理失败", interrupted: "处理中断",
+  processing: "处理中", answered: "已回答", refused: "未能可靠回答", failed: "处理失败", interrupted: "处理中断", cancelled: "已停止",
 };
 export const failureReasonMessages: Record<string, string> = {
   timeout: "本次问答超时，记录已保存，可以重新提问。",
@@ -446,6 +450,12 @@ export interface QueryField {
   unitStatus: string | null;
   unitNote: string | null;
 }
+export function unitLabel(field: QueryField) {
+  if (field.unitStatus === "tentative") return field.unit ? `${field.unit}，单位暂定` : "单位暂定";
+  if (field.unitStatus === "unconfirmed") return field.unit ? `${field.unit}，单位未确认` : "单位未确认";
+  return field.unit;
+}
+
 export interface QueryExcerpt {
   sql: string | null;
   views: string[];

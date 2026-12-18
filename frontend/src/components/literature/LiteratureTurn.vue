@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { RotateCcw, Sparkles } from "lucide-vue-next";
+import { computed, nextTick, ref } from "vue";
+import { Copy, Download, FileCode2, RotateCcw, Sparkles } from "lucide-vue-next";
+import { copyText, downloadTurns } from "../../qaExport";
 import AnswerBlocks from "./AnswerBlocks.vue";
 import { answerBlocks } from "../../answerMarkdown";
 import LiteratureCitations from "./LiteratureCitations.vue";
@@ -23,7 +24,27 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   reask: [turn: HistoryRecord];
+  edit: [question: string];
 }>();
+
+const body = ref<HTMLElement>();
+const manual = ref<HTMLTextAreaElement>();
+const manualText = ref("");
+const copyNotice = ref("");
+async function copyAnswer(markdown: boolean) {
+  const plain = body.value?.querySelector<HTMLElement>(".lit-body")?.innerText;
+  const text = copyText(props.turn, markdown ? undefined : plain);
+  manualText.value = "";
+  try {
+    await navigator.clipboard.writeText(text);
+    copyNotice.value = markdown ? "已复制 Markdown" : "已复制回答";
+  } catch {
+    manualText.value = text;
+    copyNotice.value = "浏览器未允许自动复制，请手动复制选中的内容。";
+    await nextTick();
+    manual.value?.select();
+  }
+}
 
 const citationsPanel = ref<InstanceType<typeof LiteratureCitations>>();
 
@@ -64,6 +85,7 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
             v-if="turn.status === 'processing'"
             class="chat-status-pill running"
           >正在查阅</span>
+          <span v-else-if="turn.status === 'cancelled'" class="chat-status-pill">已停止生成</span>
           <span
             v-else-if="isFailure"
             class="chat-status-pill bad"
@@ -100,6 +122,10 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
         :progress="effectiveProgress"
       />
 
+      <div v-else-if="turn.status === 'cancelled'" class="turn-actions" role="status">
+        <span>已保留问题，本轮不会用于后续追问。</span>
+        <button type="button" :disabled="asking" @click="emit('edit', turn.question)">编辑问题</button>
+      </div>
       <div v-else-if="isFailure" class="chat-turn-error" role="alert">
         <p>{{ failureReasonMessage(turn.reason_code) }}</p>
         <button type="button" class="button" :disabled="asking" @click="emit('reask', turn)">
@@ -107,7 +133,7 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
         </button>
       </div>
 
-      <div v-else-if="answer" class="chat-asst-content" aria-live="polite">
+      <div v-else-if="answer" ref="body" class="chat-asst-content" aria-live="polite">
         <div v-if="answer.review_summary" class="lit-review" :class="`tone-${reviewTone}`" role="status">
           <p><i aria-hidden="true"></i>{{ answer.review_summary.notice }}</p>
           <details v-if="answer.review_summary.unresolved.length">
@@ -122,6 +148,13 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
 
         <AnswerBlocks :blocks="blocks" :has-citation="hasCitation" @focus="focusCitation" />
 
+        <div class="turn-actions">
+          <button type="button" @click="copyAnswer(false)"><Copy :size="13" />复制回答</button>
+          <button type="button" @click="copyAnswer(true)"><FileCode2 :size="13" />复制 Markdown</button>
+          <button type="button" @click="downloadTurns([turn], turn.question, 'md')"><Download :size="13" />导出本轮笔记</button>
+          <span role="status">{{ copyNotice }}</span>
+        </div>
+        <textarea v-if="manualText" ref="manual" class="manual-copy" :value="manualText" readonly aria-label="手动复制回答" />
         <LiteratureCitations
           ref="citationsPanel"
           :citations="answer.citations"
@@ -135,6 +168,19 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
 </template>
 
 <style scoped>
+.turn-actions, .turn-actions button {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.turn-actions { margin-top: 10px; }
+.turn-actions button { gap: 5px; min-height: 30px; }
+.turn-actions button:hover { color: var(--accent-ink, var(--accent)); }
+.manual-copy { width: 100%; min-height: 100px; }
+
 .chat-turn {
   display: grid;
   gap: 14px;

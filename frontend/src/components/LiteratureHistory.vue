@@ -1,14 +1,75 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from "vue";
-import { ChevronDown, Download, History, RefreshCw, Search } from "lucide-vue-next";
-import { literatureRequest, secondsLabel, stateNames, timeLabel, type HistoryItem } from "../literature";
+import { nextTick, onBeforeUnmount, ref } from "vue";
+import { ChevronDown, Download, Ellipsis, History, Pin, RefreshCw, Search } from "lucide-vue-next";
+import { downloadTurns } from "../qaExport";
+import { type ConversationThread, literatureRequest, secondsLabel, stateNames, timeLabel, type HistoryItem } from "../literature";
 import { describeHttpError, downloadBlob, isAbortError } from "../http";
 import { apiPath } from "../urls";
 
 const props = defineProps<{ selectedConversation?: string | null; submitting?: boolean }>();
-const emit = defineEmits<{ select: [conversationId: string]; ready: [latest?: HistoryItem] }>();
+const emit = defineEmits<{ select: [conversationId: string]; ready: [latest?: HistoryItem]; managed: [id: string, action: string, title?: string] }>();
 const items = ref<HistoryItem[]>([]), search = ref(""), page = ref(1), total = ref(0), pages = ref(0);
 const loading = ref(false), error = ref(""), exporting = ref(false), exportError = ref(""), exportNotice = ref("");
+const trash = ref(false);
+const menu = ref("");
+const saving = ref(false);
+const dialog = ref<HTMLDialogElement>();
+const draft = ref("");
+const target = ref<HistoryItem>();
+const operation = ref<"rename" | "delete">("rename");
+const manageError = ref("");
+type Action = "rename" | "pin" | "unpin" | "delete" | "restore" | "md" | "csv";
+
+function switchList() {
+  trash.value = !trash.value;
+  items.value = [];
+  total.value = 0;
+  pages.value = 0;
+  search.value = "";
+  menu.value = "";
+  manageError.value = "";
+  exportError.value = "";
+  exportNotice.value = "";
+  find();
+}
+
+async function confirmChange(item: HistoryItem, action: "rename" | "delete") {
+  target.value = item;
+  operation.value = action;
+  draft.value = (item.title || item.question).slice(0, 100);
+  manageError.value = "";
+  await nextTick();
+  dialog.value?.showModal();
+  dialog.value?.querySelector("input")?.select();
+}
+
+async function manage(item: HistoryItem, action: Action) {
+  if (saving.value) return;
+  const id = item.conversation_id || item.id;
+  const url = `conversations/${encodeURIComponent(id)}`;
+  saving.value = true;
+  manageError.value = "";
+  try {
+    if (action === "csv" || action === "md") {
+      const thread = await literatureRequest<ConversationThread>(url);
+      downloadTurns(thread.turns, thread.title || item.question, action);
+    } else {
+      const result = await literatureRequest<{ title?: string }>(url + "/manage", {
+        action, ...(action === "rename" ? { title: draft.value.trim() } : {}),
+      });
+      emit("managed", id, action, result.title);
+      if (items.value.length === 1 && page.value > 1 && (action === "delete" || action === "restore")) page.value--;
+      await refresh();
+    }
+    menu.value = "";
+    dialog.value?.close();
+  } catch (e) {
+    manageError.value = describeHttpError(e, "对话操作失败，请重试。");
+  } finally {
+    saving.value = false;
+  }
+}
+
 let controller: AbortController | undefined;
 let exportController: AbortController | undefined;
 let disposed = false;
@@ -25,13 +86,14 @@ async function refresh(initial = false) {
       page_size: "6",
       q: search.value,
       grouped: "true",
+      deleted: String(trash.value),
     });
     const result = await literatureRequest<{ data: HistoryItem[]; pagination: { total: number; total_pages: number } }>(`history?${query}`, undefined, current.signal, { timeoutMs: 0 });
     if (current.signal.aborted || disposed) return;
     items.value = result.data;
     total.value = result.pagination.total;
     pages.value = result.pagination.total_pages;
-    if (initial) emit("ready", items.value[0]);
+    if (initial) emit("ready", trash.value ? undefined : items.value[0]);
   } catch (e) {
     if (disposed || controller !== current) return;
     error.value = current.signal.aborted ? "历史读取超时，请重试。" : describeHttpError(e, "历史读取失败。");
@@ -80,46 +142,68 @@ refresh(true);
       <span class="lh-count">{{ total }} 段对话</span>
       <ChevronDown class="lh-chevron" :size="17" aria-hidden="true" />
     </summary>
-    <p class="history-note">记录长期保存在服务器，所有访问者均可查看和导出。清除 Cookie 或更换浏览器不影响查看。</p>
+    <div class="history-mode">
+      <p class="history-note">{{ trash ? "已删除的对话可在这里恢复。" : "公开共享，所有访问者均可管理对话和停止生成。" }}</p>
+      <button type="button" :disabled="saving" @click="switchList">{{ trash ? "返回历史" : "回收站" }}</button>
+    </div>
     <div class="history-tools">
       <form class="lh-search" role="search" @submit.prevent="find">
         <Search :size="15" aria-hidden="true" />
-        <input v-model="search" aria-label="搜索历史问题" placeholder="搜索问题" maxlength="200" />
+        <input v-model="search" aria-label="搜索历史问题" placeholder="搜索标题或问题" maxlength="200" />
         <button class="lh-go" :disabled="loading">搜索</button>
       </form>
-      <button class="button lh-export" :disabled="loading || exporting" @click="download"><Download :size="14" />{{ exporting ? "正在导出…" : "导出全部记录" }}</button>
+      <button v-if="!trash" class="button lh-export" :disabled="loading || exporting" @click="download"><Download :size="14" />{{ exporting ? "正在导出…" : "导出全部记录" }}</button>
     </div>
     <div v-if="exportError" class="history-error history-export-error" role="alert"><p>{{ exportError }}</p> <button class="button" :disabled="exporting" @click="download">重新导出</button></div>
     <p v-else-if="exportNotice" class="history-state history-export-notice" role="status">{{ exportNotice }}</p>
+    <p v-if="manageError && !dialog?.open" role="alert" class="history-error">{{ manageError }}</p>
     <div v-if="error" class="history-error" role="alert"><p>{{ error }}</p> <button class="button" :disabled="loading" @click="refresh(true)">重试</button></div>
     <p v-else-if="loading && !items.length" class="history-state" role="status">正在读取历史…</p>
-    <p v-else-if="!items.length" class="history-state">{{ search ? "没有匹配的问题。" : "暂无记录，开始提问后会自动保存。" }}</p>
+    <p v-else-if="!items.length" class="history-state">{{ search ? "没有匹配的问题。" : trash ? "回收站为空。" : "暂无记录，开始提问后会自动保存。" }}</p>
     <ol v-else class="history-list" :class="{ refreshing: loading }" :aria-busy="loading">
       <li v-for="item in items" :key="item.conversation_id || item.id">
-        <button
-          type="button"
-          :class="[
-            'history-row',
-            {
-              selected: Boolean(props.selectedConversation && (item.conversation_id || item.id) === props.selectedConversation),
-            },
-          ]"
-          :aria-current="props.selectedConversation && (item.conversation_id || item.id) === props.selectedConversation ? 'true' : undefined"
-          :disabled="props.submitting"
-          @click="emit('select', item.conversation_id || item.id)"
-        >
-          <span class="lh-q">{{ item.question }}</span>
-          <span
-            v-if="(item.turn_count ?? 1) > 1 && item.latest_question && item.latest_question !== item.question"
-            class="lh-follow"
-          >最新：{{ item.latest_question }}</span>
-          <span class="lh-meta"
-            ><span class="lh-state" :class="`s-${item.status}`"><i aria-hidden="true"></i>{{ stateNames[item.status] }}</span
-            ><span v-if="(item.turn_count ?? 1) > 1" class="lh-turn nw">共 {{ item.turn_count }} 轮</span
-            ><span class="nw"><span class="lh-sep">· </span>{{ timeLabel(item.created_at) }}</span
-            ><span v-if="(item.turn_count ?? 1) <= 1 && item.latency_ms != null" class="nw"><span class="lh-sep">· </span>用时 {{ secondsLabel(item.latency_ms) }}</span></span
+        <div class="lh-item">
+          <button
+            type="button"
+            :class="[
+              'history-row',
+              {
+                selected: Boolean(props.selectedConversation && (item.conversation_id || item.id) === props.selectedConversation),
+              },
+            ]"
+            :aria-current="props.selectedConversation && (item.conversation_id || item.id) === props.selectedConversation ? 'true' : undefined"
+            :disabled="props.submitting || trash"
+            @click="emit('select', item.conversation_id || item.id)"
           >
-        </button>
+            <span class="lh-q"><Pin v-if="item.pinned_at && !trash" :size="12" aria-label="已置顶" /> {{ item.title || item.question }}</span>
+            <span
+              v-if="(item.turn_count ?? 1) > 1 && item.latest_question && item.latest_question !== item.question"
+              class="lh-follow"
+            >最新：{{ item.latest_question }}</span>
+            <span class="lh-meta"
+              ><span class="lh-state" :class="`s-${item.status}`"><i aria-hidden="true"></i>{{ stateNames[item.status] }}</span
+              ><span v-if="(item.turn_count ?? 1) > 1" class="lh-turn nw">共 {{ item.turn_count }} 轮</span
+              ><span class="nw"><span class="lh-sep">· </span>{{ timeLabel(item.created_at) }}</span
+              ><span v-if="(item.turn_count ?? 1) <= 1 && item.latency_ms != null" class="nw"><span class="lh-sep">· </span>用时 {{ secondsLabel(item.latency_ms) }}</span></span
+            >
+          </button>
+          <button v-if="trash" class="lh-more" :disabled="saving || props.submitting" @click="manage(item, 'restore')">恢复</button>
+          <button v-else type="button" class="lh-more" :disabled="saving || props.submitting"
+            :aria-label="'管理对话 ' + (item.title || item.question)" :aria-expanded="menu === item.id"
+            @click="menu = menu === item.id ? '' : item.id">
+            <Ellipsis :size="17" />
+          </button>
+        </div>
+        <div v-if="!trash && menu === item.id" class="lh-actions" @keydown.esc="menu = ''">
+          <button :disabled="saving || props.submitting" @click="confirmChange(item, 'rename')">重命名</button>
+          <button :disabled="saving" @click="manage(item, item.pinned_at ? 'unpin' : 'pin')">
+            {{ item.pinned_at ? "取消置顶" : "置顶" }}
+          </button>
+          <button :disabled="saving" @click="manage(item, 'md')">导出科研笔记</button>
+          <button :disabled="saving" @click="manage(item, 'csv')">导出 CSV</button>
+          <button class="lh-danger" :disabled="saving || props.submitting || item.status === 'processing'"
+            :title="item.status === 'processing' ? '请先停止生成' : undefined" @click="confirmChange(item, 'delete')">删除</button>
+        </div>
       </li>
     </ol>
     <div class="history-pagination">
@@ -130,10 +214,60 @@ refresh(true);
         <RefreshCw :size="13" :class="{ spinning: loading }" aria-hidden="true" />刷新历史
       </button>
     </div>
+    <dialog ref="dialog" class="lh-dialog" aria-labelledby="lh-dialog-title"
+      @cancel="saving && $event.preventDefault()" @close="manageError = ''">
+      <form v-if="target" @submit.prevent="manage(target, operation)">
+        <h3 id="lh-dialog-title">{{ operation === "rename" ? "重命名对话" : "删除这段对话？" }}</h3>
+        <input v-if="operation === 'rename'" v-model="draft" required maxlength="100" aria-label="对话名称" />
+        <p v-else>「{{ target.title || target.question.slice(0, 60) }}」的全部问答将移入回收站，所有访问者的历史列表都会同步移除。可在回收站恢复。</p>
+        <p v-if="manageError" role="alert">{{ manageError }}</p>
+        <footer>
+          <button type="button" class="button" :disabled="saving" @click="dialog?.close()">取消</button>
+          <button class="button primary" :disabled="saving || (operation === 'rename' && !draft.trim())">
+            {{ operation === "rename" ? "保存名称" : "移入回收站" }}
+          </button>
+        </footer>
+      </form>
+    </dialog>
   </details>
 </template>
 
 <style scoped>
+.history-mode, .lh-item, .lh-actions, .lh-dialog footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: space-between;
+}
+.lh-item { min-width: 0; }
+.history-mode button, .lh-more, .lh-actions button {
+  color: var(--text-2);
+  padding: 6px;
+  font-size: 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  border-radius: 6px;
+}
+.lh-more { min-width: 32px; min-height: 32px; display: grid; place-items: center; }
+.lh-actions { flex-wrap: wrap; justify-content: flex-start; gap: 2px; padding: 4px 6px; }
+.lh-actions .lh-danger { color: var(--danger, #ba4530); }
+.lh-more:hover, .lh-actions button:hover, .history-mode button:hover { background: var(--accent-tint); }
+.lh-dialog {
+  width: min(400px, 92vw);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 24px;
+  margin: auto;
+  box-shadow: var(--shadow-sm);
+}
+.lh-dialog::backdrop { background: rgb(14 28 34 / 38%); }
+.lh-dialog form { display: grid; gap: 18px; min-width: 0; }
+.lh-dialog p { font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.lh-dialog footer { justify-content: flex-end; }
+.lh-dialog input { border: 1px solid var(--line); border-radius: 6px; color: inherit; width: 100%; padding: 10px; }
+
 /* v1 side card (dark HUD list) / v4 glass history tile with pill rows */
 .history-panel {
   padding: 22px;

@@ -431,3 +431,45 @@ test("translated SQL headers disambiguate aliases, including duplicate aliases",
     "抗张指数 · sw_tensile", "抗张指数 · hw_tensile", "宽度", "抗张指数 · x · 第 4 列", "抗张指数 · x · 第 5 列",
   ]);
 });
+
+const exportSource = ts.transpile(
+  readFileSync(new URL("../src/qaExport.ts", import.meta.url), "utf8"),
+  { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+).replace('from "./literature"', 'from "data:text/javascript;base64,' + Buffer.from(literatureSource).toString("base64") + '"')
+ .replace('from "./http"', 'from "' + httpModule + '"');
+const { researchNote, conversationCsv, queryCsv, copyText } = await import(
+  "data:text/javascript;base64," + Buffer.from(exportSource).toString("base64")
+);
+
+test("notes distinguish per-turn citations and preserve original Markdown and code", () => {
+  const paper = { ref: "[1]", kind: "source_image", filename: "PFI.pdf", page_start: 3,
+    visual_assets: [{ label: "Figure 2", page: 3 }], excerpt: "图中数据" };
+  const sql = { ref: "[1]", kind: "experiment_query", filename: "实验数据库查询",
+    excerpt: JSON.stringify({ columns: ["x"], rows: [[0]], truncated: true, sql: "SELECT 0" }) };
+  const turns = [paper, sql].map((source, i) => ({
+    turn_index: i + 1, status: "answered", question: "哪些数据？", created_at: "2026-04-01",
+    result: { answer: "**数据** [1]，代码 `[1]`", citations: [source] },
+  }));
+  const text = researchNote(turns, "数据笔记");
+  assert.ok(text.includes("**数据** [1-1]，代码 `[1]`"));
+  assert.ok(text.includes("**数据** [2-1]，代码 `[1]`"));
+  assert.ok(text.includes("#### [1-1] 原文图像 · PFI.pdf · PDF 第 3 页 · Figure 2"));
+  assert.ok(text.includes("#### [2-1] 实验数据库查询"));
+  assert.ok(text.includes("SELECT 0") && text.includes("已截断") && text.includes("| 0 |"));
+  assert.ok(copyText(turns[0]).startsWith(turns[0].result.answer));
+  assert.ok(copyText(turns[0], "数据 [1]").includes("PFI.pdf"));
+  assert.ok(!copyText(turns[0], "数据 [1]").includes("**"));
+});
+
+test("CSV exports quote cells, protect formulas and disclose truncated query results", () => {
+  const query = parseQueryExcerpt(JSON.stringify({
+    columns: ["x", "y"], rows: [[-1.5, "=SUM(1,2)"], [0, null]], truncated: true,
+    column_metadata: [{ name: "x", position: 0, unit: "mm", unit_status: "tentative" }],
+  }));
+  const csv = queryCsv(query);
+  assert.ok(csv.startsWith('\uFEFF"x (mm，单位暂定)"'));
+  assert.ok(csv.includes('"-1.5","\'=SUM(1,2)","已截断"'));
+  assert.ok(csv.includes('"0","","已截断"'));
+  const history = conversationCsv([{status: "cancelled", question: '+a,"b"\nline', latency_ms: 88}]);
+  assert.ok(history.includes('"\'+a,""b""\nline"') && history.includes('"88","已停止"'));
+});

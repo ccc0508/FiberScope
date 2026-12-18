@@ -295,3 +295,35 @@ def test_qa_tracing_history_context_closes_sqlite_connection(tmp_path, monkeypat
     assert ctx == {'trace_id': 'a' * 32}
     # On Windows, unlinking the SQLite database fails with PermissionError if the read-only handle leaked.
     store.path.unlink()
+
+
+def test_public_thread_management_and_soft_delete(configured, monkeypatch):
+    client = client_for(configured)
+    monkeypatch.setattr(literature, 'run_answer', lambda *_: dict(RESULT))
+    request = {'question': '针叶木配比', 'request_id': str(uuid4())}
+    rid = client.post(BASE + '/ask', json=request).json()['id']
+    finished(client, rid)
+    thread = BASE + '/conversations/' + rid
+    manage = thread + '/manage'
+    grouped = BASE + '/history?grouped=true'
+    assert client.post(manage, json={'action': 'rename', 'title': '   '}).status_code == 422
+    assert client.post(manage, json={'action': 'rename', 'title': '研究笔记'}).json()['title'] == '研究笔记'
+    assert client.get(thread).json()['title'] == '研究笔记'
+    assert client.get(grouped + '&q=笔记').json()['data'][0]['question'] == request['question']
+    follow = {'question': '继续分析', 'conversation_id': rid}
+    second = client.post(BASE + '/ask', json=follow).json()['id']
+    finished(client, second)
+    assert client.post(manage, json={'action': 'pin'}).json()['pinned_at']
+    assert client.get(grouped).json()['data'][0]['turn_count'] == 2
+    assert client.post(manage, json={'action': 'unpin'}).json()['pinned_at'] is None
+    assert client.post(manage, json={'action': 'delete'}).json()['deleted_at']
+    for path in [thread, BASE + '/history/' + second, BASE + '/history/' + rid + '/stream']:
+        assert client.get(path).status_code == 404
+    for path in [grouped, BASE + '/history']:
+        assert client.get(path).json()['pagination']['total'] == 0
+    assert client.get(BASE + '/history/export').text == ''
+    for submission in [request, follow]:
+        assert client.post(BASE + '/ask', json=submission).status_code == 404
+    assert client.get(grouped + '&deleted=true').json()['data'][0]['title'] == '研究笔记'
+    assert client.post(manage, json={'action': 'restore'}).json()['deleted_at'] is None
+    assert [t['id'] for t in client.get(thread).json()['turns']] == [rid, second]

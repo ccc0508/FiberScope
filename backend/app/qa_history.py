@@ -75,7 +75,12 @@ class HistoryStore:
                     rating TEXT NOT NULL CHECK(rating IN ('helpful','inaccurate')),
                     tags_json TEXT NOT NULL, note TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
-                PRAGMA user_version=2;
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT,
+                    deleted_at TEXT,
+                    pinned_at TEXT
+                );
             ''')
             columns = {row['name'] for row in conn.execute('PRAGMA table_info(questions)')}
             if 'run_id' not in columns:
@@ -91,6 +96,42 @@ class HistoryStore:
                 'CREATE INDEX IF NOT EXISTS questions_conversation_turn '
                 'ON questions(conversation_id, turn_index ASC, created_at ASC, id ASC)'
             )
+
+            # Keep original timestamps, ownership and turn content in questions.
+            conn.execute('INSERT OR IGNORE INTO conversations(id) SELECT DISTINCT conversation_id FROM questions')
+            conn.execute('''CREATE VIEW IF NOT EXISTS visible_questions AS
+                SELECT q.* FROM questions q JOIN conversations c ON q.conversation_id=c.id
+                WHERE c.deleted_at IS NULL''')
+            conn.execute('PRAGMA user_version=3')
+
+    def manage(self, conversation_id: str, action: str, title: str | None = None):
+        with self.connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT * FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+            if not row or (row['deleted_at'] and action not in ('restore', 'delete')):
+                return None
+            if action == 'delete':
+                if conn.execute("SELECT 1 FROM questions WHERE conversation_id=? AND status='processing'",
+                                (conversation_id,)).fetchone():
+                    raise ValueError('processing')
+                conn.execute('UPDATE conversations SET deleted_at=coalesce(deleted_at, ?) WHERE id=?',
+                             (now(), conversation_id))
+            elif action == 'restore':
+                conn.execute('UPDATE conversations SET deleted_at=NULL WHERE id=?', (conversation_id,))
+            elif action == 'rename':
+                conn.execute('UPDATE conversations SET title=? WHERE id=?', (title, conversation_id))
+            elif action in ('pin', 'unpin'):
+                conn.execute('UPDATE conversations SET pinned_at=? WHERE id=?',
+                             (now() if action == 'pin' else None, conversation_id))
+            else:
+                raise ValueError('invalid_action')
+            return dict(conn.execute('SELECT * FROM conversations WHERE id=?', (conversation_id,)).fetchone())
+
+    def metadata(self, conversation_id: str):
+        with self.connection() as conn:
+            row = conn.execute('SELECT title,pinned_at FROM conversations WHERE id=? AND deleted_at IS NULL',
+                               (conversation_id,)).fetchone()
+            return dict(row) if row else None
 
     def recover(self):
         with self.connection() as conn:
@@ -115,9 +156,12 @@ class HistoryStore:
     def create(self, owner: str, request_key: str, question: str, configuration: dict, *,
                run_id: str | None = None, conversation_id: str | None = None):
         with self.connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
             existing = conn.execute('SELECT * FROM questions WHERE owner_id=? AND request_key=?',
                                     (owner, request_key)).fetchone()
             if existing is not None:
+                if not conn.execute('SELECT 1 FROM visible_questions WHERE id=?', (existing['id'],)).fetchone():
+                    raise LookupError('conversation_not_found')
                 if not self.same_submission(existing, question, conversation_id):
                     raise ValueError('request_key_conflict')
                 return self.decode(existing)
@@ -125,7 +169,7 @@ class HistoryStore:
             rec_id = uuid4().hex
             if conversation_id:
                 last = conn.execute(
-                    'SELECT id, turn_index FROM questions WHERE conversation_id=? '
+                    'SELECT id, turn_index FROM visible_questions WHERE conversation_id=? '
                     'ORDER BY turn_index DESC, created_at DESC, id DESC LIMIT 1',
                     (conversation_id,),
                 ).fetchone()
@@ -136,6 +180,7 @@ class HistoryStore:
                 parent_id = last['id']
             else:
                 conv_id = rec_id
+                conn.execute('INSERT INTO conversations(id) VALUES (?)', (conv_id,))
                 turn_index = 1
                 parent_id = None
 
@@ -156,13 +201,13 @@ class HistoryStore:
 
     def conversation_exists(self, conversation_id: str) -> bool:
         with self.connection() as conn:
-            row = conn.execute('SELECT 1 FROM questions WHERE conversation_id=? LIMIT 1', (conversation_id,)).fetchone()
+            row = conn.execute('SELECT 1 FROM visible_questions WHERE conversation_id=? LIMIT 1', (conversation_id,)).fetchone()
             return row is not None
 
     def conversation_turns(self, conversation_id: str) -> list[dict]:
         with self.connection() as conn:
             rows = conn.execute(
-                'SELECT * FROM questions WHERE conversation_id=? '
+                'SELECT * FROM visible_questions WHERE conversation_id=? '
                 'ORDER BY turn_index ASC, created_at ASC, id ASC',
                 (conversation_id,),
             ).fetchall()
@@ -188,11 +233,11 @@ class HistoryStore:
         with self.connection() as conn:
             cutoff_turn = None
             if before_record_id:
-                current = conn.execute('SELECT turn_index FROM questions WHERE id=?', (before_record_id,)).fetchone()
+                current = conn.execute('SELECT turn_index FROM visible_questions WHERE id=?', (before_record_id,)).fetchone()
                 if current is not None and current['turn_index'] is not None:
                     cutoff_turn = int(current['turn_index'])
             rows = conn.execute(
-                "SELECT id, question, status, result_json, turn_index FROM questions "
+                "SELECT id, question, status, result_json, turn_index FROM visible_questions "
                 "WHERE conversation_id=? AND status IN ('answered','refused') "
                 "ORDER BY turn_index ASC, created_at ASC, id ASC",
                 (conversation_id,),
@@ -262,6 +307,20 @@ class HistoryStore:
             row = conn.execute('SELECT * FROM questions WHERE owner_id=? AND request_key=?', (owner, key)).fetchone()
             return self.decode(row) if row else None
 
+    def cancel(self, record_id: str, latency_ms: int):
+        # Store the explicit user intent without rebuilding the legacy SQLite CHECK constraint.
+        with self.connection() as conn:
+            conn.execute("UPDATE questions SET status='interrupted', reason_code='user_cancelled', "
+                         "completed_at=?, latency_ms=? WHERE id=? AND status='processing'",
+                         (now(), latency_ms, record_id))
+
+    @staticmethod
+    def public_status(row):
+        item = dict(row)
+        if item.get('status') == 'interrupted' and item.get('reason_code') == 'user_cancelled':
+            item['status'] = 'cancelled'
+        return item
+
     def complete(self, record_id: str, result: dict, latency_ms: int):
         with self.connection() as conn:
             conn.execute("UPDATE questions SET status=?,result_json=?,configuration_json=?,completed_at=?,latency_ms=?,reason_code=?,error_status=? WHERE id=? AND status='processing'",
@@ -274,7 +333,7 @@ class HistoryStore:
 
     @staticmethod
     def decode(row):
-        item = dict(row)
+        item = HistoryStore.public_status(row)
         item.pop('owner_id', None)
         item.pop('request_key', None)
         item.pop('run_id', None)
@@ -289,7 +348,7 @@ class HistoryStore:
 
     def get(self, owner: str, record_id: str):
         with self.connection() as conn:
-            row = conn.execute('SELECT * FROM questions WHERE id=?', (record_id,)).fetchone()
+            row = conn.execute('SELECT * FROM visible_questions WHERE id=?', (record_id,)).fetchone()
             if not row:
                 return None
             item = self.decode(row)
@@ -303,81 +362,49 @@ class HistoryStore:
         # Literal substring search: %, _ and SQL-looking strings are ordinary text.
         where = 'instr(lower(question),lower(?))>0'
         with self.connection() as conn:
-            total = conn.execute(f'SELECT count(*) FROM questions WHERE {where}', (search,)).fetchone()[0]
+            total = conn.execute(f'SELECT count(*) FROM visible_questions WHERE {where}', (search,)).fetchone()[0]
             rows = conn.execute(
                 f'SELECT id,question,status,created_at,completed_at,latency_ms,reason_code,'
                 f'COALESCE(conversation_id,id) AS conversation_id,'
                 f'COALESCE(turn_index,1) AS turn_index,'
                 f'parent_id,'
-                f'(SELECT count(*) FROM questions q2 WHERE COALESCE(q2.conversation_id,q2.id)=COALESCE(questions.conversation_id,questions.id)) AS turn_count '
-                f'FROM questions WHERE {where} ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?',
+                f'(SELECT count(*) FROM visible_questions q2 WHERE COALESCE(q2.conversation_id,q2.id)=COALESCE(visible_questions.conversation_id,visible_questions.id)) AS turn_count '
+                f'FROM visible_questions WHERE {where} ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?',
                 (search, page_size, (page - 1) * page_size),
             ).fetchall()
-        return {'data': [dict(row) for row in rows], 'pagination': {'page': page, 'page_size': page_size, 'total': total, 'total_pages': (total + page_size - 1) // page_size}}
+        return {'data': [self.public_status(row) for row in rows], 'pagination': {'page': page, 'page_size': page_size, 'total': total, 'total_pages': (total + page_size - 1) // page_size}}
 
-    def list_conversations(self, owner: str, page: int, page_size: int, search: str):
-        """List distinct conversations ordered by most recent turn activity, matching search across any turn."""
+    def list_conversations(self, owner: str, page: int, page_size: int, search: str, deleted: bool = False):
+        # Match on any turn or the custom title, then return the complete group's summary.
+        match = '''
+            SELECT c.id, c.title, c.pinned_at, c.deleted_at, count(*) AS turn_count,
+                   min(q.turn_index) AS first_turn, max(q.turn_index) AS last_turn
+            FROM conversations c JOIN questions q ON q.conversation_id=c.id
+            WHERE (c.deleted_at IS NOT NULL)=?
+            GROUP BY c.id
+            HAVING instr(lower(coalesce(c.title,'')),lower(?))>0
+                OR max(instr(lower(q.question),lower(?)))>0
+        '''
+        params = (int(deleted), search, search)
         with self.connection() as conn:
-            total = conn.execute(
-                '''
-                SELECT count(*) FROM (
-                    SELECT COALESCE(conversation_id, id) AS conv_id
-                    FROM questions
-                    GROUP BY COALESCE(conversation_id, id)
-                    HAVING max(CASE WHEN instr(lower(question), lower(?)) > 0 THEN 1 ELSE 0 END) = 1
-                )
-                ''',
-                (search,),
-            ).fetchone()[0]
-            rows = conn.execute(
-                '''
-                WITH conv AS (
-                    SELECT
-                        COALESCE(conversation_id, id) AS conv_id,
-                        count(*) AS turn_count
-                    FROM questions
-                    GROUP BY COALESCE(conversation_id, id)
-                    HAVING max(CASE WHEN instr(lower(question), lower(?)) > 0 THEN 1 ELSE 0 END) = 1
-                ),
-                ranked AS (
-                    SELECT
-                        q.id, q.question, q.status, q.created_at, q.completed_at,
-                        q.latency_ms, q.reason_code, q.turn_index, q.parent_id,
-                        COALESCE(q.conversation_id, q.id) AS conv_id,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY COALESCE(q.conversation_id, q.id)
-                            ORDER BY COALESCE(q.turn_index, 1) ASC, q.created_at ASC, q.id ASC
-                        ) AS rn_first,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY COALESCE(q.conversation_id, q.id)
-                            ORDER BY COALESCE(q.turn_index, 1) DESC, q.created_at DESC, q.id DESC
-                        ) AS rn_last
-                    FROM questions q
-                    JOIN conv c ON c.conv_id = COALESCE(q.conversation_id, q.id)
-                )
-                SELECT
-                    last_q.id AS id,
-                    first_q.question AS question,
-                    last_q.question AS latest_question,
-                    last_q.status AS status,
-                    last_q.created_at AS created_at,
-                    first_q.created_at AS started_at,
-                    last_q.completed_at AS completed_at,
-                    last_q.latency_ms AS latency_ms,
-                    last_q.reason_code AS reason_code,
-                    c.conv_id AS conversation_id,
-                    COALESCE(last_q.turn_index, 1) AS turn_index,
-                    last_q.parent_id AS parent_id,
-                    c.turn_count AS turn_count
+            conn.execute('BEGIN')
+            total = conn.execute(f'SELECT count(*) FROM ({match})', params).fetchone()[0]
+            rows = conn.execute(f'''
+                WITH conv AS ({match})
+                SELECT last_q.id, first_q.question, last_q.question AS latest_question,
+                       last_q.status, last_q.created_at, first_q.created_at AS started_at,
+                       last_q.completed_at, last_q.latency_ms, last_q.reason_code,
+                       c.id AS conversation_id, last_q.turn_index, last_q.parent_id,
+                       c.turn_count, c.title, c.pinned_at, c.deleted_at
                 FROM conv c
-                JOIN ranked first_q ON first_q.conv_id = c.conv_id AND first_q.rn_first = 1
-                JOIN ranked last_q ON last_q.conv_id = c.conv_id AND last_q.rn_last = 1
-                ORDER BY last_q.created_at DESC, last_q.id DESC
+                JOIN questions first_q ON first_q.conversation_id=c.id AND first_q.turn_index=c.first_turn
+                JOIN questions last_q ON last_q.conversation_id=c.id AND last_q.turn_index=c.last_turn
+                ORDER BY c.deleted_at DESC, c.pinned_at DESC, last_q.created_at DESC, last_q.id DESC
                 LIMIT ? OFFSET ?
-                ''',
-                (search, page_size, (page - 1) * page_size),
-            ).fetchall()
-        return {'data': [dict(row) for row in rows], 'pagination': {'page': page, 'page_size': page_size, 'total': total, 'total_pages': (total + page_size - 1) // page_size}}
+            ''', (*params, page_size, (page - 1) * page_size)).fetchall()
+        return {'data': [self.public_status(row) for row in rows],
+                'pagination': {'page': page, 'page_size': page_size, 'total': total,
+                               'total_pages': (total + page_size - 1) // page_size}}
 
     def feedback(self, owner: str, record_id: str, rating: str, tags: list[str], note: str):
         """Legacy test helper retained for historical feedback compatibility; HTTP feedback API is retired."""
@@ -396,11 +423,20 @@ class HistoryStore:
         # A read transaction gives this streamed export a stable snapshot, including feedback.
         with self.connection() as conn:
             conn.execute('BEGIN')
-            rows = conn.execute('SELECT * FROM questions' + (' WHERE owner_id=?' if owner else '') + ' ORDER BY created_at,id', (owner,) if owner else ())
+            # The offline exporter also accepts older backups before the API has
+            # migrated them. Never mutate a backup or bypass existing tombstones.
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            source = 'visible_questions' if 'conversations' in tables else 'questions'
+            where = ' WHERE owner_id=?' if owner else ''
+            rows = conn.execute(f'SELECT * FROM {source}{where} ORDER BY created_at,id', (owner,) if owner else ())
             for row in rows:
                 item = self.decode(row)
-                feedback = conn.execute('SELECT rating,tags_json,note,updated_at FROM feedback WHERE question_id=?', (item['id'],)).fetchone()
-                if feedback:
-                    item['feedback'] = dict(feedback)
-                    item['feedback']['tags'] = json.loads(item['feedback'].pop('tags_json'))
+                if 'feedback' in tables:
+                    feedback = conn.execute(
+                        'SELECT rating,tags_json,note,updated_at FROM feedback WHERE question_id=?',
+                        (item['id'],),
+                    ).fetchone()
+                    if feedback:
+                        item['feedback'] = dict(feedback)
+                        item['feedback']['tags'] = json.loads(item['feedback'].pop('tags_json'))
                 yield json.dumps({'schema_version': 1, **item}, ensure_ascii=False) + '\n'
