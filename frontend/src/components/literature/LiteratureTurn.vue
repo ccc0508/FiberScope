@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { RotateCcw, Sparkles } from "lucide-vue-next";
+import AnswerBlocks from "./AnswerBlocks.vue";
+import { answerBlocks } from "../../answerMarkdown";
 import LiteratureCitations from "./LiteratureCitations.vue";
 import LiteratureProgress from "./LiteratureProgress.vue";
 import {
-  answerBlocks,
   failureReasonMessage,
   secondsLabel,
   timeLabel,
@@ -30,7 +31,8 @@ const answer = computed(() =>
   props.turn.status === "answered" || props.turn.status === "refused" ? props.turn.result : null,
 );
 const blocks = computed(() => (answer.value ? answerBlocks(answer.value.answer) : []));
-const citation = (token: string) => answer.value?.citations.find((c) => c.ref === token);
+const hasCitation = (token: string) => Boolean(answer.value?.citations.some((c) => c.ref === token));
+const focusCitation = (token: string) => citationsPanel.value?.focusCitation(token);
 const reviewTone = computed(() => {
   const status = answer.value?.review_summary?.status;
   return status === "completed" ? "ok" : status === "unresolved" || status === "incomplete" ? "warn" : "plain";
@@ -118,27 +120,7 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
           </details>
         </div>
 
-        <div class="lit-body">
-          <p v-for="(block, index) in blocks" :key="index" :class="{ 'lit-lead': block.lead }">
-            <template v-for="(part, j) in block.parts" :key="j"
-              ><span v-if="part.cite && citation(part.text)" class="nw"
-                ><button
-                  type="button"
-                  class="lit-ref"
-                  :aria-label="`查看引用 ${part.text}`"
-                  @click="citationsPanel?.focusCitation(part.text)"
-                ><span class="lit-ref-br">[</span>{{ part.text.slice(1, -1) }}<span class="lit-ref-br">]</span></button
-                ><component :is="part.strong ? 'strong' : 'span'" v-if="part.after">{{ part.after }}</component></span
-              ><code v-else-if="part.code">{{ part.text }}</code
-              ><strong v-else-if="part.strong">{{ part.text }}{{ part.after }}</strong
-              ><template v-else>{{ part.text }}{{ part.after }}</template></template
-            >
-          </p>
-        </div>
-
-        <p v-if="answer.citations.length" class="caveat lit-note">
-          回答依据本轮取得的文献或实验数据；引用仅对应本轮证据来源，不替代对研究结论和适用条件的判断。
-        </p>
+        <AnswerBlocks :blocks="blocks" :has-citation="hasCitation" @focus="focusCitation" />
 
         <LiteratureCitations
           ref="citationsPanel"
@@ -315,9 +297,6 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
   min-width: 0;
 }
 
-.nw {
-  white-space: nowrap;
-}
 .lit-review {
   --st: var(--text-3);
   --st-tint: var(--surface-2);
@@ -379,106 +358,9 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
   font-weight: 500;
 }
 
-.lit-body {
-  font-size: 14.8px;
-  line-height: 1.9;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-:root[data-mode="polarized"] .lit-body {
-  color: color-mix(in oklab, var(--text) 88%, var(--text-2));
-}
-.lit-body p {
-  margin: 0 0 11px;
-}
-.lit-body p:last-child {
-  margin-bottom: 0;
-}
-.lit-body .lit-lead {
-  margin: 16px 0 6px;
-  font-size: 15.5px;
-  font-weight: 700;
-  line-height: 1.55;
-  color: var(--text);
-}
-:root[data-mode="garden"] .lit-body .lit-lead {
-  font-weight: 600;
-  font-size: 16px;
-}
-.lit-body .lit-lead:first-child {
-  margin-top: 2px;
-}
-.lit-body strong {
-  font-weight: 700;
-  color: var(--text);
-}
-.lit-body code {
-  font-family: var(--font-mono);
-  font-size: 0.84em;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: var(--surface-2);
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-:root[data-mode="polarized"] .lit-body code {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
-}
-:root[data-mode="garden"] .lit-body code {
-  background: var(--bl-tint);
-}
-.lit-ref {
-  display: inline-grid;
-  grid-auto-flow: column;
-  place-items: center;
-  min-width: 22px;
-  height: 20px;
-  margin: 0 2px;
-  padding: 0 5px;
-  vertical-align: 2px;
-  border-radius: 6px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1;
-  transition: background 0.2s, color 0.2s, transform 0.3s var(--spring);
-}
-:root[data-mode="polarized"] .lit-ref {
-  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
-  background: var(--accent-tint);
-  color: var(--accent-ink);
-}
-:root[data-mode="polarized"] .lit-ref:hover {
-  background: color-mix(in srgb, var(--accent) 26%, transparent);
-  color: var(--text);
-}
-:root[data-mode="polarized"] .lit-ref-br {
-  display: none;
-}
-:root[data-mode="garden"] .lit-ref {
-  padding: 0 6px;
-  border-radius: 7px;
-  font-size: 11.5px;
-  font-weight: 500;
-  background: var(--bl-tint);
-  color: var(--bl-ink);
-}
-:root[data-mode="garden"] .lit-ref:hover {
-  background: color-mix(in oklab, var(--bl) 30%, var(--surface));
-  color: var(--text);
-  transform: translateY(-1px);
-}
-.lit-note {
-  margin-top: 10px;
-  font-size: 12px;
-}
-
 @media (max-width: 720px) {
   .chat-user-col {
     max-width: 92%;
-  }
-  .lit-body {
-    font-size: 14.3px;
-    line-height: 1.85;
   }
 }
 </style>

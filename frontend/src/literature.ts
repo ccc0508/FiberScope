@@ -342,76 +342,6 @@ export async function streamLiteratureRecord(
   }
 }
 
-/* ---------------------------------------------------------------- answer text */
-/** One inline run of an answer line: plain text, **bold**, `code` or a [n] citation token. */
-export interface AnswerPart {
-  text: string;
-  strong?: boolean;
-  code?: boolean;
-  /** a "[n]" token; the page decides whether it matches a citation */
-  cite?: boolean;
-  /** closing punctuation right after a citation ("。", "；"), kept on the same line as it */
-  after?: string;
-}
-export interface AnswerBlock {
-  /** the whole line is bold, e.g. "**1. 数据库结果**": shown as a small section lead */
-  lead: boolean;
-  parts: AnswerPart[];
-}
-
-const CITE_TOKEN = /(\[\d+\])/;
-const citeParts = (text: string, strong?: boolean): AnswerPart[] =>
-  text
-    .split(CITE_TOKEN)
-    .filter(Boolean)
-    .map((t) => ({ text: t, ...(strong ? { strong } : {}), ...(/^\[\d+\]$/.test(t) ? { cite: true } : {}) }));
-
-/**
- * Split an answer into lines and inline runs, without ever producing HTML: **bold** and
- * `code` become flags on text runs, which the template renders through interpolation.
- * An unmatched ** or ` stays literal text.
- */
-export function answerBlocks(answer: string): AnswerBlock[] {
-  return answer
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => {
-      const whole = /^\s*\*\*([^*\n]+?)\*\*\s*$/.exec(line);
-      if (whole) return { lead: true, parts: citeParts(whole[1]!) };
-      const parts = line
-        .split(/(\*\*[^*\n]+?\*\*|`[^`\n]+`)/)
-        .filter(Boolean)
-        .flatMap((seg): AnswerPart[] => {
-          if (/^\*\*[^*\n]+?\*\*$/.test(seg)) return citeParts(seg.slice(2, -2), true);
-          if (/^`[^`\n]+`$/.test(seg)) return [{ text: seg.slice(1, -1), code: true }];
-          return citeParts(seg);
-        });
-      return { lead: false, parts: glueClosers(parts) };
-    });
-}
-/* A citation chip is an atomic inline, so a browser may break right after it and start the
-   next line with "。". Move such closing punctuation into the citation part. */
-const CLOSERS = /^[。，、；：！？）】」』”’》,.;:!?)\]]+/;
-function glueClosers(parts: AnswerPart[]): AnswerPart[] {
-  const out: AnswerPart[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i]!;
-    const next = parts[i + 1];
-    if (part.cite && next && !next.cite && !next.code) {
-      const match = CLOSERS.exec(next.text);
-      if (match) {
-        out.push({ ...part, after: match[0] });
-        const rest = next.text.slice(match[0].length);
-        if (rest) out.push({ ...next, text: rest });
-        i++;
-        continue;
-      }
-    }
-    out.push(part);
-  }
-  return out;
-}
-
 /* ---------------------------------------------------------------- citations */
 export type CitationKind = "db" | "paper" | "image" | "calc" | "other";
 export const citationKinds: Record<CitationKind, string> = {
@@ -435,12 +365,75 @@ export function citationKind(c: Pick<Citation, "kind" | "document_id">): Citatio
       return c.document_id ? "paper" : "other";
   }
 }
-/** The citation's title without a repeated kind prefix ("实验数据库查询 · fiber.v_x" → "fiber.v_x"). */
+export const VIEW_LABELS: Record<string, string> = {
+  v_sample_overview: "规范样本总览",
+  v_beating_analysis: "打浆实验数据",
+  v_blend_analysis: "复配实验数据",
+  v_fiber_paper_analysis: "纤维与成纸性能数据",
+  v_recycled_cycle_summary: "再生循环汇总数据",
+  v_recycled_cycle_detail: "再生循环明细数据",
+  v_recycled_data_quality: "再生数据质量核查",
+  v_data_lineage: "实验数据溯源记录",
+};
+
+/** Map internal PostgreSQL view identifiers (e.g. "fiber.v_beating_analysis") to Chinese dataset titles. */
+export function viewLabel(raw: string): string {
+  const cleaned = raw.trim().replace(/^fiber\./i, "");
+  return VIEW_LABELS[cleaned] ?? (cleaned || "实验数据集");
+}
+
+/** Human-friendly citation title without redundant kind prefixes, internal view names, or raw .pdf extension. */
 export function citationTitle(c: Pick<Citation, "kind" | "document_id" | "filename">): string {
-  const prefix = `${citationKinds[citationKind(c)]} · `;
-  return c.filename.startsWith(prefix) && c.filename.length > prefix.length
-    ? c.filename.slice(prefix.length)
-    : c.filename;
+  const kind = citationKind(c);
+  const prefix = `${citationKinds[kind]} · `;
+  const stripped =
+    c.filename.startsWith(prefix) && c.filename.length > prefix.length
+      ? c.filename.slice(prefix.length)
+      : c.filename;
+  if (kind === "db") {
+    const labels = stripped
+      .split(/[,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(viewLabel);
+    const unique = Array.from(new Set(labels));
+    return unique.length ? unique.join(" · ") : "实验数据集";
+  }
+  if (kind === "calc") {
+    if (stripped.startsWith("计算结果")) return "派生计算（非论文原文）";
+    return stripped || "派生计算（非论文原文）";
+  }
+  if (kind === "paper") {
+    return stripped.replace(/\.pdf$/i, "");
+  }
+  return stripped;
+}
+
+export interface CalculationExcerpt {
+  items: { label: string; value: string }[];
+  formula: string | null;
+}
+
+/** Parse calculation citation text ("初值：...；终值：...。公式：...") into structured display parts. */
+export function parseCalculationExcerpt(text: string): CalculationExcerpt | null {
+  if (!text || !text.includes("初值：")) return null;
+  const [bodyPart, formulaPart] = text.split(/[。.]\s*公式[：:]/);
+  if (!bodyPart) return null;
+  const items: { label: string; value: string }[] = [];
+  for (const seg of bodyPart.split(/[；;]+/)) {
+    const idx = seg.indexOf("：");
+    if (idx <= 0) continue;
+    const label = seg.slice(0, idx).trim();
+    const value = seg.slice(idx + 1).trim();
+    if (label && value && value !== "None" && value !== "None%") {
+      items.push({ label, value });
+    }
+  }
+  if (!items.length) return null;
+  return {
+    items,
+    formula: formulaPart?.trim() || null,
+  };
 }
 /** "4" or "3–4" */
 export const pageRange = (start: number, end: number) => (end !== start ? `${start}–${end}` : `${start}`);
@@ -462,6 +455,25 @@ export interface QueryExcerpt {
   rowCount: number | null;
   truncated: boolean;
   queriedAt: string | null;
+}
+
+/** Keep SQL aliases visible when a translated caption would hide a distinction. */
+export function queryHeadings({ columns, fields }: QueryExcerpt) {
+  const headings = columns.map((rawName, position) => {
+    const field = fields.find((f) => f.position === position) ??
+      (columns.indexOf(rawName) === columns.lastIndexOf(rawName)
+        ? fields.find((f) => f.position === null && f.name === rawName)
+        : undefined);
+    const description = field?.description.trim();
+    const label = description && description.length <= 24 ? description : rawName;
+    return { rawName, label, field };
+  });
+  return headings.map(({ rawName, label, field }, position) => {
+    const sameLabel = headings.filter((h) => h.label === label);
+    const alias = sameLabel.length > 1 && label !== rawName ? ` · ${rawName}` : "";
+    const ordinal = sameLabel.filter((h) => h.rawName === rawName).length > 1 ? ` · 第 ${position + 1} 列` : "";
+    return { rawName, displayName: label + alias + ordinal, field };
+  });
 }
 /**
  * Read an experiment-database citation (a JSON snapshot of one SQL query) into its parts.
