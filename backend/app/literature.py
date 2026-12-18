@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from filelock import FileLock, Timeout as LockTimeout
 from .qa_history import HistoryStore
+from .agent_answer import pause_signal, web_run_folder
 from .qa_progress import read_live_progress
 from .citation_reader import citation_regions
 from literature_rag.diagnostics import configuration_snapshot
@@ -131,6 +132,10 @@ class ConversationChange(BaseModel):
 @dataclass
 class ActiveQuestion:
     record_id: str
+    run_id: str
+    resume_digest: str | None = None
+    previous_ms: int = 0
+    pausing: bool = False
     process: subprocess.Popen | None = None
     cancelling: bool = False
     finished: Event = field(default_factory=Event)
@@ -176,11 +181,79 @@ class QuestionRunner:
             if self.active and self.active.process is proc:
                 self.active.process = None
 
+    @staticmethod
+    def cleanup_pause(rid, *, keep=False):
+        try:
+            pause_signal(rid).unlink(missing_ok=True)
+            if not keep:
+                folder = web_run_folder(rid)
+                for file in ('checkpoint.json', 'checkpoint.tmp'):
+                    (folder / file).unlink(missing_ok=True)
+        except OSError:
+            logger.warning('Unable to clean pause files for %s', rid)
+
+    def pause(self, record_id):
+        if not self.config.supports_general_questions:
+            raise HTTPException(409, '当前问答引擎不支持暂停。')
+        with self.lock:
+            job = self.active
+            if not job or job.record_id != record_id or job.cancelling or job.pausing:
+                return
+            # Signal lives beside the per-run folder, so a pause during process
+            # startup cannot pre-create the directory reserved by agent_runner.
+            marker = pause_signal(job.run_id)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+            job.pausing = True
+
+    def resume(self, owner, record_id):
+        from literature_rag.application.agent_checkpoint import InvalidCheckpoint, read_snapshot
+        with self.lock:
+            record = self.store.get(owner, record_id)
+            if not record:
+                raise HTTPException(404, '没有找到这条问答记录。')
+            if record['status'] != 'paused':
+                if self.active and self.active.record_id == record_id and self.active.resume_digest:
+                    return
+                raise HTTPException(409, '只有已暂停的问答可以继续。')
+            if not self.config.supports_general_questions or not self.executor or self._closing:
+                raise HTTPException(409, '当前问答服务无法恢复此任务。')
+            if not self.slot.acquire(blocking=False):
+                raise HTTPException(429, '其他问答正在执行，本轮仍保持暂停，请稍后再试。')
+            claimed = False
+            try:
+                checkpoint = self.store.paused_run(record_id)
+                if not checkpoint:
+                    raise HTTPException(409, '检查点不存在，请结束本轮后重新提问。')
+                rid, checksum = checkpoint
+                try:
+                    read_snapshot(web_run_folder(rid) / 'checkpoint.json', checksum, rid, record['question'])
+                except InvalidCheckpoint:
+                    raise HTTPException(409, '检查点缺失或损坏，请结束本轮后重新提问。') from None
+                pause_signal(rid).unlink(missing_ok=True)
+                claimed = self.store.resume(record_id, checksum)
+                if not claimed:
+                    raise HTTPException(409, '暂停状态已变化，请刷新对话。')
+                self.active = ActiveQuestion(record_id, rid, checksum, record['latency_ms'] or 0)
+                with step('qa.resume', record_id=record_id):
+                    self.executor.submit(copy_context().run, self.perform, record_id, record['question'],
+                                         record['configuration'], perf_counter(), rid)
+            except Exception:
+                self.active = None
+                self.slot.release()
+                if claimed:
+                    self.store.pause(record_id, checksum, record['latency_ms'])
+                raise
+
     def cancel(self, record_id: str):
         from .agent_answer import terminate_process_tree
         with self.lock:
             job = self.active
             if job is None or job.record_id != record_id:
+                paused = self.store.paused_run(record_id)
+                if paused:
+                    self.store.end_pause(record_id)
+                    self.cleanup_pause(paused[0])
                 return
             proc = None if job.cancelling else job.process
             job.cancelling = True
@@ -238,7 +311,7 @@ class QuestionRunner:
             with step('qa.library_check'):
                 ready = self.config.supports_general_questions or bool(documents(self.config))
             if ready:
-                with (bind_agent_run_id(run_id),
+                with (bind_agent_run_id(run_id, self.active.resume_digest),
                       bind_conversation_history(conversation_history),
                       track_agent_processes(self._register_process, self._unregister_process)):
                     result = run_answer(self.config, question)
@@ -246,6 +319,8 @@ class QuestionRunner:
                 result = {'status': 'refused', 'answer': '文献库中暂无已完成导入的文献，请先补充文献。',
                           'citations': [], 'latency_ms': 0, 'reason_code': 'empty_library',
                           'retrieved_evidence': [], 'claims': [], 'generation_calls': []}
+            if result.get('status') == 'paused':
+                return
             from .qa_images import cache_answer_images
             try:
                 with step("qa.cache_images"):
@@ -266,21 +341,28 @@ class QuestionRunner:
             # the worker releases the slot, after the child process has been reaped.
             with self.lock:
                 job = self.active
-                elapsed = int((perf_counter() - started) * 1000)
+                elapsed = job.previous_ms + int((perf_counter() - started) * 1000)
+                paused = not job.cancelling and result is not None and result.get('status') == 'paused'
                 try:
                     if job.cancelling:
                         with step('qa.cancelled', record_id=record_id):
                             self.store.cancel(record_id, elapsed)
+                    elif paused:
+                        with step('qa.paused', record_id=record_id):
+                            self.store.pause(record_id, result['pause_digest'], elapsed, result['reason_code'])
                     elif result is None:
                         with step('qa.save_failure', reason=reason, record_id=record_id):
                             self.store.fail(record_id, reason, status, elapsed)
                     else:
+                        if job.resume_digest:
+                            result['latency_ms'] = elapsed
                         with step('qa.save_result', record_id=record_id):
                             self.store.complete(record_id, result, elapsed)
                 except Exception as error:
                     logger.error('Failed to save question %s: %s', record_id, type(error).__name__)
                     self._mark_save_error_locked(record_id)
                 finally:
+                    self.cleanup_pause(job.run_id, keep=paused)
                     self.active = None
                     self.slot.release()
                     job.finished.set()
@@ -303,6 +385,8 @@ class QuestionRunner:
                 raise HTTPException(503, '文献问答服务正在关闭。')
             if conv_id and not self.store.conversation_exists(conv_id):
                 raise HTTPException(404, '没有找到这段对话记录。')
+            if conv_id and self.store.has_paused_turn(conv_id):
+                raise HTTPException(409, '请先继续或结束本对话中已暂停的问答。')
             if not self.slot.acquire(blocking=False):
                 raise HTTPException(429, '已有文献问答正在处理，请稍后再试。')
             record = None
@@ -320,7 +404,7 @@ class QuestionRunner:
                     self.store.recent_completed_turns(record['conversation_id'], before_record_id=record['id'])
                     if record.get('turn_index', 1) > 1 else []
                 )
-                self.active = ActiveQuestion(record['id'])
+                self.active = ActiveQuestion(record['id'], run_id)
                 with step('qa.schedule', record_id=record['id']):
                     self.executor.submit(
                         copy_context().run, self.perform, record['id'], body.question,
@@ -375,16 +459,31 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
             if origin not in origins and (parsed.scheme not in ('http', 'https') or parsed.netloc != browser_host):
                 raise HTTPException(403, '请在本站页面提交操作。')
 
+    def progress(item):
+        if item['status'] not in ('processing', 'paused'):
+            return item
+        run_id = runner.database(runner.store.get_run_id, item['id'])
+        item['can_pause'] = config.supports_general_questions
+        with runner.lock:
+            job = runner.active
+            item['pausing'] = bool(job and job.record_id == item['id'] and job.pausing)
+        snapshot = read_live_progress(config.root, run_id,
+                                      created_at=item.get('active_since') or item.get('created_at'),
+                                      status=item['status'])
+        if item['status'] == 'paused':
+            snapshot['elapsed_ms'] = item['latency_ms'] or 0
+        elif item.get('active_since'):
+            snapshot['elapsed_ms'] = (snapshot['elapsed_ms'] or 0) + (item['latency_ms'] or 0)
+        item['progress'] = snapshot
+        return item
+
     def detail(owner, record_id):
         item = runner.database(runner.store.get, owner, record_id)
         if item is None:
             raise HTTPException(404, '没有找到这条问答记录。')
         if runner.has_save_error(record_id):
             raise HTTPException(503, '回答保存失败，请重新提交问题。')
-        if item.get('status') == 'processing':
-            run_id = runner.database(runner.store.get_run_id, record_id)
-            item['progress'] = read_live_progress(config.root, run_id, created_at=item.get('created_at'), status='processing')
-        return item
+        return progress(item)
 
     @routes.get('/documents')
     def library():
@@ -428,7 +527,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         except (sqlite3.Error, OSError, RuntimeError):
             raise HTTPException(503, '问答保存失败，请稍后重试。') from None
         response.status_code = 202 if record['status'] == 'processing' else 200
-        return record
+        return progress(record)
 
     @routes.get('/history')
     def history(request: Request, response: Response, page: int = Query(1, ge=1, le=100000),
@@ -455,11 +554,34 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         with step('qa.read_history', record_id=record_id):
             return detail(owner, record_id)
 
+    @routes.post('/history/{record_id}/pause')
+    def pause(record_id: str, request: Request, response: Response):
+        check_origin(request)
+        owner = runner.session(request, response)
+        runner.database(runner.pause, record_id)
+        item = detail(owner, record_id)
+        if item['status'] == 'processing':
+            response.status_code = 202
+        return item
+
+    @routes.post('/history/{record_id}/resume')
+    def resume(record_id: str, request: Request, response: Response):
+        check_origin(request)
+        owner = runner.session(request, response)
+        try:
+            runner.database(runner.resume, owner, record_id)
+        except RuntimeError:
+            raise HTTPException(503, '恢复调度失败，问答仍保留在历史中。') from None
+        item = detail(owner, record_id)
+        if item['status'] == 'processing':
+            response.status_code = 202
+        return item
+
     @routes.post('/history/{record_id}/cancel')
     def cancel(record_id: str, request: Request, response: Response):
         check_origin(request)
         owner = runner.session(request, response)
-        runner.cancel(record_id)
+        runner.database(runner.cancel, record_id)
         item = detail(owner, record_id)
         if item['status'] == 'processing':
             response.status_code = 202
@@ -491,11 +613,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         for turn in turns:
             if runner.has_save_error(turn['id']):
                 raise HTTPException(503, '回答保存失败，请重新提交问题。')
-            if turn.get('status') == 'processing':
-                run_id = runner.database(runner.store.get_run_id, turn['id'])
-                turn['progress'] = read_live_progress(
-                    config.root, run_id, created_at=turn.get('created_at'), status='processing',
-                )
+            progress(turn)
         metadata = runner.database(runner.store.metadata, conversation_id)
         if metadata is None:
             raise HTTPException(404, '没有找到这段对话记录。')

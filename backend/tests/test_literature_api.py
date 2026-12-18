@@ -448,3 +448,77 @@ def test_cancel_before_process_registration_cannot_publish_late_result(configure
     finally:
         release.set()
         runner.close()
+
+
+@pytest.mark.parametrize("finish_action", ["resume", "cancel"])
+def test_durable_pause_across_restart(configured, monkeypatch, finish_action):
+    from app import agent_answer
+    from literature_rag.application.agent_checkpoint import Snapshot
+    config = configured.model_copy(update={"engine": "agent", "agent_architecture": "single"})
+    monkeypatch.setattr(agent_answer, "ROOT", configured.root)
+    entered, release = Event(), Event()
+    runs = []
+
+    def worker(args, env, payload, timeout):
+        rid = args[args.index("--run-id")+1]
+        runs.append(rid)
+        assert "--pausable" in args
+        folder = agent_answer.web_run_folder(rid)
+        path = folder / "checkpoint.json"
+        if "--resume-digest" in args:
+            assert not agent_answer.pause_signal(rid).exists()
+            assert args[args.index("--resume-digest")+1] == sha256(path.read_bytes()).hexdigest()
+            entered.set()
+            assert release.wait(5)
+            state = dict(run_id=rid, status="completed", answer="恢复后的回答", model_calls=[], tool_calls=[])
+        else:
+            folder.mkdir(parents=True)
+            entered.set()
+            assert release.wait(5)
+            assert agent_answer.pause_signal(rid).exists()
+            state = dict(run_id=rid, question=json.loads(payload)["question"], status="paused")
+            frame = Snapshot(version=1, stage="collect", runtime="test", ledger="test", remaining=30.,
+                             messages=[dict(role="user", content="private checkpoint")], workflow=None,
+                             state=state, research={}, accounting={}, pending=None)
+            path.write_text(frame.model_dump_json(), encoding="utf8")
+        (folder / "state.json").write_text(json.dumps(state), encoding="utf8")
+        return 0, ""
+
+    monkeypatch.setattr(agent_answer, "run_tracked_worker", worker)
+    client = client_for(config)
+    base = "/api/v1/literature"
+    turn = client.post(base+"/ask", json={"question": "暂停后继续"}).json()
+    assert turn["can_pause"] and entered.wait(2)
+    record_id = turn["id"]
+    url = base + "/history/" + record_id
+    assert client.post(url + "/pause", headers={"origin": "https://bad.example"}).status_code == 403
+    for _ in range(2):
+        assert client.post(url+"/pause").json()["pausing"]
+    release.set()
+    paused = finished(client, record_id)
+    assert paused["status"] == "paused"
+    assert "pause_digest" not in paused and "private checkpoint" not in str(paused)
+    _clients.pop().__exit__(None, None, None)
+    client = client_for(config)
+    assert client.get(url).json()["status"] == "paused"
+    assert client.post(base+"/ask", json={"conversation_id": turn["conversation_id"],
+                                         "question": "一条追问"}).status_code == 409
+    path = agent_answer.web_run_folder(runs[0])/"checkpoint.json"
+    if finish_action == "cancel":
+        path.write_text("{}", encoding="utf8")
+        assert client.post(url+"/resume").status_code == 409
+        assert client.post(url+"/cancel").json()["status"] == "cancelled"
+        assert len(runs) == 1
+    else:
+        entered.clear()
+        release.clear()
+        assert client.post(url+"/resume").status_code == 202
+        assert entered.wait(2)
+        assert client.post(url+"/resume").status_code == 202
+        release.set()
+        done = finished(client, record_id)
+        assert done["status"] == "answered", done
+        assert done["latency_ms"] >= paused["latency_ms"]
+        assert runs == [runs[0]] * 2
+    assert client.post(url+"/resume").status_code == 409
+    assert not path.exists()

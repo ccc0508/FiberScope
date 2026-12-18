@@ -107,7 +107,11 @@ class LangfuseTrace:
                     for e in child.get('trace',{}).get('inherited_tool_calls',[])],
                 'evidence_delivery': [{k:e.get(k) for k in ('request','model_delivery')}
                     for e in child.get('trace',{}).get('tool_calls',[])]}))
+        # A resumed span shares the original trace but must not replay prior charges.
+        resumed = (state.get('resumptions') or [{}])[-1]
         for i, call in enumerate(state.get('model_calls', [])):
+            if i < resumed.get('models', 0):
+                continue
             key = f'model:{i}'
             if key in self.ended:
                 continue
@@ -124,6 +128,8 @@ class LangfuseTrace:
             if call['status'] != 'started':
                 self.end(key, node)
         for i, call in enumerate(state.get('tool_calls', [])):
+            if i < resumed.get('tools', 0):
+                continue
             key = f'tool:{i}'
             if key in self.ended:
                 continue
@@ -144,7 +150,7 @@ class LangfuseTrace:
             'status':state['status'], 'budget':state.get('budget_usage'),
             'plan':state.get('plan'), 'question_intent':state.get('question_intent'),
             'first_decision_recovery':state.get('first_decision_recovery'),
-            'stop_reason':state.get('stop_reason'),
+            'stop_reason':state.get('stop_reason'), 'resumed_from':resumed, 'pause_stage':state.get('pause_stage'),
             'citation_validation':state.get('citation_validation'),
             'feedback':state.get('feedback'), 'task_schedule':state.get('task_schedule')}))
         if state['status'] != 'running':

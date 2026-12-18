@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
+from hashlib import sha256
 import os
 import re
 import signal
@@ -28,6 +29,7 @@ _ENV_ALLOWLIST = frozenset({
 _ENV_ALLOWLIST_UPPER = frozenset(k.upper() for k in _ENV_ALLOWLIST)
 _ENV_PREFIXES = ('RAG_', 'LANGFUSE_')
 _PROCESS_TRACKER: ContextVar = ContextVar('agent_process_tracker', default=None)
+_RESUME: ContextVar = ContextVar('agent_resume', default=None)
 _CURRENT_RUN_ID: ContextVar = ContextVar('agent_run_id', default=None)
 _CONVERSATION_HISTORY: ContextVar = ContextVar('agent_conversation_history', default=None)
 
@@ -172,12 +174,14 @@ def track_agent_processes(register, unregister):
 
 
 @contextmanager
-def bind_agent_run_id(run_id):
+def bind_agent_run_id(run_id, resume_digest=None):
+    continuation = _RESUME.set(resume_digest)
     token = _CURRENT_RUN_ID.set(run_id)
     try:
         yield
     finally:
         _CURRENT_RUN_ID.reset(token)
+        _RESUME.reset(continuation)
 
 
 @contextmanager
@@ -253,6 +257,17 @@ def adapt_run(state, evidence, trace, elapsed_ms):
         agent_run=state,agent_tool_trace=trace,agent_evidence=evidence,**review_summary)
 
 
+def web_run_folder(rid):
+    if not rid or not re.fullmatch('web-[0-9a-f]{32}', rid):
+        raise ValueError('Invalid web run ID')
+    return ROOT / '.rag-data/agent-runs' / rid
+
+
+def pause_signal(rid):
+    folder = web_run_folder(rid)
+    return folder.parent / (folder.name + '.pause')
+
+
 def run_agent_answer(config, question, *, run_id=None, first_round_only=False, conversation_history=None):
     rid=run_id or _CURRENT_RUN_ID.get() or ('web-'+uuid4().hex)
     history = conversation_history if conversation_history is not None else _CONVERSATION_HISTORY.get()
@@ -274,18 +289,28 @@ def run_agent_answer(config, question, *, run_id=None, first_round_only=False, c
             '--architecture', getattr(config, 'agent_architecture', 'single'),
             '--max-model-calls', '20' if specialists else '10',
         ]
+        resume = _RESUME.get()
         if first_round_only:
             args.append('--first-round-only')
+        elif not specialists and _CURRENT_RUN_ID.get() == rid:
+            args.append('--pausable')
+            if resume:
+                args.extend(['--resume-digest', resume])
         payload_body = {'question': question}
         if history:
             payload_body['history'] = history
         payload = json.dumps(payload_body, ensure_ascii=False)
         returncode, _ = run_tracked_worker(args, env, payload, hard_timeout)
     folder=ROOT/'.rag-data/agent-runs'/rid
+    if returncode == 78 and resume:
+        return dict(status='paused', pause_digest=resume, reason_code='resume_incompatible')
     if returncode or not (folder/'state.json').is_file():
         raise HTTPException(503,'文献问答服务暂不可用，请稍后重试。')
     with step('qa.read_agent_state', run_id=rid):
         state=json.loads((folder/'state.json').read_text('utf-8'))
+    if state.get('status') == 'paused':
+        return dict(status='paused', pause_digest=sha256((folder/'checkpoint.json').read_bytes()).hexdigest(),
+                    reason_code='user_paused')
     if first_round_only:
         return dict(agent_run=state, agent_tool_trace=[], agent_evidence=[])
     from literature_rag.application.tools import ToolTraceStore

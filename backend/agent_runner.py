@@ -14,6 +14,7 @@ from uuid import uuid4
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'backend'))
 from literature_rag.application.agent_loop import AgentLoop,AgentBudget
+from literature_rag.application.agent_checkpoint import InvalidCheckpoint, PauseController
 from literature_rag.adapters.providers.agent_chat import ChatAgentAdapter
 from literature_rag.config import Settings
 from literature_rag.application.context import DISCONTINUOUS_SEPARATOR
@@ -320,6 +321,8 @@ def main():
     p.add_argument('--library',type=Path,required=True)
     p.add_argument('--seconds',type=float,default=None);p.add_argument('--max-tools',type=int,default=None)
     p.add_argument('--max-model-calls',type=int,default=None);p.add_argument('--run-id',default=None)
+    p.add_argument('--pausable', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--resume-digest', help=argparse.SUPPRESS)
     p.add_argument('--child',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--parent-pid',type=int,default=None,help=argparse.SUPPRESS)
     p.add_argument('--prompt-file',type=Path,help='Evaluation only: frozen PROMPT and REVIEW_PROMPT JSON; does not change website defaults')
@@ -353,14 +356,24 @@ def main():
     b=AgentBudget(total_seconds=a.seconds,max_tool_calls=a.max_tools,max_model_calls=a.max_model_calls,
         reserve_seconds=min(45,a.seconds/3))
     out=ROOT/'.rag-data/agent-runs'/run_id;state_path=out/'state.json'
+    if a.pausable and (a.architecture != 'single' or a.first_round_only or a.prompt_file):
+        p.error('Only normal single agent sessions support pause')
+    if a.resume_digest and not a.pausable:
+        p.error('Resume requires a pausable session')
     if not a.child:
-        if out.exists():raise ValueError('Run already exists; inspect it, do not replay paid requests')
-        out.mkdir(parents=True)
+        if not a.resume_digest and out.exists():raise ValueError('Run already exists; inspect it, do not replay paid requests')
+        if a.resume_digest:
+            if not out.is_dir():
+                p.error('Missing resume directory')
+        else:
+            out.mkdir(parents=True)
         args=[sys.executable,'-I','-X','utf8',__file__,'--child','--parent-pid',str(os.getpid()),
             '--run-id',run_id,'--question-stdin',
             '--library',str(a.library.resolve()),'--seconds',str(a.seconds),'--max-tools',str(a.max_tools),
             '--max-model-calls',str(a.max_model_calls)]
         args.extend(['--architecture',a.architecture])
+        if a.pausable:args.append('--pausable')
+        if a.resume_digest:args.extend(['--resume-digest', a.resume_digest])
         if a.first_round_only:args.append('--first-round-only')
         if a.no_task_feedback:args.append('--no-task-feedback')
         if a.prompt_file:args.extend(['--prompt-file',str(a.prompt_file.resolve())])
@@ -377,6 +390,8 @@ def main():
                 stdout,stderr=proc.communicate(input=child_input,timeout=a.seconds+5)
                 (out/'worker.stdout.log').write_bytes(stdout)
                 (out/'worker.stderr.log').write_bytes(stderr)
+                if a.resume_digest and proc.returncode == 78:
+                    raise SystemExit(78)
                 if proc.returncode:
                     state=json.loads(state_path.read_text('utf-8')) if state_path.exists() else dict(run_id=run_id,answer='')
                     state.update(status='failed',stop_reason='worker_process_failed',worker_returncode=proc.returncode,
@@ -472,10 +487,21 @@ def main():
                            first_turn_intent=bool(unified),
                            evidence_supplement_enabled=False,
                            parallel_search_executor=parallel_search if unified else None))
+        if a.pausable:
+            metadata = a.library / 'metadata.sqlite3'
+            identity = dict(model=settings.llm_model, provider=settings.llm_provider,
+                            thinking=settings.llm_thinking_enabled, effort=settings.llm_reasoning_effort,
+                            library=str(a.library.resolve()),
+                            index_mtime=metadata.stat().st_mtime_ns if metadata.is_file() else None)
+            options['pause_controller'] = PauseController(out, identity, store.evidence, a.resume_digest)
         run_options = {'first_round_only': True} if a.first_round_only else {}
         if history and a.architecture == 'single':
             run_options['conversation_history'] = history
-        result=loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,**options).run(question,run_id,**run_options)
+        agent = loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,**options)
+        try:
+            result = agent.run(question, run_id, **run_options)
+        except InvalidCheckpoint as error:
+            raise SystemExit(78) from error
         checkpoint(result)
     finally:
         telemetry.close()

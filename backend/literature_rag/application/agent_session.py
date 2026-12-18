@@ -72,6 +72,11 @@ class AgentRunSession:
         self.research_submitted = False
         self.clarify_only_workflow = False
         self.decision = None
+        self.resume_dispatch = None
+
+    def pause_at(self, stage, pending=None):
+        control = self.loop.pause_controller
+        return control is not None and control.boundary(self, stage, pending)
 
     # ------------------------------------------------------------------ budget helpers
     def clock(self):
