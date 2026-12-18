@@ -5,6 +5,7 @@ import {
   cellText,
   parseCalculationExcerpt,
   parseQueryExcerpt,
+  queryHeadings,
   viewLabel,
   type QueryField,
 } from "../literature";
@@ -30,21 +31,9 @@ function unitLabel(field: QueryField) {
 
 const headings = computed(() => {
   if (!snapshot.value) return [];
-  const { columns, fields } = snapshot.value;
-  return columns.map((rawName, position) => {
-    const field =
-      fields.find((f) => f.position === position) ??
-      (columns.indexOf(rawName) === columns.lastIndexOf(rawName)
-        ? fields.find((f) => f.position === null && f.name === rawName)
-        : undefined);
-    const shortDesc =
-      field?.description && field.description.length <= 24 ? field.description : "";
-    return {
-      rawName,
-      displayName: shortDesc || rawName,
-      unit: field ? unitLabel(field) : null,
-    };
-  });
+  return queryHeadings(snapshot.value).map(({ rawName, displayName, field }) => ({
+    rawName, displayName, unit: field ? unitLabel(field) : null,
+  }));
 });
 
 const caveats = computed(() => {

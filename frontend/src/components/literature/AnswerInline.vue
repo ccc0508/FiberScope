@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AnswerPart } from "../../literature";
+import type { AnswerPart } from "../../answerMarkdown";
 
 defineProps<{
   parts: AnswerPart[];
@@ -22,7 +22,7 @@ const emit = defineEmits<{
       ><span class="lit-ref-br">[</span>{{ part.text.slice(1, -1) }}<span class="lit-ref-br">]</span></button
       ><component :is="part.strong ? 'strong' : part.em ? 'em' : 'span'" v-if="part.after">{{ part.after }}</component></span
     ><code v-else-if="part.code">{{ part.text }}</code
-    ><strong v-else-if="part.strong">{{ part.text }}{{ part.after }}</strong
+    ><strong v-else-if="part.strong" :class="{ italic: part.em }">{{ part.text }}{{ part.after }}</strong
     ><em v-else-if="part.em">{{ part.text }}{{ part.after }}</em
     ><template v-else>{{ part.text }}{{ part.after }}</template></template
   >
@@ -36,7 +36,7 @@ strong {
   font-weight: 700;
   color: var(--text);
 }
-em {
+em, .italic {
   font-style: italic;
 }
 code {

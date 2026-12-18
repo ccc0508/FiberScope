@@ -253,8 +253,22 @@ async function testLiteratureRoute(context) {
           reason_code: null,
           result: {
             status: "answered",
-            answer: "针叶木纤维平均长度明显高于阔叶木[1]。",
-            citations: baseRecord.result.citations,
+            answer: [
+              "针叶木纤维平均长度明显高于阔叶木[1]。",
+              "计算 2*3*4 = 24 和 1.2*10*5 = 60。",
+              ">=40 N·m/g 的样品", ">50% 为高组", "",
+              "| 样品 | 绝对差 | 来源 |", "|---|---|---|", "| A | |x-y| | [1] |", "",
+              "1. 组一", "   1. 子项 [2]", "2. 组二",
+            ].join("\n"),
+            citations: [...baseRecord.result.citations, {
+              kind: "experiment_query", ref: "[2]", filename: "实验数据库查询",
+              excerpt: JSON.stringify({
+                columns: ["sw_tensile", "hw_tensile"], rows: [[72.5, 42]],
+                column_metadata: ["sw_tensile", "hw_tensile"].map((name, position) => ({
+                  name, position, description: "抗张指数", unit: "N·m/g",
+                })),
+              }),
+            }],
             latency_ms: 3100,
           },
         });
@@ -306,6 +320,19 @@ async function testLiteratureRoute(context) {
     releasePost();
     await page.locator(".chat-asst-content .lit-body").filter({ hasText: "针叶木纤维平均长度明显高于阔叶木" }).waitFor();
     assert.equal(await page.locator(".chat-asst-content").count(), 2);
+    const answer = page.locator("#lit-turn-rec-2 .chat-asst-content > .lit-body");
+    const content = await answer.innerText();
+    for (const literal of ["2*3*4", "1.2*10*5", ">=40", ">50%"]) assert.ok(content.includes(literal));
+    assert.equal(await answer.locator(":scope > ol > li").count(), 2);
+    assert.equal(await answer.locator("ol ol > li").count(), 1);
+    assert.deepEqual(await answer.locator("td").allTextContents(), ["A", "|x-y|", "[1]"]);
+    await answer.locator("td .lit-ref").click();
+    await page.locator("#lit-cite-rec-2-1:focus").waitFor();
+    await answer.locator("ol ol .lit-ref").click();
+    await page.locator("#lit-cite-rec-2-2:focus").waitFor();
+    const headers = await page.locator("#lit-cite-rec-2-2 .eq-table th").allTextContents();
+    assert.match(headers[0], /抗张指数 · sw_tensile/);
+    assert.match(headers[1], /抗张指数 · hw_tensile/);
     assert.equal(await historyRow.isEnabled(), true);
     assert.equal(await page.locator("#literature-question").isEnabled(), true);
     await page.getByRole("button", { name: "新建对话" }).click();

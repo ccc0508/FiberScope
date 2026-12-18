@@ -342,274 +342,6 @@ export async function streamLiteratureRecord(
   }
 }
 
-/* ---------------------------------------------------------------- answer text */
-/** One inline run of an answer line: plain text, **bold**, *italic*, `code` or a [n] citation token. */
-export interface AnswerPart {
-  text: string;
-  strong?: boolean;
-  em?: boolean;
-  code?: boolean;
-  /** a "[n]" token; the page decides whether it matches a citation */
-  cite?: boolean;
-  /** closing punctuation right after a citation ("。", "；"), kept on the same line as it */
-  after?: string;
-}
-
-export interface AnswerListItem {
-  parts: AnswerPart[];
-  indent: number;
-}
-
-export type AnswerBlock =
-  | { type: "heading"; level: 1 | 2 | 3 | 4; parts: AnswerPart[] }
-  | { type: "paragraph"; lines: AnswerPart[][] }
-  | { type: "list"; ordered: boolean; start: number; items: AnswerListItem[] }
-  | {
-      type: "table";
-      headers: AnswerPart[][];
-      alignments: ("left" | "center" | "right")[];
-      rows: AnswerPart[][][];
-    }
-  | { type: "quote"; lines: AnswerPart[][] }
-  | { type: "code"; lang: string; text: string }
-  | { type: "hr" };
-
-const CITE_TOKEN = /(\[\d+\])/;
-const citeParts = (text: string, flags: { strong?: boolean; em?: boolean } = {}): AnswerPart[] =>
-  text
-    .split(CITE_TOKEN)
-    .filter(Boolean)
-    .map((t) => ({
-      text: t,
-      ...(flags.strong ? { strong: true } : {}),
-      ...(flags.em ? { em: true } : {}),
-      ...(/^\[\d+\]$/.test(t) ? { cite: true } : {}),
-    }));
-
-/* A citation chip is an atomic inline, so a browser may break right after it and start the
-   next line with "。". Move such closing punctuation into the citation part. */
-const CLOSERS = /^[。，、；：！？）】」』”’》,.;:!?)\]]+/;
-function glueClosers(parts: AnswerPart[]): AnswerPart[] {
-  const out: AnswerPart[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i]!;
-    const next = parts[i + 1];
-    if (part.cite && next && !next.cite && !next.code) {
-      const match = CLOSERS.exec(next.text);
-      if (match) {
-        out.push({ ...part, after: match[0] });
-        const rest = next.text.slice(match[0].length);
-        if (rest) out.push({ ...next, text: rest });
-        i++;
-        continue;
-      }
-    }
-    out.push(part);
-  }
-  return out;
-}
-
-/**
- * Parse inline Markdown (`code`, **bold**, *italic*, [n] citations) into safe text runs
- * without ever emitting HTML. Unmatched markers stay literal text.
- */
-export function parseInline(text: string): AnswerPart[] {
-  const tokens = text.split(/(`[^`\n]+`|\*\*[^*\n]+?\*\*|\*(?!\s)[^*\n]+?(?<!\s)\*)/).filter(Boolean);
-  const parts = tokens.flatMap((seg): AnswerPart[] => {
-    if (/^`[^`\n]+`$/.test(seg)) return [{ text: seg.slice(1, -1), code: true }];
-    if (/^\*\*[^*\n]+?\*\*$/.test(seg)) return citeParts(seg.slice(2, -2), { strong: true });
-    if (/^\*(?!\s)[^*\n]+?(?<!\s)\*$/.test(seg)) return citeParts(seg.slice(1, -1), { em: true });
-    return citeParts(seg);
-  });
-  return glueClosers(parts);
-}
-
-const HEADING_RE = /^\s*(#{1,4})\s+(.+?)\s*#*\s*$/;
-const WHOLE_BOLD_RE = /^\s*\*\*([^*\n]+?)\*\*\s*$/;
-const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
-const FENCE_RE = /^\s*```([a-zA-Z0-9_+-]*)\s*$/;
-const UNORDERED_RE = /^(\s*)[-*•]\s+(.+)$/;
-const ORDERED_RE = /^(\s*)(\d+)[.)]\s+(.+)$/;
-const QUOTE_RE = /^\s*>\s?(.*)$/;
-const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
-
-function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
-  const cells: string[] = [];
-  let current = "";
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
-      current += "|";
-      i++;
-    } else if (trimmed[i] === "|") {
-      cells.push(current.trim());
-      current = "";
-    } else {
-      current += trimmed[i];
-    }
-  }
-  cells.push(current.trim());
-  return cells;
-}
-
-function parseTableAlignments(line: string): ("left" | "center" | "right")[] {
-  return splitTableRow(line).map((cell) => {
-    const c = cell.trim();
-    const left = c.startsWith(":");
-    const right = c.endsWith(":");
-    if (left && right) return "center";
-    if (right) return "right";
-    return "left";
-  });
-}
-
-function isTableStart(lines: string[], index: number): boolean {
-  if (index + 1 >= lines.length) return false;
-  const header = lines[index]!;
-  const sep = lines[index + 1]!;
-  return header.includes("|") && TABLE_SEP_RE.test(sep);
-}
-
-function isBlockBoundary(lines: string[], index: number): boolean {
-  const line = lines[index]!;
-  if (!line.trim()) return true;
-  if (FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line)) return true;
-  if (UNORDERED_RE.test(line) || ORDERED_RE.test(line) || QUOTE_RE.test(line)) return true;
-  if (WHOLE_BOLD_RE.test(line) || isTableStart(lines, index)) return true;
-  return false;
-}
-
-/**
- * Parse a Markdown answer into safe structured blocks (headings, lists, tables, quotes,
- * fenced code, horizontal rules, and paragraphs) without ever producing raw HTML.
- */
-export function answerBlocks(answer: string): AnswerBlock[] {
-  const lines = answer.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  const blocks: AnswerBlock[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i]!;
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-
-    // Fenced code block
-    const fence = FENCE_RE.exec(line);
-    if (fence) {
-      const lang = fence[1] ?? "";
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i]!)) {
-        codeLines.push(lines[i]!);
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push({ type: "code", lang, text: codeLines.join("\n") });
-      continue;
-    }
-
-    // ATX heading (# ... ####)
-    const heading = HEADING_RE.exec(line);
-    if (heading) {
-      const level = Math.min(4, Math.max(1, heading[1]!.length)) as 1 | 2 | 3 | 4;
-      blocks.push({ type: "heading", level, parts: parseInline(heading[2]!.trim()) });
-      i++;
-      continue;
-    }
-
-    // Horizontal rule
-    if (HR_RE.test(line)) {
-      blocks.push({ type: "hr" });
-      i++;
-      continue;
-    }
-
-    // Whole-line bold section lead (legacy style, e.g. "**1. 数据库结果**")
-    const wholeBold = WHOLE_BOLD_RE.exec(line);
-    if (wholeBold) {
-      blocks.push({ type: "heading", level: 3, parts: parseInline(wholeBold[1]!.trim()) });
-      i++;
-      continue;
-    }
-
-    // GFM pipe table
-    if (isTableStart(lines, i)) {
-      const headers = splitTableRow(lines[i]!).map((cell) => parseInline(cell));
-      const alignments = parseTableAlignments(lines[i + 1]!);
-      const rows: AnswerPart[][][] = [];
-      i += 2;
-      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|") && !FENCE_RE.test(lines[i]!)) {
-        const rawCells = splitTableRow(lines[i]!);
-        while (rawCells.length < headers.length) rawCells.push("");
-        rows.push(rawCells.slice(0, headers.length).map((cell) => parseInline(cell)));
-        i++;
-      }
-      blocks.push({ type: "table", headers, alignments, rows });
-      continue;
-    }
-
-    // Blockquote
-    if (QUOTE_RE.test(line)) {
-      const quoteLines: AnswerPart[][] = [];
-      while (i < lines.length) {
-        const q = QUOTE_RE.exec(lines[i]!);
-        if (!q) break;
-        if (q[1]!.trim()) quoteLines.push(parseInline(q[1]!.trim()));
-        i++;
-      }
-      if (quoteLines.length) blocks.push({ type: "quote", lines: quoteLines });
-      continue;
-    }
-
-    // Unordered or ordered list (merges loose items separated by blank lines)
-    const unorderedMatch = UNORDERED_RE.exec(line);
-    const orderedMatch = !unorderedMatch ? ORDERED_RE.exec(line) : null;
-    if (unorderedMatch || orderedMatch) {
-      const ordered = Boolean(orderedMatch);
-      const start = orderedMatch ? Math.max(1, Number.parseInt(orderedMatch[2]!, 10) || 1) : 1;
-      const items: AnswerListItem[] = [];
-      while (i < lines.length) {
-        const cur = lines[i]!;
-        const match = ordered ? ORDERED_RE.exec(cur) : UNORDERED_RE.exec(cur);
-        if (match) {
-          const spaces = match[1]!.length;
-          const content = ordered ? match[3]! : match[2]!;
-          items.push({ parts: parseInline(content.trim()), indent: Math.min(2, Math.floor(spaces / 2)) });
-          i++;
-          continue;
-        }
-        // Loose list: peek past blank lines to see if the same list continues
-        if (!cur.trim()) {
-          let lookahead = i + 1;
-          while (lookahead < lines.length && !lines[lookahead]!.trim()) lookahead++;
-          const nextLine = lines[lookahead];
-          if (nextLine && (ordered ? ORDERED_RE.test(nextLine) : UNORDERED_RE.test(nextLine))) {
-            i = lookahead;
-            continue;
-          }
-        }
-        break;
-      }
-      blocks.push({ type: "list", ordered, start, items });
-      continue;
-    }
-
-    // Paragraph (consecutive plain prose lines)
-    const paraLines: AnswerPart[][] = [];
-    while (i < lines.length && !isBlockBoundary(lines, i)) {
-      paraLines.push(parseInline(lines[i]!.trim()));
-      i++;
-    }
-    if (paraLines.length) blocks.push({ type: "paragraph", lines: paraLines });
-  }
-
-  return blocks;
-}
-
 /* ---------------------------------------------------------------- citations */
 export type CitationKind = "db" | "paper" | "image" | "calc" | "other";
 export const citationKinds: Record<CitationKind, string> = {
@@ -723,6 +455,25 @@ export interface QueryExcerpt {
   rowCount: number | null;
   truncated: boolean;
   queriedAt: string | null;
+}
+
+/** Keep SQL aliases visible when a translated caption would hide a distinction. */
+export function queryHeadings({ columns, fields }: QueryExcerpt) {
+  const headings = columns.map((rawName, position) => {
+    const field = fields.find((f) => f.position === position) ??
+      (columns.indexOf(rawName) === columns.lastIndexOf(rawName)
+        ? fields.find((f) => f.position === null && f.name === rawName)
+        : undefined);
+    const description = field?.description.trim();
+    const label = description && description.length <= 24 ? description : rawName;
+    return { rawName, label, field };
+  });
+  return headings.map(({ rawName, label, field }, position) => {
+    const sameLabel = headings.filter((h) => h.label === label);
+    const alias = sameLabel.length > 1 && label !== rawName ? ` · ${rawName}` : "";
+    const ordinal = sameLabel.filter((h) => h.rawName === rawName).length > 1 ? ` · 第 ${position + 1} 列` : "";
+    return { rawName, displayName: label + alias + ordinal, field };
+  });
 }
 /**
  * Read an experiment-database citation (a JSON snapshot of one SQL query) into its parts.
