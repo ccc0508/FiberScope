@@ -22,6 +22,8 @@ const {
   failureReasonMessages,
   formatLiteratureError,
   literatureRequest,
+  parseSseFrames,
+  streamLiteratureRecord,
   timeLabel,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(literatureSource).toString("base64")}`
@@ -207,4 +209,62 @@ test("classifyPollingError separates explicit HTTP 4xx/5xx from transient networ
     formatErrorWithRequestId("失败（请求编号：abc123）", "abc123"),
     "失败（请求编号：abc123）",
   );
+});
+
+test("parseSseFrames handles chunked frames, CRLF, keepalive comments, and multi-line data", () => {
+  const first = parseSseFrames(": keepalive\r\n\r\nevent: progress\r\ndata: {\"phase\":\"planning\"}\r\n\r\nevent: prog");
+  assert.deepEqual(first.events, [{ event: "progress", data: '{"phase":"planning"}' }]);
+  assert.equal(first.remainder, "event: prog");
+
+  const second = parseSseFrames(`${first.remainder}ress\ndata: line1\ndata: line2\n\n`);
+  assert.deepEqual(second.events, [{ event: "progress", data: "line1\nline2" }]);
+  assert.equal(second.remainder, "");
+});
+
+test("streamLiteratureRecord dispatches progress and complete events across stream chunks", async () => {
+  const originalFetch = globalThis.fetch;
+  const encoder = new TextEncoder();
+  try {
+    const chunks = [
+      ': keepalive\n\nevent: progress\ndata: {"phase":"investigating","headline":"查看实验数据视图结构",',
+      '"elapsed_ms":800,"evidence_count":0,"tasks":[],"steps":[]}\n\n',
+      'event: complete\ndata: {"id":"rec-1","question":"Q","status":"answered","created_at":"2026-05-01T00:00:00Z","completed_at":"2026-05-01T00:00:02Z","latency_ms":2000,"reason_code":null,"result":{"status":"answered","answer":"ok","citations":[],"latency_ms":2000}}\n\n',
+    ];
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            for (const c of chunks) controller.enqueue(encoder.encode(c));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+
+    const progressEvents = [];
+    let completedRecord = null;
+    const outcome = await streamLiteratureRecord("rec-1", {
+      onProgress: (p) => progressEvents.push(p),
+      onComplete: (r) => {
+        completedRecord = r;
+      },
+    });
+    assert.equal(outcome, "completed");
+    assert.equal(progressEvents.length, 1);
+    assert.equal(progressEvents[0].headline, "查看实验数据视图结构");
+    assert.equal(completedRecord?.id, "rec-1");
+    assert.equal(completedRecord?.status, "answered");
+
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ detail: "没有找到这条问答记录。" }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      );
+    await assert.rejects(
+      () => streamLiteratureRecord("missing"),
+      (err) => err instanceof LiteratureRequestError && err.status === 404,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

@@ -5,8 +5,8 @@ import { literatureRequest, secondsLabel, stateNames, timeLabel, type HistoryIte
 import { describeHttpError, downloadBlob, isAbortError } from "../http";
 import { apiPath } from "../urls";
 
-const props = defineProps<{ selected?: string }>();
-const emit = defineEmits<{ select: [id: string]; ready: [latest?: HistoryItem] }>();
+const props = defineProps<{ selectedConversation?: string | null }>();
+const emit = defineEmits<{ select: [conversationId: string]; ready: [latest?: HistoryItem] }>();
 const items = ref<HistoryItem[]>([]), search = ref(""), page = ref(1), total = ref(0), pages = ref(0);
 const loading = ref(false), error = ref(""), exporting = ref(false), exportError = ref(""), exportNotice = ref("");
 let controller: AbortController | undefined;
@@ -20,7 +20,12 @@ async function refresh(initial = false) {
   error.value = "";
   const timer = window.setTimeout(() => current.abort(), 15000);
   try {
-    const query = new URLSearchParams({ page: String(page.value), page_size: "5", q: search.value });
+    const query = new URLSearchParams({
+      page: String(page.value),
+      page_size: "6",
+      q: search.value,
+      grouped: "true",
+    });
     const result = await literatureRequest<{ data: HistoryItem[]; pagination: { total: number; total_pages: number } }>(`history?${query}`, undefined, current.signal, { timeoutMs: 0 });
     if (current.signal.aborted || disposed) return;
     items.value = result.data;
@@ -71,8 +76,8 @@ refresh(true);
   <details class="card history-panel" open>
     <summary>
       <History class="lh-icon" :size="17" aria-hidden="true" />
-      <span class="lh-title">问答历史</span>
-      <span class="lh-count">{{ total }} 条</span>
+      <span class="lh-title">对话历史</span>
+      <span class="lh-count">{{ total }} 段对话</span>
       <ChevronDown class="lh-chevron" :size="17" aria-hidden="true" />
     </summary>
     <p class="history-note">记录长期保存在服务器，所有访问者均可查看和导出。清除 Cookie 或更换浏览器不影响查看。</p>
@@ -90,18 +95,28 @@ refresh(true);
     <p v-else-if="loading && !items.length" class="history-state" role="status">正在读取历史…</p>
     <p v-else-if="!items.length" class="history-state">{{ search ? "没有匹配的问题。" : "暂无记录，开始提问后会自动保存。" }}</p>
     <ol v-else class="history-list" :class="{ refreshing: loading }" :aria-busy="loading">
-      <li v-for="item in items" :key="item.id">
+      <li v-for="item in items" :key="item.conversation_id || item.id">
         <button
           type="button"
-          :class="['history-row', { selected: props.selected === item.id }]"
-          :aria-current="props.selected === item.id ? 'true' : undefined"
-          @click="emit('select', item.id)"
+          :class="[
+            'history-row',
+            {
+              selected: Boolean(props.selectedConversation && (item.conversation_id || item.id) === props.selectedConversation),
+            },
+          ]"
+          :aria-current="props.selectedConversation && (item.conversation_id || item.id) === props.selectedConversation ? 'true' : undefined"
+          @click="emit('select', item.conversation_id || item.id)"
         >
           <span class="lh-q">{{ item.question }}</span>
+          <span
+            v-if="(item.turn_count ?? 1) > 1 && item.latest_question && item.latest_question !== item.question"
+            class="lh-follow"
+          >最新：{{ item.latest_question }}</span>
           <span class="lh-meta"
             ><span class="lh-state" :class="`s-${item.status}`"><i aria-hidden="true"></i>{{ stateNames[item.status] }}</span
+            ><span v-if="(item.turn_count ?? 1) > 1" class="lh-turn nw">共 {{ item.turn_count }} 轮</span
             ><span class="nw"><span class="lh-sep">· </span>{{ timeLabel(item.created_at) }}</span
-            ><span v-if="item.latency_ms != null" class="nw"><span class="lh-sep">· </span>用时 {{ secondsLabel(item.latency_ms) }}</span></span
+            ><span v-if="(item.turn_count ?? 1) <= 1 && item.latency_ms != null" class="nw"><span class="lh-sep">· </span>用时 {{ secondsLabel(item.latency_ms) }}</span></span
           >
         </button>
       </li>
@@ -324,6 +339,14 @@ summary::-webkit-details-marker {
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+.lh-follow {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .lh-meta {
   display: flex;
   flex-wrap: wrap;
@@ -335,6 +358,17 @@ summary::-webkit-details-marker {
 }
 .nw {
   white-space: nowrap;
+}
+.lh-turn {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--accent-ink, var(--accent));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.history-row.in-conv {
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 .lh-state {
   --st: var(--text-3);

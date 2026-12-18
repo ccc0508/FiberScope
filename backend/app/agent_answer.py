@@ -28,6 +28,8 @@ _ENV_ALLOWLIST = frozenset({
 _ENV_ALLOWLIST_UPPER = frozenset(k.upper() for k in _ENV_ALLOWLIST)
 _ENV_PREFIXES = ('RAG_', 'LANGFUSE_')
 _PROCESS_TRACKER: ContextVar = ContextVar('agent_process_tracker', default=None)
+_CURRENT_RUN_ID: ContextVar = ContextVar('agent_run_id', default=None)
+_CONVERSATION_HISTORY: ContextVar = ContextVar('agent_conversation_history', default=None)
 
 
 def agent_subprocess_env(trace_context=None):
@@ -130,6 +132,24 @@ def track_agent_processes(register, unregister):
         _PROCESS_TRACKER.reset(token)
 
 
+@contextmanager
+def bind_agent_run_id(run_id):
+    token = _CURRENT_RUN_ID.set(run_id)
+    try:
+        yield
+    finally:
+        _CURRENT_RUN_ID.reset(token)
+
+
+@contextmanager
+def bind_conversation_history(history):
+    token = _CONVERSATION_HISTORY.set(list(history) if history else None)
+    try:
+        yield
+    finally:
+        _CONVERSATION_HISTORY.reset(token)
+
+
 def adapt_run(state, evidence, trace, elapsed_ms):
     from literature_rag.application.citation_policy import CITABLE_KINDS, invalid_references
     # Last boundary: validate against the persisted ledger, not only model-facing
@@ -194,8 +214,9 @@ def adapt_run(state, evidence, trace, elapsed_ms):
         agent_run=state,agent_tool_trace=trace,agent_evidence=evidence,**review_summary)
 
 
-def run_agent_answer(config, question, *, run_id=None, first_round_only=False):
-    rid=run_id or 'web-'+uuid4().hex
+def run_agent_answer(config, question, *, run_id=None, first_round_only=False, conversation_history=None):
+    rid=run_id or _CURRENT_RUN_ID.get() or ('web-'+uuid4().hex)
+    history = conversation_history if conversation_history is not None else _CONVERSATION_HISTORY.get()
     specialists=getattr(config,'agent_architecture','single')=='specialists'
     seconds=min(360 if specialists else 240,config.timeout_seconds-10)
     if seconds<30:raise HTTPException(503,'Agent问答超时配置至少需要40秒。')
@@ -216,7 +237,10 @@ def run_agent_answer(config, question, *, run_id=None, first_round_only=False):
         ]
         if first_round_only:
             args.append('--first-round-only')
-        payload = json.dumps({'question': question}, ensure_ascii=False)
+        payload_body = {'question': question}
+        if history:
+            payload_body['history'] = history
+        payload = json.dumps(payload_body, ensure_ascii=False)
         try:
             proc = subprocess.Popen(
                 args,

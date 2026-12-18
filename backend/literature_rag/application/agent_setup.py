@@ -1,5 +1,6 @@
 """Run initialisation: research mode, system prompt, context policy and inherited results."""
 import json
+import re
 from copy import deepcopy
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -18,6 +19,64 @@ from .unified_research import (
 CONTEXT_POLICY = 'compact-exact-text-reuse-ordered-tools-v4'
 PIPELINE_VERSION = 'unified-research-v1'
 RUNTIME_CLOCK_MARKER = '\nRuntime clock: '
+_PRIOR_CITATION_RE = re.compile(r'[ \t]*(?:\[\d+\]|［\d+］)+')
+MULTI_TURN_CONTEXT_HEADER = (
+    '[多轮对话前情说明（仅供参考与消歧，非本轮可引用证据）]\n'
+    '- 以下历史轮次为同一对话中先前已完成的问答，用于承接代词、省略条件及澄清回复'
+    '（例如用户补充打浆转数门槛、样本范围或指标选择）。\n'
+    '- 若本轮需要规划 workflow 任务，各任务的 source_quote 仍必须是本轮最新用户提问中的连续原文片段，'
+    '并在 goal 中结合前文写出完整、可执行的查询目标。\n'
+    '- 历史回答中的旧引用编号已移除；严禁将前文当作本轮已验证的论文或实验库证据，'
+    '也严禁凭记忆复用或虚构 [n] 编号。涉及新条件、新论文、新指标或需要引用的事实，'
+    '必须重新调用工具核实，并仅引用本轮工具返回的 [n]。\n'
+    '- 仅当本轮纯粹是对前文回答做润色、翻译、格式整理，或对前文已明确展示的数值做纯算术推导'
+    '且无需查库/查文献时，可直接作答（type="answer"），且不附带虚构 [n]。'
+)
+
+
+def _normalize_conversation_history(history, *, max_turns=4, max_chars=6000):
+    """Validate, sanitize and bound prior completed turns before injecting into messages."""
+    if not isinstance(history, list) or not history:
+        return []
+    cleaned = []
+    for idx, entry in enumerate(history, 1):
+        if not isinstance(entry, dict):
+            continue
+        q = entry.get('question')
+        a = entry.get('answer')
+        if not isinstance(q, str) or not isinstance(a, str):
+            continue
+        q_text = q.strip()
+        a_text = _PRIOR_CITATION_RE.sub('', a).strip()
+        if not q_text or not a_text:
+            continue
+        turn_no = entry.get('turn_index')
+        turn_no = int(turn_no) if isinstance(turn_no, int) and turn_no > 0 else idx
+        cleaned.append(dict(turn_index=turn_no, question=q_text, answer=a_text))
+    recent = cleaned[-max_turns:]
+    selected = []
+    used = 0
+    for turn in reversed(recent):
+        size = len(turn['question']) + len(turn['answer'])
+        remaining = max_chars - used
+        if size <= remaining:
+            selected.append(turn)
+            used += size
+        elif remaining > len(turn['question']) + 80:
+            suffix = '…（前文已截断）'
+            budget = max(40, remaining - len(turn['question']) - len(suffix))
+            selected.append(dict(turn, answer=turn['answer'][:budget].rstrip() + suffix))
+            break
+        elif not selected and remaining > 80:
+            q_clip = turn['question'][: min(len(turn['question']), remaining // 3)].rstrip()
+            suffix = '…（前文已截断）'
+            budget = max(40, remaining - len(q_clip) - len(suffix))
+            selected.append(dict(turn, question=q_clip, answer=turn['answer'][:budget].rstrip() + suffix))
+            break
+        else:
+            break
+    selected.reverse()
+    return selected
 
 
 def insert_before_runtime_clock(content, addition):
@@ -41,12 +100,13 @@ def _compact_paper_directory(entries):
     return compact
 
 
-def start_session(loop, question, run_id, *, first_round_only=False, inherited_tool_calls=None, base_prompt=None):
+def start_session(loop, question, run_id, *, first_round_only=False, inherited_tool_calls=None,
+                  base_prompt=None, conversation_history=None):
     """Create a session and perform every setup step in the original order."""
     s = AgentRunSession(loop, question, run_id, first_round_only=first_round_only)
     prompt = configure_research(s, _loop.PROMPT if base_prompt is None else base_prompt)
     prompt = add_tool_guidance(s, prompt)
-    build_messages(s, prompt)
+    build_messages(s, prompt, conversation_history=conversation_history)
     init_collection_accounting(s)
     rehydrate_inherited(s, inherited_tool_calls)
     s.save()
@@ -147,11 +207,27 @@ def add_tool_guidance(s, prompt):
     return prompt
 
 
-def build_messages(s, prompt):
+def build_messages(s, prompt, *, conversation_history=None):
     """Create the system/user messages with static prefix first and runtime clock last for KV caching."""
     loop, state = s.loop, s.state
     messages = s.messages
-    messages[:] = [dict(role='system', content=prompt), dict(role='user', content=s.question)]
+    prior_turns = _normalize_conversation_history(conversation_history)
+    messages[:] = [dict(role='system', content=prompt)]
+    if prior_turns:
+        state['conversation_history_turns'] = len(prior_turns)
+        for idx, turn in enumerate(prior_turns):
+            user_content = f"[历史第 {turn['turn_index']} 轮 · 用户提问]\n{turn['question']}"
+            if idx == 0:
+                user_content = MULTI_TURN_CONTEXT_HEADER + '\n\n' + user_content
+            messages.append(dict(role='user', content=user_content))
+            messages.append(dict(
+                role='assistant',
+                content=(
+                    f"[历史第 {turn['turn_index']} 轮 · 助手回答（旧引用编号已移除，不可直接引用）]\n"
+                    f"{turn['answer']}"
+                ),
+            ))
+    messages.append(dict(role='user', content=s.question))
     messages[0]['content'] += (
         '\nGroup independent read-only tool requests in one decision, including different tools. '
         'Group only requests whose need and all arguments are known before any sibling returns. '

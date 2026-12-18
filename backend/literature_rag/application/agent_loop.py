@@ -196,7 +196,7 @@ class AgentLoop:
         self.parallel_search_executor=parallel_search_executor
         self.first_turn_intent=first_turn_intent and unified_research
 
-    def run(self, question, run_id, *, inherited_tool_calls=None, first_round_only=False):
+    def run(self, question, run_id, *, inherited_tool_calls=None, first_round_only=False, conversation_history=None):
         if first_round_only and not self.first_turn_intent:
             raise ValueError('First-round evaluation requires the single-agent workflow.')
         from .agent_finalize import finalize_draft, run_final_review, validate_and_close
@@ -209,6 +209,7 @@ class AgentLoop:
             first_round_only=first_round_only,
             inherited_tool_calls=inherited_tool_calls,
             base_prompt=PROMPT,
+            conversation_history=conversation_history,
         )
         try:
             if run_collection_loop(session) == RETURN:

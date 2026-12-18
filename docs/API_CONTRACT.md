@@ -5,7 +5,7 @@
 
 ## 现役接口总览
 
-全站现役 OpenAPI 共 **38 个操作**（36 个路径模板），分为 5 组：10 个实验数据只读接口、8 个文献与科研问答接口、9 个文献提取与审核接口、3 个性能预测接口和 8 个私有评测工作台接口。
+全站现役 OpenAPI 共 **40 个操作**（38 个路径模板），分为 5 组：10 个实验数据只读接口、10 个文献与科研问答接口、9 个文献提取与审核接口、3 个性能预测接口和 8 个私有评测工作台接口。
 
 ### 1. 实验数据只读接口（10 个）
 
@@ -36,7 +36,7 @@
 `NUMERIC` 序列化为 JSON 数值，不预先舍入；浏览器浮点数不能承担任意精度计算，精确存储以 PostgreSQL 为准。
 `NULL` 返回 `null`；百分比为 0—100。时间为含时区的 ISO 8601。前端仅在显示层控制小数位。
 
-### 2. 文献与科研问答接口（8 个）
+### 2. 文献与科研问答接口（10 个）
 
 详细请求、响应、会话与超时契约见[文献问答接入说明](LITERATURE_QA.md)及[问答记录说明](QA_HISTORY.md)。
 
@@ -45,10 +45,12 @@
 | GET | `/api/v1/literature/documents` | 返回 `enabled`、已完成导入的文献列表、说明及 `supports_general_questions`；不返回磁盘路径或密钥 |
 | GET | `/api/v1/literature/documents/{document_id}/pdf` | 读取允许目录内的文献原 PDF，支持浏览器 `#page=N` 跳页 |
 | GET | `/api/v1/literature/images/{checksum}` | 读取历史缓存中校验通过的引用原图 PNG |
-| POST | `/api/v1/literature/ask` | 提交科研问题（`question`、`request_id`）；首次接收返回 202 处理中记录，已完成幂等重放返回 200 |
-| GET | `/api/v1/literature/history` | 公开问答历史列表，支持 `page`、`page_size` 与字面子串搜索 `q`，按时间倒序+ID 倒序 |
+| POST | `/api/v1/literature/ask` | 提交科研问题（`question`、`request_id`，可选 `conversation_id` 续接多轮对话）；首次接收返回 202 处理中记录，已完成幂等重放返回 200 |
+| GET | `/api/v1/literature/history` | 公开问答历史列表，支持 `page`、`page_size`、字面子串搜索 `q` 与可选 `grouped=true`（按对话聚合，返回首问标题、`latest_question` 与 `turn_count`），按最新活跃时间倒序+ID 倒序 |
 | GET | `/api/v1/literature/history/export` | 流式导出全部公开问答记录的 JSONL（`application/x-ndjson`） |
-| GET | `/api/v1/literature/history/{record_id}` | 公开读取记录状态、结果、证据、配置及遗留历史评价（不含 `can_feedback`） |
+| GET | `/api/v1/literature/history/{record_id}` | 公开读取记录状态、结果、证据、配置、实时处理进度快照（仅 `processing` 时返回 `progress`）及遗留历史评价（不含 `can_feedback`） |
+| GET | `/api/v1/literature/history/{record_id}/stream` | 订阅单条问答记录的 SSE（`text/event-stream`）实时处理进度流（推送 `progress`、`complete`、`error` 事件与保活心跳） |
+| GET | `/api/v1/literature/conversations/{conversation_id}` | 公开读取同一多轮对话的全部轮次（按 `turn_index` 升序，含进行中轮次的实时进度快照） |
 | GET | `/api/v1/literature/history/{record_id}/citations/{reference}/location` | 查询指定问答记录中引用编号 `[reference]` 对应的文献页码范围与原文高亮区域坐标 |
 
 ### 3. 文献提取与审核接口（9 个）
