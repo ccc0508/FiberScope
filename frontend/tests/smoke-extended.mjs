@@ -167,8 +167,13 @@ async function testLiteratureRoute(context) {
   page.on("pageerror", (err) => pageErrors.push(err.message));
 
   let askCount = 0;
+  let releasePost;
+  const waitingForRelease = new Promise((resolve) => { releasePost = resolve; });
   const baseRecord = {
     id: "rec-1",
+    conversation_id: "rec-1",
+    turn_index: 1,
+    parent_id: null,
     question: "PFI 打浆如何影响纤维素结晶度？",
     status: "answered",
     created_at: "2026-05-01T08:00:00Z",
@@ -228,14 +233,18 @@ async function testLiteratureRoute(context) {
         pagination: { page: 1, page_size: 5, total: 1, total_pages: 1 },
       });
     }
-    if (rel === "literature/history/rec-1") {
-      return fulfillJson(route, baseRecord);
+    if (rel === "literature/conversations/rec-1") {
+      return fulfillJson(route, { conversation_id: baseRecord.id, turns: [baseRecord] });
     }
     if (rel === "literature/ask" && route.request().method() === "POST") {
       askCount += 1;
       if (askCount === 1) {
+        await waitingForRelease;
         return fulfillJson(route, {
           id: "rec-2",
+          conversation_id: baseRecord.id,
+          turn_index: 2,
+          parent_id: baseRecord.id,
           question: "针叶木与阔叶木纤维长度有何差异？",
           status: "answered",
           created_at: "2026-05-01T09:00:00Z",
@@ -283,18 +292,28 @@ async function testLiteratureRoute(context) {
   try {
     await page.goto(urlFor("/literature"), { waitUntil: "networkidle" });
     await page.locator(".lit-history .history-row").first().waitFor();
-    await page.locator(".lit-answer").waitFor();
+    await page.locator(".chat-asst-content").waitFor();
     assert.match(await page.locator(".connection").textContent(), /文献库已连接/);
 
-    // 1. Successful mocked question
+    // 1. A history click cannot cancel a pending POST and strand the composer.
     await page.locator("#literature-question").fill("针叶木与阔叶木纤维长度有何差异？");
-    await page.getByRole("button", { name: "开始提问" }).click();
-    await page.locator(".lit-answer .lit-body").filter({ hasText: "针叶木纤维平均长度明显高于阔叶木" }).waitFor();
+    const posted = page.waitForRequest((req) => apiPathAfterPrefix(req.url()) === "literature/ask" && req.method() === "POST");
+    await page.getByRole("button", { name: "发送追问" }).click();
+    assert.equal((await posted).postDataJSON().conversation_id, baseRecord.id);
+    const historyRow = page.locator(".lit-history .history-row").first();
+    assert.equal(await historyRow.isDisabled(), true);
+    await historyRow.dispatchEvent("click");
+    releasePost();
+    await page.locator(".chat-asst-content .lit-body").filter({ hasText: "针叶木纤维平均长度明显高于阔叶木" }).waitFor();
+    assert.equal(await page.locator(".chat-asst-content").count(), 2);
+    assert.equal(await historyRow.isEnabled(), true);
+    assert.equal(await page.locator("#literature-question").isEnabled(), true);
+    await page.getByRole("button", { name: "新建对话" }).click();
 
     // 2. 503 save failure renders inline alert with request_id
     await page.locator("#literature-question").fill("触发保存失败的测试问题");
-    await page.getByRole("button", { name: "开始提问" }).click();
-    const askAlert = page.locator(".lit-error[role=alert]");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    const askAlert = page.locator(".lit-chat-error[role=alert]");
     await askAlert.waitFor();
     const askAlertText = await askAlert.textContent();
     assert.match(askAlertText, /回答保存失败/);
@@ -312,6 +331,7 @@ async function testLiteratureRoute(context) {
 
     assert.deepEqual(pageErrors, [], `Uncaught page errors on /literature: ${pageErrors.join("; ")}`);
   } finally {
+    releasePost();
     await page.close();
   }
 }

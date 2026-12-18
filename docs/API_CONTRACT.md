@@ -45,11 +45,11 @@
 | GET | `/api/v1/literature/documents` | 返回 `enabled`、已完成导入的文献列表、说明及 `supports_general_questions`；不返回磁盘路径或密钥 |
 | GET | `/api/v1/literature/documents/{document_id}/pdf` | 读取允许目录内的文献原 PDF，支持浏览器 `#page=N` 跳页 |
 | GET | `/api/v1/literature/images/{checksum}` | 读取历史缓存中校验通过的引用原图 PNG |
-| POST | `/api/v1/literature/ask` | 提交科研问题（`question`、`request_id`，可选 `conversation_id` 续接多轮对话）；首次接收返回 202 处理中记录，已完成幂等重放返回 200 |
+| POST | `/api/v1/literature/ask` | 提交科研问题（`question`、`request_id`，可选 `conversation_id` 续接多轮对话）。首次接收返回 202，已完成的相同请求重放返回 200。同一提交编号更改问题、切换对话或在新建与追问之间切换返回 409 |
 | GET | `/api/v1/literature/history` | 公开问答历史列表，支持 `page`、`page_size`、字面子串搜索 `q` 与可选 `grouped=true`（按对话聚合，返回首问标题、`latest_question` 与 `turn_count`），按最新活跃时间倒序+ID 倒序 |
 | GET | `/api/v1/literature/history/export` | 流式导出全部公开问答记录的 JSONL（`application/x-ndjson`） |
 | GET | `/api/v1/literature/history/{record_id}` | 公开读取记录状态、结果、证据、配置、实时处理进度快照（仅 `processing` 时返回 `progress`）及遗留历史评价（不含 `can_feedback`） |
-| GET | `/api/v1/literature/history/{record_id}/stream` | 订阅单条问答记录的 SSE（`text/event-stream`）实时处理进度流（推送 `progress`、`complete`、`error` 事件与保活心跳） |
+| GET | `/api/v1/literature/history/{record_id}/stream` | 订阅单条问答记录的 SSE（`text/event-stream`）实时处理进度流（推送 `progress`、`complete`、`error` 事件与保活心跳）。进度摘要仅展示预定义操作及受限元数据。`evidence_count` 按已交付给模型的可引用编号去重，未交付结果不计入 |
 | GET | `/api/v1/literature/conversations/{conversation_id}` | 公开读取同一多轮对话的全部轮次（按 `turn_index` 升序，含进行中轮次的实时进度快照） |
 | GET | `/api/v1/literature/history/{record_id}/citations/{reference}/location` | 查询指定问答记录中引用编号 `[reference]` 对应的文献页码范围与原文高亮区域坐标 |
 

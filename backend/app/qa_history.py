@@ -106,14 +106,19 @@ class HistoryStore:
             conn.execute('INSERT INTO sessions VALUES (?,?)', (digest, now()))
         return digest, token
 
+    @staticmethod
+    def same_submission(existing, question: str, conversation_id: str | None) -> bool:
+        # Root records get their own generated conversation ID after submission.
+        requested_thread = existing['conversation_id'] if existing['parent_id'] else None
+        return existing['question'] == question and requested_thread == conversation_id
+
     def create(self, owner: str, request_key: str, question: str, configuration: dict, *,
                run_id: str | None = None, conversation_id: str | None = None):
         with self.connection() as conn:
             existing = conn.execute('SELECT * FROM questions WHERE owner_id=? AND request_key=?',
                                     (owner, request_key)).fetchone()
             if existing is not None:
-                existing_conv = existing['conversation_id'] or existing['id']
-                if existing['question'] != question or (conversation_id and existing_conv != conversation_id):
+                if not self.same_submission(existing, question, conversation_id):
                     raise ValueError('request_key_conflict')
                 return self.decode(existing)
 
@@ -336,7 +341,8 @@ class HistoryStore:
                 ),
                 ranked AS (
                     SELECT
-                        q.*,
+                        q.id, q.question, q.status, q.created_at, q.completed_at,
+                        q.latency_ms, q.reason_code, q.turn_index, q.parent_id,
                         COALESCE(q.conversation_id, q.id) AS conv_id,
                         ROW_NUMBER() OVER (
                             PARTITION BY COALESCE(q.conversation_id, q.id)

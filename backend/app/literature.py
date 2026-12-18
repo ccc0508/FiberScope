@@ -257,8 +257,8 @@ class QuestionRunner:
         with self.lock:
             existing = self.store.by_key(owner, key)
             if existing:
-                if existing['question'] != body.question or (conv_id and existing.get('conversation_id') != conv_id):
-                    raise HTTPException(409, '同一提交编号不能用于不同问题。')
+                if not self.store.same_submission(existing, body.question, conv_id):
+                    raise HTTPException(409, '同一提交编号不能更换问题或对话。新建对话请使用新的提交编号。')
                 if existing['id'] in self.save_errors:
                     raise HTTPException(503, '回答保存失败，请重新提交问题。')
                 return existing
@@ -437,11 +437,12 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         owner = runner.session(request, setup_response)
         initial = detail(owner, record_id)
         run_id = runner.database(runner.store.get_run_id, record_id)
-        headers = dict(setup_response.headers)
-        headers.update({
+        # The temporary response has Content-Length: 0. Let the ASGI server
+        # frame the stream and copy only the session cookie below.
+        headers = {
             'Cache-Control': 'no-cache, no-store',
             'X-Accel-Buffering': 'no',
-        })
+        }
 
         def _sse(event_name: str, payload: dict) -> str:
             return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -485,7 +486,10 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
                     last_emit = now_ts
                     yield ': keepalive\n\n'
 
-        return StreamingResponse(event_stream(), media_type='text/event-stream', headers=headers)
+        stream = StreamingResponse(event_stream(), media_type='text/event-stream', headers=headers)
+        for cookie in setup_response.headers.getlist('set-cookie'):
+            stream.headers.append('set-cookie', cookie)
+        return stream
 
     @routes.get('/history/{record_id}/citations/{reference}/location')
     def citation_location(record_id: str, reference: int, request: Request, response: Response):

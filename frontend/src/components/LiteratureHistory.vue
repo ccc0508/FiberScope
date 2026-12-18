@@ -5,7 +5,7 @@ import { literatureRequest, secondsLabel, stateNames, timeLabel, type HistoryIte
 import { describeHttpError, downloadBlob, isAbortError } from "../http";
 import { apiPath } from "../urls";
 
-const props = defineProps<{ selectedConversation?: string | null }>();
+const props = defineProps<{ selectedConversation?: string | null; submitting?: boolean }>();
 const emit = defineEmits<{ select: [conversationId: string]; ready: [latest?: HistoryItem] }>();
 const items = ref<HistoryItem[]>([]), search = ref(""), page = ref(1), total = ref(0), pages = ref(0);
 const loading = ref(false), error = ref(""), exporting = ref(false), exportError = ref(""), exportNotice = ref("");
@@ -105,6 +105,7 @@ refresh(true);
             },
           ]"
           :aria-current="props.selectedConversation && (item.conversation_id || item.id) === props.selectedConversation ? 'true' : undefined"
+          :disabled="props.submitting"
           @click="emit('select', item.conversation_id || item.id)"
         >
           <span class="lh-q">{{ item.question }}</span>

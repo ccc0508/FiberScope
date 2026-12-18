@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 import agent_runner as cli
 from app import agent_answer, literature
 from app.qa_history import HistoryStore, sanitize_prior_answer
+from app.qa_progress import project_progress
 from literature_rag.adapters.providers.agent_chat import ChatAgentAdapter, Decision, ToolCall
 from literature_rag.application.agent_loop import AgentBudget, AgentLoop
 from literature_rag.application.agent_setup import RUNTIME_CLOCK_MARKER, start_session
@@ -99,6 +100,21 @@ def test_history_store_migrates_legacy_db_with_conversation_columns(tmp_path):
     assert all(row["turn_count"] == 2 for row in listing["data"])
 
 
+def test_store_rejects_changing_submission_between_root_and_followup(tmp_path):
+    store = HistoryStore(tmp_path / "qa_history.sqlite3")
+    store.initialize()
+    owner, _ = store.session(None)
+    root = store.create(owner, "root", "相同问题", {})
+    followup = store.create(owner, "followup", "相同问题", {}, conversation_id=root["id"])
+    assert store.create(owner, "root", "相同问题", {})["id"] == root["id"]
+    assert store.create(owner, "followup", "相同问题", {}, conversation_id=root["id"])["id"] == followup["id"]
+    with pytest.raises(ValueError, match="request_key_conflict"):
+        store.create(owner, "root", "相同问题", {}, conversation_id=root["id"])
+    with pytest.raises(ValueError, match="request_key_conflict"):
+        store.create(owner, "followup", "相同问题", {})
+    assert store.list_conversations(owner, 1, 6, "")["data"][0]["turn_count"] == 2
+
+
 def test_recent_completed_turns_skips_failed_caps_count_and_char_budget(tmp_path):
     store = HistoryStore(tmp_path / "qa_history.sqlite3")
     store.initialize()
@@ -174,13 +190,16 @@ def test_multi_turn_api_chaining_context_passing_and_conversation_endpoint(tmp_p
     assert client.get("/api/v1/literature/conversations/missing").status_code == 404
 
     # Turn 1
-    r1 = client.post("/api/v1/literature/ask", json={"question": "查询高打浆样本抗张指数"})
+    root_request = {"question": "查询高打浆样本抗张指数", "request_id": str(uuid4())}
+    r1 = client.post("/api/v1/literature/ask", json=root_request)
     assert r1.status_code == 202
     t1 = _wait_done(client, r1.json()["id"])
     conv_id = t1["conversation_id"]
     assert conv_id == t1["id"]
     assert t1["turn_index"] == 1
     assert seen_histories[0] == ("查询高打浆样本抗张指数", None)
+    assert client.post("/api/v1/literature/ask", json=root_request).json()["id"] == conv_id
+    assert client.post("/api/v1/literature/ask", json=dict(root_request, conversation_id=conv_id)).status_code == 409
 
     # Turn 2 (fails)
     r2 = client.post("/api/v1/literature/ask", json={"question": "触发失败的追问", "conversation_id": conv_id})
@@ -216,6 +235,8 @@ def test_multi_turn_api_chaining_context_passing_and_conversation_endpoint(tmp_p
         json={"question": "≥12000 转，查抗张指数", "conversation_id": "other-conv", "request_id": req3},
     )
     assert conflict.status_code == 409
+    assert client.post("/api/v1/literature/ask", json={"question": t3["question"], "request_id": req3}).status_code == 409
+    assert len(seen_histories) == 3
 
     # GET /conversations/{conversation_id} returns all 3 turns ordered by turn_index
     thread = client.get(f"/api/v1/literature/conversations/{conv_id}").json()
@@ -493,8 +514,14 @@ def test_multi_turn_preserves_turn1_kv_prefix_and_handles_followup_routing():
             }
         raise AssertionError(f"unexpected tool {tool}")
 
+    running_counts = []
+
+    def capture_progress(state):
+        if state["status"] == "running":
+            running_counts.append(project_progress(state)["evidence_count"])
+
     clarify_loop = AgentLoop(
-        clarify_adapter, fake_executor, lambda *a: None, budget,
+        clarify_adapter, fake_executor, capture_progress, budget,
         paper_directory=paper_dir, unified_research=True, first_turn_intent=True, evidence_supplement_enabled=False,
     )
     clarify_state = clarify_loop.run(
@@ -512,3 +539,4 @@ def test_multi_turn_preserves_turn1_kv_prefix_and_handles_followup_routing():
     assert "72.5" in clarify_state["answer"]
     assert "[1]" in clarify_state["answer"]
     assert clarify_state["citation_validation"]["status"] == "passed"
+    assert running_counts[0] == 0 and running_counts[-1] == 1

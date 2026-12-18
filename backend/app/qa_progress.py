@@ -6,8 +6,18 @@ import json
 from pathlib import Path
 import re
 
+from .catalog import INDICATORS, VIEWS
+
 ROOT = Path(__file__).resolve().parents[2]
-_VIEW_NAME_RE = re.compile(r"\b(?:fiber\.)?(v_[a-z0-9_]+)\b", re.I)
+_VIEW_NAMES = {v.view for v in VIEWS.values()}
+_FIELD_NAMES = ({i["key"] for i in INDICATORS} | {name for v in VIEWS.values() for name in (*v.order, *v.filters)}
+                | {"beating_degree", "beating_degree_sr", "revolutions", "sample_id"})
+_NUMBER = re.compile(r"(?:Fig(?:ure)?\.? *|图 *)?[Ss]?[0-9]{1,4}(?:[.][0-9]{1,3})?(?:[a-zA-Z]|\([a-zA-Z]\))?", re.I)
+_TASK_STATUS = {
+    "ready": "可执行", "waiting": "等待前置结果", "ask": "需要补充条件",
+    "answer_with_workflow": "随结果一并回答", "outputs_ready": "前置结果已就绪",
+    "evidence_collected": "已收集证据", "unresolved": "尚未解决",
+}
 
 _TASK_KIND_LABELS = {
     "sql": "实验数据",
@@ -39,29 +49,42 @@ def _elapsed_from_iso(created_at: str | None) -> int | None:
         return None
 
 
+def _items(value):
+    return value if isinstance(value, list) else []
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
 def _paper_labels(state: dict) -> dict[str, str]:
-    labels: dict[str, str] = {}
-    for entry in state.get("paper_directory") or []:
-        if not isinstance(entry, dict):
-            continue
+    labels = {}
+    for index, entry in enumerate(_items(state.get("paper_directory")), 1):
+        entry = _mapping(entry)
         doc_id = entry.get("document_id")
         if not isinstance(doc_id, str) or not doc_id:
             continue
-        label = entry.get("label") or entry.get("title") or entry.get("filename")
-        if isinstance(label, str) and label.strip():
-            labels[doc_id] = _clip(label, 64)
+        # Use author/year labels from the catalog only. Never copy filenames or paths.
+        label = entry.get("label")
+        if isinstance(label, str) and re.fullmatch(r"[\w .、，,&·-]{1,64}[（(](?:19|20)\d{2}[a-z]?[）)]", label):
+            labels[doc_id] = label
+        else:
+            labels[doc_id] = f"文献 {index}"
     return labels
 
 
-def _extract_views_from_sql(sql_text: object) -> list[str]:
-    if not isinstance(sql_text, str):
-        return []
-    found: list[str] = []
-    for match in _VIEW_NAME_RE.finditer(sql_text):
-        view = match.group(1).lower()
-        if view not in found:
-            found.append(view)
-    return found[:4]
+def _views(value):
+    names = []
+    for v in _items(value):
+        name = v.get("name") if isinstance(v, dict) else v
+        if isinstance(name, str) and (view := name.removeprefix("fiber.")) in _VIEW_NAMES and view not in names:
+            names.append(view)
+    return names
+
+
+def _number(value):
+    text = str(value) if isinstance(value, (str, int)) else ""
+    return text if _NUMBER.fullmatch(text) else ""
 
 
 def _step_status(raw_status: object) -> str:
@@ -73,7 +96,7 @@ def _step_status(raw_status: object) -> str:
 
 
 def _project_tool_step(index: int, call: dict, papers: dict[str, str]) -> dict | None:
-    request = call.get("request") or {}
+    request = _mapping(call.get("request"))
     tool = request.get("tool")
     if not isinstance(tool, str) or not tool:
         return None
@@ -87,13 +110,7 @@ def _project_tool_step(index: int, call: dict, papers: dict[str, str]) -> dict |
     paper_name = papers.get(doc_id, "") if isinstance(doc_id, str) else ""
 
     if tool == "describe_experiment_data":
-        raw_views = request.get("views") or []
-        views = [str(v).replace("fiber.", "") for v in raw_views if isinstance(v, str) and v.strip()]
-        if not views and isinstance(result_data.get("views"), list):
-            for v in result_data["views"]:
-                name = v.get("name") if isinstance(v, dict) else v if isinstance(v, str) else ""
-                if isinstance(name, str) and name.strip():
-                    views.append(name.replace("fiber.", ""))
+        views = _views(result_data.get("views")) or _views(request.get("views"))
         label = "查看实验数据视图结构"
         if views:
             shown = ", ".join(views[:4]) + (" 等" if len(views) > 4 else "")
@@ -103,11 +120,7 @@ def _project_tool_step(index: int, call: dict, papers: dict[str, str]) -> dict |
         return dict(id=f"tool-{index}", kind="sql", status=status, label=label, detail=_clip(detail))
 
     if tool == "query_experiment_data":
-        raw_views = result_data.get("views")
-        if isinstance(raw_views, list) and raw_views:
-            views = [str(v).replace("fiber.", "") for v in raw_views if isinstance(v, str) and v.strip()][:4]
-        else:
-            views = _extract_views_from_sql(request.get("sql"))
+        views = _views(result_data.get("views"))[:4]
         rows = result_data.get("rows")
         row_count = result_data.get("row_count")
         if not isinstance(row_count, int):
@@ -122,47 +135,45 @@ def _project_tool_step(index: int, call: dict, papers: dict[str, str]) -> dict |
         parts = []
         if views:
             parts.append("视图：" + ", ".join(views))
-        if status == "completed" and isinstance(cols, list) and cols:
-            parts.append("字段：" + ", ".join(str(c) for c in cols[:6]) + (" 等" if len(cols) > 6 else ""))
-        elif request.get("reason"):
-            parts.append(_clip(request.get("reason"), 80))
+        fields = [c for c in _items(cols) if isinstance(c, str) and c in _FIELD_NAMES]
+        if status == "completed" and fields:
+            parts.append("字段：" + ", ".join(fields[:6]) + (" 等" if len(fields) > 6 else ""))
         detail = " · ".join(parts) if parts else "执行只读实验数据查询"
         return dict(id=f"tool-{index}", kind="sql", status=status, label=label, detail=_clip(detail))
 
     if tool == "search_literature":
         hits = result_data.get("evidence")
-        target = f"：{paper_name}" if paper_name else "（全库检索）"
+        target = f"：{paper_name}" if paper_name else ("（指定文献）" if doc_id else "（全库检索）")
         if status == "completed" and isinstance(hits, list):
             label = f"检索文献{target} · 命中 {len(hits)} 段"
         elif status == "blocked":
             label = f"文献检索已跳过{target}"
         else:
             label = f"检索文献{target}"
-        query = _clip(request.get("query"), 96)
-        detail = f"检索词：{query}" if query else "检索相关论文段落"
+        detail = "检索指定论文的相关段落" if doc_id else "检索文献库中的相关段落"
         return dict(id=f"tool-{index}", kind="literature", status=status, label=label, detail=_clip(detail))
 
     if tool in ("read_table", "find_table"):
-        table_no = request.get("table_number") or request.get("table_id")
+        table_no = _number(request.get("table_number") or request.get("table_id"))
         table_tag = f"Table {table_no}" if table_no else "目标表格"
         suffix = f" · {paper_name}" if paper_name else ""
         verb = "定位论文表格" if tool == "find_table" else "读取论文表格"
         label = f"{verb}：{table_tag}{suffix}" if table_no or tool == "read_table" else f"{verb}{suffix}"
-        detail = _clip(request.get("reason") or request.get("query") or f"{paper_name} {table_tag}".strip(), 110)
+        detail = f"核对{table_tag}的表头与数据行"
         return dict(id=f"tool-{index}", kind="literature", status=status, label=label, detail=detail)
 
     if tool in ("read_section", "list_sections"):
         suffix = f" · {paper_name}" if paper_name else ""
         label = ("查看论文章节目录" if tool == "list_sections" else "阅读论文原文段落") + suffix
-        detail = _clip(request.get("reason") or paper_name or "定位相关论文章节", 110)
+        detail = "定位相关论文章节"
         return dict(id=f"tool-{index}", kind="literature", status=status, label=label, detail=detail)
 
     if tool in ("find_figure", "view_image"):
         suffix = f" · {paper_name}" if paper_name else ""
-        fig = request.get("figure_number") or request.get("label")
+        fig = _number(request.get("figure_number") or request.get("label"))
         fig_tag = f" {fig}" if fig else ""
         label = ("定位论文图表" if tool == "find_figure" else "查看论文原图") + fig_tag + suffix
-        detail = _clip(request.get("reason") or f"核对{paper_name}图表细节", 110)
+        detail = "核对原图与图注"
         return dict(id=f"tool-{index}", kind="literature", status=status, label=label, detail=detail)
 
     if tool == "list_papers":
@@ -171,53 +182,44 @@ def _project_tool_step(index: int, call: dict, papers: dict[str, str]) -> dict |
         return dict(id=f"tool-{index}", kind="literature", status=status, label=label, detail=detail)
 
     if tool == "publish_task_output":
-        out_key = _clip(request.get("output"), 40)
         label = "校核前置任务交付证据" if status == "blocked" else "传递前置证据给下游任务"
-        detail = f"交付字段：{out_key}" if out_key else "交付前置查询结果"
+        detail = "核对前置查询结果与交付条件"
         return dict(id=f"tool-{index}", kind="workflow", status=status, label=label, detail=detail)
 
     if tool in ("calculate", "calculate_change", "convert_units"):
         label = "执行数值计算与单位换算"
-        detail = _clip(request.get("expression") or request.get("reason") or "核对数值与单位换算", 100)
+        detail = "核对数值与单位换算"
         return dict(id=f"tool-{index}", kind="calc", status=status, label=label, detail=detail)
 
     return None
 
 
 def _evidence_count(state: dict) -> int:
-    validation = state.get("citation_validation")
-    if isinstance(validation, dict) and isinstance(validation.get("available_records"), list):
-        return len(validation["available_records"])
-    refs: set[str] = set()
-    fallback_count = 0
-    for call in state.get("tool_calls") or []:
-        if not isinstance(call, dict) or call.get("status") != "completed":
+    validation = _mapping(state.get("citation_validation"))
+    records = validation.get("available_records")
+    if validation.get("status") != "pending" and isinstance(records, list):
+        return len(_citable_refs(records))
+
+    # A tool can finish before its result is delivered (or be withheld for budget).
+    refs = set()
+    for call in _items(state.get("tool_calls")):
+        call = _mapping(call)
+        if call.get("status") != "completed" or _mapping(call.get("model_delivery")).get("status") != "delivered":
             continue
-        tool = (call.get("request") or {}).get("tool")
+        tool = _mapping(call.get("request")).get("tool")
         if tool == "publish_task_output":
             continue
-        res = (call.get("result") or {}).get("result")
-        if not isinstance(res, dict):
-            continue
-        records = res.get("citation_records")
-        if isinstance(records, list):
-            for rec in records:
-                if isinstance(rec, dict) and rec.get("citable", True) and isinstance(rec.get("ref"), str):
-                    refs.add(rec["ref"])
-            continue
-        if isinstance(res.get("evidence"), list):
-            for ev in res["evidence"]:
-                if isinstance(ev, dict) and isinstance(ev.get("ref"), str):
-                    refs.add(ev["ref"])
-                else:
-                    fallback_count += 1
-        elif isinstance(res.get("sources"), list):
-            fallback_count += len(res["sources"])
-        elif isinstance(res.get("ref"), str):
-            refs.add(res["ref"])
-        elif isinstance(res.get("table"), dict) and isinstance(res["table"].get("ref"), str):
-            refs.add(res["table"]["ref"])
-    return len(refs) + fallback_count
+        data = _mapping(_mapping(call.get("result")).get("result"))
+        entries = data.get("citation_records")
+        if not isinstance(entries, list):
+            entries = [data, data.get("table"), *_items(data.get("evidence")), *_items(data.get("sources"))]
+        refs.update(_citable_refs(entries))
+    return len(refs)
+
+
+def _citable_refs(entries):
+    return {rec["ref"] for rec in entries if isinstance(rec, dict) and rec.get("citable", True) is True
+            and isinstance(rec.get("ref"), str) and re.fullmatch(r"\[[1-9][0-9]*\]", rec["ref"])}
 
 
 def project_progress(state: dict | None, *, status: str = "processing", elapsed_ms: int | None = None) -> dict:
@@ -241,19 +243,24 @@ def project_progress(state: dict | None, *, status: str = "processing", elapsed_
         }
 
     papers = _paper_labels(state)
-    intent = state.get("question_intent") or {}
-    raw_tasks = intent.get("tasks") if isinstance(intent.get("tasks"), list) else []
+    intent = _mapping(state.get("question_intent"))
     tasks = []
-    for item in raw_tasks[:8]:
-        if not isinstance(item, dict):
+    # Model-authored text can repeat SQL, file paths or private user input.
+    # Public progress uses only known kinds, statuses and generated identifiers.
+    for index, item in enumerate(_items(intent.get("tasks"))[:8], 1):
+        item = _mapping(item)
+        kind = item.get("kind")
+        if not isinstance(kind, str) or kind not in _TASK_KIND_LABELS:
             continue
-        kind = str(item.get("kind") or "direct")
+        task_status = item.get("status")
+        if not isinstance(task_status, str) or task_status not in _TASK_STATUS:
+            task_status = "ready"
         tasks.append({
-            "id": str(item.get("id") or ""),
+            "id": f"task-{index}",
             "kind": kind,
-            "kind_label": _TASK_KIND_LABELS.get(kind, kind),
-            "summary": _clip(item.get("goal") or item.get("source_quote") or "", 96),
-            "status": str(item.get("status") or "ready"),
+            "kind_label": _TASK_KIND_LABELS[kind],
+            "summary": _TASK_STATUS[task_status],
+            "status": task_status,
         })
 
     steps: list[dict] = []
@@ -284,17 +291,17 @@ def project_progress(state: dict | None, *, status: str = "processing", elapsed_
             "detail": "正在识别所需实验数据视图与文献范围",
         })
 
-    for idx, call in enumerate(state.get("tool_calls") or [], 1):
+    for idx, call in enumerate(_items(state.get("tool_calls")), 1):
         if not isinstance(call, dict):
             continue
         step = _project_tool_step(idx, call, papers)
         if step is not None:
             steps.append(step)
 
-    model_calls = state.get("model_calls") or []
+    model_calls = _items(state.get("model_calls"))
     stages = [str(mc.get("stage") or "") for mc in model_calls if isinstance(mc, dict)]
     finalizing = any(stage in ("finalize", "citation_repair", "research_format_repair", "review") for stage in stages)
-    citation_status = (state.get("citation_validation") or {}).get("status")
+    citation_status = _mapping(state.get("citation_validation")).get("status")
     has_draft = bool(state.get("draft") or state.get("answer"))
 
     if finalizing or has_draft or citation_status in ("passed", "repaired"):

@@ -246,6 +246,7 @@ async function attachProgressStream(id: string, version: number) {
 }
 
 async function openConversation(convId: string) {
+  if (submitting.value) return;
   polling.clearPoll();
   stopStream();
   answerController?.abort();
@@ -582,6 +583,7 @@ load();
       ref="historyPanel"
       class="lit-history"
       :selected-conversation="conversationId"
+      :submitting="submitting"
       @ready="historyLoaded"
       @select="openConversation"
     />

@@ -1,9 +1,12 @@
 import json
+import socket
 import sqlite3
-from threading import Event
-from time import sleep
+from threading import Event, Thread
+from time import monotonic, sleep
 
+import httpx
 import pytest
+import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -137,7 +140,7 @@ def test_project_progress_covers_tools_and_sanitizes_internal_details():
                 "request": {"tool": "describe_experiment_data"},
                 "result": {
                     "status": "completed",
-                    "result": {"views": [{"name": "fiber.v_beating_analysis"}, {"name": "fiber.v_sheet_properties"}]},
+                    "result": {"views": [{"name": "fiber.v_beating_analysis"}, {"name": "fiber.v_blend_analysis"}]},
                 },
             },
             {
@@ -166,6 +169,10 @@ def test_project_progress_covers_tools_and_sanitizes_internal_details():
         "model_calls": [{"stage": "decide"}],
     }
 
+    state["citation_validation"] = {"status": "pending", "available_records": []}
+    for call in state["tool_calls"]:
+        if call["status"] == "completed":
+            call["model_delivery"] = {"status": "delivered"}
     snap = project_progress(state, status="processing", elapsed_ms=3500)
     serialized = json.dumps(snap, ensure_ascii=False)
     assert snap["phase"] == "investigating"
@@ -177,7 +184,7 @@ def test_project_progress_covers_tools_and_sanitizes_internal_details():
     assert snap["steps"][3]["label"] == "读取论文表格：Table 1 · Li、Zhao与He（2020）"
     assert snap["steps"][4]["status"] == "blocked"
     assert snap["steps"][4]["label"] == "校核前置任务交付证据"
-    assert snap["steps"][6]["detail"] == "视图：v_beating_analysis, v_sheet_properties"
+    assert snap["steps"][6]["detail"] == "视图：v_beating_analysis, v_blend_analysis"
     assert snap["steps"][7]["label"] == "查询实验数据（返回 1 行）"
     assert "v_beating_analysis" in snap["steps"][7]["detail"]
     assert "beating_degree" in snap["steps"][7]["detail"]
@@ -186,6 +193,40 @@ def test_project_progress_covers_tools_and_sanitizes_internal_details():
     assert "secret_token" not in serialized
     assert "Traceback" not in serialized
     assert "D:/secret" not in serialized
+
+
+def test_pending_progress_counts_distinct_delivered_citable_refs_only():
+    def call(ref, delivery, citable=True):
+        return dict(status="completed", request={"tool": "read_table"}, model_delivery={"status": delivery},
+                    result={"result": {"citation_records": [{"ref": ref, "citable": citable}]}})
+
+    state = dict(citation_validation=dict(status="pending", available_records=[]), tool_calls=[
+        call("[1]", "delivered"), call("[1]", "delivered"), call("[2]", "withheld"),
+        call("[3]", "delivered", False), call("[4]", None),
+    ])
+    assert project_progress(state)["evidence_count"] == 1
+    state["citation_validation"] = dict(status="passed", available_records=[])
+    assert project_progress(state)["evidence_count"] == 0
+
+
+def test_rejected_arguments_and_free_text_are_safe_to_project():
+    private = "SELECT 'SECRET_TEST' FROM /tmp/private.pdf"
+    calls = [
+        dict(tool="describe_experiment_data", views=1), dict(tool="describe_experiment_data", views=[private]),
+        dict(tool="query_experiment_data", reason=private, sql=private),
+        dict(tool="read_table", table_number=private, reason=private), dict(tool="search_literature", query=private),
+        dict(tool="view_image", label=private), dict(tool="publish_task_output", output=private),
+        dict(tool="calculate_change", expression=private), dict(tool="read_section", reason=private),
+    ]
+    state = dict(question_intent=dict(tasks=[dict(kind="sql", id=private, goal=private, status=private)]),
+                 paper_directory=[dict(document_id="doc", filename=private)],
+                 tool_calls=[dict(status="blocked", request=dict(c, document_id="doc"),
+                                  result={"result": {"columns": [private], "views": [private]}}) for c in calls])
+    snapshot = project_progress(state)
+    assert len(snapshot["steps"]) == len(calls) + 1
+    assert all(step["status"] == "blocked" for step in snapshot["steps"][1:])
+    assert "SECRET_TEST" not in json.dumps(snapshot)
+    assert "/tmp/" not in json.dumps(snapshot)
 
 
 def test_read_live_progress_handles_corrupt_json_and_path_traversal(tmp_path):
@@ -282,6 +323,7 @@ def test_detail_and_sse_stream_emit_live_progress_then_complete(tmp_path, monkey
                         {
                             "status": "completed",
                             "request": {"tool": "query_experiment_data", "sql": "SELECT * FROM fiber.v_beating_analysis"},
+                            "model_delivery": {"status": "delivered"},
                             "result": {
                                 "status": "completed",
                                 "result": {
@@ -339,6 +381,7 @@ def test_detail_and_sse_stream_emit_live_progress_then_complete(tmp_path, monkey
     stream_started.set()
     stream_resp = client.get(f"/api/v1/literature/history/{record_id}/stream")
     assert stream_resp.status_code == 200
+    assert "content-length" not in stream_resp.headers
     assert stream_resp.headers["content-type"].startswith("text/event-stream")
     received = _parse_sse(stream_resp.text)
 
@@ -361,3 +404,50 @@ def test_detail_and_sse_stream_emit_live_progress_then_complete(tmp_path, monkey
     assert len(instant_events) == 1
     assert instant_events[0][0] == "complete"
     assert instant_events[0][1]["id"] == record_id
+
+
+def test_sse_over_real_http_delivers_first_frame_before_worker_finishes(tmp_path, monkeypatch):
+    # TestClient buffers events and doesn't enforce the HTTP Content-Length header.
+    release = Event()
+
+    def answer(config, question):
+        assert release.wait(10)
+        return dict(status="answered", answer="测试完成", citations=[])
+
+    monkeypatch.setattr(literature, "run_answer", answer)
+    app = FastAPI()
+    app.include_router(literature.router(literature.LiteratureSettings(
+        _env_file=None, enabled=True, data_dir=tmp_path, engine="agent", agent_architecture="single",
+    )))
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", http="h11"))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/api/v1/literature/"
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = monotonic() + 5
+            while not server.started and thread.is_alive() and monotonic() < deadline:
+                sleep(.01)
+            assert server.started
+            with httpx.Client(base_url=url, timeout=5, trust_env=False) as client:
+                accepted = client.post("ask", json={"question": "实时进度测试"})
+                assert accepted.status_code == 202
+                path = f"history/{accepted.json()['id']}/stream"
+                client.cookies.clear()
+                with client.stream("GET", path) as stream:
+                    assert stream.status_code == 200 and "content-length" not in stream.headers
+                    assert "fiber_qa_session" in stream.cookies
+                    lines = stream.iter_lines()
+                    assert next(lines) == "event: progress"
+                    assert json.loads(next(lines).removeprefix("data: "))["phase"] == "planning"
+                    release.set()
+                    assert "event: complete" in list(lines)
+                events = _parse_sse(client.get(path).text)
+                assert len(events) == 1 and events[0][0] == "complete"
+                assert events[0][1]["result"]["answer"] == "测试完成"
+        finally:
+            release.set()
+            server.should_exit = True
+            thread.join(timeout=5)
+            assert not thread.is_alive()
