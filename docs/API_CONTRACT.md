@@ -46,11 +46,13 @@
 | GET | `/api/v1/literature/documents/{document_id}/pdf` | 读取允许目录内的文献原 PDF，支持浏览器 `#page=N` 跳页 |
 | GET | `/api/v1/literature/images/{checksum}` | 读取历史缓存中校验通过的引用原图 PNG |
 | POST | `/api/v1/literature/ask` | 提交科研问题（`question`、`request_id`，可选 `conversation_id` 续接多轮对话）。首次接收返回 202，已完成的相同请求重放返回 200。同一提交编号更改问题、切换对话或在新建与追问之间切换返回 409 |
-| GET | `/api/v1/literature/history` | 公开问答历史列表，支持 `page`、`page_size`、字面子串搜索 `q` 与可选 `grouped=true`（按对话聚合，返回首问标题、`latest_question` 与 `turn_count`），按最新活跃时间倒序+ID 倒序 |
+| GET | `/api/v1/literature/history` | 公开问答历史列表，支持 `page`、`page_size`、字面子串搜索 `q`。按对话聚合时传 `grouped=true`，支持搜索首问、追问及自定义标题，返回 `title`、`pinned_at`、`latest_question`、`turn_count`，置顶优先，其余按最近活动倒序。无搜索条件的历史首页通过顶层 `resume_conversation_id` 指定正在生成或最近提问的对话，不受置顶和分页影响。其余页面或无记录时该字段为 `null`。叠加 `deleted=true` 只返回回收站摘要 |
+| POST | `/api/v1/literature/history/{record_id}/cancel` | 停止指定轮次，已完成时返回原结果。200 返回终态记录，主动停止为 `cancelled`。清理尚未结束时返回 202，可继续订阅或轮询 |
+| POST | `/api/v1/literature/conversations/{conversation_id}/manage` | 公开管理对话。JSON 的 `action` 可取 `rename`（传 1–100 字符的 `title`）、`pin`、`unpin`、`delete`、`restore`。有进行中轮次时删除返回 409。返回 `id`、`title`、`pinned_at`、`deleted_at` |
 | GET | `/api/v1/literature/history/export` | 流式导出全部公开问答记录的 JSONL（`application/x-ndjson`） |
 | GET | `/api/v1/literature/history/{record_id}` | 公开读取记录状态、结果、证据、配置、实时处理进度快照（仅 `processing` 时返回 `progress`）及遗留历史评价（不含 `can_feedback`） |
 | GET | `/api/v1/literature/history/{record_id}/stream` | 订阅单条问答记录的 SSE（`text/event-stream`）实时处理进度流（推送 `progress`、`complete`、`error` 事件与保活心跳）。进度摘要仅展示预定义操作及受限元数据。`evidence_count` 按已交付给模型的可引用编号去重，未交付结果不计入 |
-| GET | `/api/v1/literature/conversations/{conversation_id}` | 公开读取同一多轮对话的全部轮次（按 `turn_index` 升序，含进行中轮次的实时进度快照） |
+| GET | `/api/v1/literature/conversations/{conversation_id}` | 公开读取对话的自定义标题、置顶时间和全部轮次（按 `turn_index` 升序，含进行中轮次的实时进度快照） |
 | GET | `/api/v1/literature/history/{record_id}/citations/{reference}/location` | 查询指定问答记录中引用编号 `[reference]` 对应的文献页码范围与原文高亮区域坐标 |
 
 ### 3. 文献提取与审核接口（9 个）
@@ -108,7 +110,7 @@
 422=`INVALID_QUERY`，503（PostgreSQL 数据库不可用）=`DATABASE_UNAVAILABLE`，500=`INTERNAL_ERROR`，其余应用层 HTTP 错误（401/403/404/409/413/415/429/503/504 等）=`HTTP_ERROR`。
 响应头 `X-Request-ID` 与错误编号一致。错误不返回数据库连接信息、密码或 SQL。
 应用账号仅接受 `fiber_app` 或 `fiber_reader`；所有实验数据查询强制只读、参数化并设置超时。
-接口当前无普通用户登录体系；实验数据、性能预测、问答历史、引用定位与文献提取记录公开可读，文献审核对所有访问者开放；私有评测工作台通过 `Authorization: Bearer` 令牌鉴权。部署时仅限可信网络或在反向代理增加访问控制。
+接口当前无普通用户登录体系；实验数据、性能预测、问答历史、引用定位与文献提取记录公开可读，问答停止、对话管理和文献审核对所有访问者开放；私有评测工作台通过 `Authorization: Bearer` 令牌鉴权。部署时仅限可信网络或在反向代理增加访问控制。
 
 ## 已下线接口与变更说明
 

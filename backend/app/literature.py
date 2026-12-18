@@ -12,7 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from .qa_tracing import step, context
 from pathlib import Path
-from threading import BoundedSemaphore, Lock
+from dataclasses import dataclass, field
+from threading import BoundedSemaphore, Lock, Event
 from time import perf_counter
 from typing import Literal
 from uuid import UUID, uuid4
@@ -102,26 +103,37 @@ def run_answer(config: LiteratureSettings, question: str):
     if config.engine == 'agent':
         from .agent_answer import run_agent_answer
         return run_agent_answer(config, question)
-    try:
-        result = subprocess.run(
-            [sys.executable, '-I', '-X', 'utf8', str(BACKEND / 'literature_worker.py')],
-            input=json.dumps({'question': question, 'data_dir': str(config.library_root),
-                              'request_timeout_seconds':config.timeout_seconds}, ensure_ascii=False),
-            capture_output=True, text=True, encoding='utf-8', timeout=config.timeout_seconds,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-        )
-    except subprocess.TimeoutExpired:
-        raise HTTPException(504, '文献问答耗时过长，请稍后重试或缩短问题。') from None
-    if result.returncode:
+    from .agent_answer import run_tracked_worker
+    payload = json.dumps({'question': question, 'data_dir': str(config.library_root),
+                          'request_timeout_seconds': config.timeout_seconds}, ensure_ascii=False)
+    returncode, stdout = run_tracked_worker(
+        [sys.executable, '-I', '-X', 'utf8', str(BACKEND / 'literature_worker.py')],
+        None, payload, config.timeout_seconds,
+    )
+    if returncode:
         # Provider errors may contain credentials; never return worker stderr.
         raise HTTPException(503, '文献问答服务暂不可用，请检查模型配置或稍后重试。')
     try:
-        body = json.loads(result.stdout)
+        body = json.loads(stdout)
         if body['status'] not in ('answered', 'refused', 'failed') or not isinstance(body['citations'], list) or not isinstance(body['answer'], str):
             raise ValueError()
         return body
     except (ValueError, KeyError, TypeError):
         raise HTTPException(503, '文献问答响应无法读取，请稍后重试。') from None
+
+
+class ConversationChange(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    action: Literal['rename', 'delete', 'restore', 'pin', 'unpin']
+    title: str | None = Field(None, min_length=1, max_length=100)
+
+
+@dataclass
+class ActiveQuestion:
+    record_id: str
+    process: subprocess.Popen | None = None
+    cancelling: bool = False
+    finished: Event = field(default_factory=Event)
 
 
 class QuestionRunner:
@@ -134,7 +146,7 @@ class QuestionRunner:
         self.slot = BoundedSemaphore(1)
         self.executor = None
         self.save_errors: dict[str, None] = {}
-        self._active_processes = set()
+        self.active: ActiveQuestion | None = None
         self._closing = False
 
     def _mark_save_error_locked(self, record_id: str) -> None:
@@ -152,20 +164,30 @@ class QuestionRunner:
             return record_id in self.save_errors
 
     def _register_process(self, proc) -> None:
+        # A stop can arrive before Popen returns. Never let this process escape tracking.
         with self.lock:
-            if self._closing:
-                closing = True
-            else:
-                self._active_processes.add(proc)
-                closing = False
-        if closing:
-            from .agent_answer import terminate_process_tree
-            terminate_process_tree(proc)
-            raise HTTPException(503, '文献问答服务正在关闭。')
+            if self.active and not self._closing and not self.active.cancelling:
+                self.active.process = proc
+                return
+        raise HTTPException(503, '问答已停止。')  # run_tracked_worker reaps on registration failure
 
     def _unregister_process(self, proc) -> None:
         with self.lock:
-            self._active_processes.discard(proc)
+            if self.active and self.active.process is proc:
+                self.active.process = None
+
+    def cancel(self, record_id: str):
+        from .agent_answer import terminate_process_tree
+        with self.lock:
+            job = self.active
+            if job is None or job.record_id != record_id:
+                return
+            proc = None if job.cancelling else job.process
+            job.cancelling = True
+        # Never hold the runner lock while waiting for the worker to exit.
+        if proc is not None:
+            terminate_process_tree(proc)
+        job.finished.wait(timeout=5)
 
     def ensure(self):
         if not self.config.enabled:
@@ -207,48 +229,61 @@ class QuestionRunner:
 
     def _perform(self, record_id, question, configuration, started, run_id=None, conversation_history=None):
         from .agent_answer import bind_agent_run_id, bind_conversation_history, track_agent_processes
+        result = None
+        reason, status = 'worker_error', 503
         try:
+            with self.lock:
+                if self.active.cancelling:
+                    return
+            with step('qa.library_check'):
+                ready = self.config.supports_general_questions or bool(documents(self.config))
+            if ready:
+                with (bind_agent_run_id(run_id),
+                      bind_conversation_history(conversation_history),
+                      track_agent_processes(self._register_process, self._unregister_process)):
+                    result = run_answer(self.config, question)
+            else:
+                result = {'status': 'refused', 'answer': '文献库中暂无已完成导入的文献，请先补充文献。',
+                          'citations': [], 'latency_ms': 0, 'reason_code': 'empty_library',
+                          'retrieved_evidence': [], 'claims': [], 'generation_calls': []}
+            from .qa_images import cache_answer_images
             try:
-                if self.config.supports_general_questions:
-                    with (bind_agent_run_id(run_id),
-                          bind_conversation_history(conversation_history),
-                          track_agent_processes(self._register_process, self._unregister_process)):
-                        result = run_answer(self.config, question)
-                else:
-                    with step('qa.library_check'):
-                        available_documents = documents(self.config)
-                    if available_documents:
-                        with (bind_agent_run_id(run_id),
-                              bind_conversation_history(conversation_history),
-                              track_agent_processes(self._register_process, self._unregister_process)):
-                            result = run_answer(self.config, question)
-                    else:
-                        result = {'status': 'refused', 'answer': '文献库中暂无已完成导入的文献，请先补充文献。', 'citations': [],
-                                  'latency_ms': 0, 'reason_code': 'empty_library', 'retrieved_evidence': [], 'claims': [], 'generation_calls': []}
-                from .qa_images import cache_answer_images
-                try:
-                    with step("qa.cache_images"):
-                        cache_answer_images(result, self.config.library_root, self.config.root)
-                except Exception as error:
-                    logger.warning('Failed to cache answer images for record %s: %s', record_id, type(error).__name__)
-                result.setdefault('configuration', configuration)
-                result.setdefault("configuration", {}).update({"observability": configuration.get("observability")})
-                with step("qa.save_result", record_id=record_id):
-                    self.store.complete(record_id, result, int((perf_counter() - started) * 1000))
-            except HTTPException as error:
-                reason = 'timeout' if error.status_code == 504 else 'worker_error'
-                with step('qa.save_failure', reason=reason, record_id=record_id):
-                    self.store.fail(record_id, reason, error.status_code, int((perf_counter() - started) * 1000))
-        except (sqlite3.Error, OSError):
-            self.mark_save_error(record_id)
-        except Exception:
-            try:
-                with step('qa.save_failure', reason='worker_error', record_id=record_id):
-                    self.store.fail(record_id, 'worker_error', 503, int((perf_counter() - started) * 1000))
-            except (sqlite3.Error, OSError):
-                self.mark_save_error(record_id)
+                with step("qa.cache_images"):
+                    cache_answer_images(result, self.config.library_root, self.config.root)
+            except Exception as error:
+                logger.warning('Failed to cache answer images for record %s: %s', record_id, type(error).__name__)
+            result.setdefault('configuration', configuration)
+            result['configuration'].update({"observability": configuration.get("observability")})
+        except HTTPException as error:
+            result = None
+            status = error.status_code
+            reason = 'timeout' if status == 504 else 'worker_error'
+        except Exception as error:
+            result = None
+            logger.warning('Question %s failed: %s', record_id, type(error).__name__)
         finally:
-            self.slot.release()
+            # Serialize the terminal decision with cancel and the next submit. Only
+            # the worker releases the slot, after the child process has been reaped.
+            with self.lock:
+                job = self.active
+                elapsed = int((perf_counter() - started) * 1000)
+                try:
+                    if job.cancelling:
+                        with step('qa.cancelled', record_id=record_id):
+                            self.store.cancel(record_id, elapsed)
+                    elif result is None:
+                        with step('qa.save_failure', reason=reason, record_id=record_id):
+                            self.store.fail(record_id, reason, status, elapsed)
+                    else:
+                        with step('qa.save_result', record_id=record_id):
+                            self.store.complete(record_id, result, elapsed)
+                except Exception as error:
+                    logger.error('Failed to save question %s: %s', record_id, type(error).__name__)
+                    self._mark_save_error_locked(record_id)
+                finally:
+                    self.active = None
+                    self.slot.release()
+                    job.finished.set()
 
     def submit(self, owner, body, started):
         key = str(body.request_id)
@@ -257,6 +292,8 @@ class QuestionRunner:
         with self.lock:
             existing = self.store.by_key(owner, key)
             if existing:
+                if not self.store.conversation_exists(existing['conversation_id']):
+                    raise HTTPException(404, '这段对话已删除。')
                 if not self.store.same_submission(existing, body.question, conv_id):
                     raise HTTPException(409, '同一提交编号不能更换问题或对话。新建对话请使用新的提交编号。')
                 if existing['id'] in self.save_errors:
@@ -283,6 +320,7 @@ class QuestionRunner:
                     self.store.recent_completed_turns(record['conversation_id'], before_record_id=record['id'])
                     if record.get('turn_index', 1) > 1 else []
                 )
+                self.active = ActiveQuestion(record['id'])
                 with step('qa.schedule', record_id=record['id']):
                     self.executor.submit(
                         copy_context().run, self.perform, record['id'], body.question,
@@ -290,6 +328,7 @@ class QuestionRunner:
                     )
                 return record
             except Exception:
+                self.active = None
                 self.slot.release()
                 if record is not None:
                     try:
@@ -304,8 +343,8 @@ class QuestionRunner:
             self._closing = True
             executor = self.executor
             self.executor = None
-            active = list(self._active_processes)
-        for proc in active:
+            proc = self.active.process if self.active else None
+        if proc is not None:
             terminate_process_tree(proc)
         if executor is not None:
             executor.shutdown(wait=True)
@@ -394,10 +433,11 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
     @routes.get('/history')
     def history(request: Request, response: Response, page: int = Query(1, ge=1, le=100000),
                 page_size: int = Query(10, ge=1, le=100), q: str = Query('', max_length=200),
-                grouped: bool = Query(False)):
+                grouped: bool = Query(False), deleted: bool = Query(False)):
         owner = runner.session(request, response)
-        method = runner.store.list_conversations if grouped else runner.store.list
-        return runner.database(method, owner, page, page_size, q)
+        if grouped:
+            return runner.database(runner.store.list_conversations, owner, page, page_size, q, deleted)
+        return runner.database(runner.store.list, owner, page, page_size, q)
 
     @routes.get('/history/export')
     def export(request: Request):
@@ -415,6 +455,33 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         with step('qa.read_history', record_id=record_id):
             return detail(owner, record_id)
 
+    @routes.post('/history/{record_id}/cancel')
+    def cancel(record_id: str, request: Request, response: Response):
+        check_origin(request)
+        owner = runner.session(request, response)
+        runner.cancel(record_id)
+        item = detail(owner, record_id)
+        if item['status'] == 'processing':
+            response.status_code = 202
+        return item
+
+    @routes.post('/conversations/{conversation_id}/manage')
+    def manage(conversation_id: str, body: ConversationChange, request: Request, response: Response):
+        check_origin(request)
+        runner.session(request, response)
+        if body.action == 'rename' and not body.title:
+            raise HTTPException(422, '请输入对话名称。')
+        try:
+            with runner.lock:
+                result = runner.store.manage(conversation_id, body.action, body.title)
+        except ValueError:
+            raise HTTPException(409, '请先停止生成，再删除这段对话。') from None
+        except (sqlite3.Error, OSError):
+            raise HTTPException(503, '对话变更保存失败，请稍后重试。') from None
+        if result is None:
+            raise HTTPException(404, '没有找到这段对话。')
+        return result
+
     @routes.get('/conversations/{conversation_id}')
     def conversation(conversation_id: str, request: Request, response: Response):
         runner.session(request, response)
@@ -429,7 +496,10 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
                 turn['progress'] = read_live_progress(
                     config.root, run_id, created_at=turn.get('created_at'), status='processing',
                 )
-        return {'conversation_id': conversation_id, 'turns': turns}
+        metadata = runner.database(runner.store.metadata, conversation_id)
+        if metadata is None:
+            raise HTTPException(404, '没有找到这段对话记录。')
+        return {'conversation_id': conversation_id, 'turns': turns, **metadata}
 
     @routes.get('/history/{record_id}/stream')
     async def stream_record(record_id: str, request: Request):

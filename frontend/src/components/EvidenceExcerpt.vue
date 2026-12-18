@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { downloadQuery } from "../qaExport";
+import { Download } from "lucide-vue-next";
 import EvidenceMath from "./EvidenceMath.vue";
 import {
   cellText,
@@ -7,7 +9,7 @@ import {
   parseQueryExcerpt,
   queryHeadings,
   viewLabel,
-  type QueryField,
+  unitLabel,
 } from "../literature";
 
 const props = defineProps<{
@@ -22,12 +24,6 @@ const props = defineProps<{
 
 const snapshot = computed(() => (props.query ? parseQueryExcerpt(props.text) : null));
 const calcData = computed(() => (props.calc ? parseCalculationExcerpt(props.text) : null));
-
-function unitLabel(field: QueryField) {
-  if (field.unitStatus === "tentative") return field.unit ? `${field.unit}，单位暂定` : "单位暂定";
-  if (field.unitStatus === "unconfirmed") return field.unit ? `${field.unit}，单位未确认` : "单位未确认";
-  return field.unit;
-}
 
 const headings = computed(() => {
   if (!snapshot.value) return [];
@@ -91,6 +87,9 @@ const parts = computed(() =>
     <p class="eq-meta">
       <span class="nw">共 {{ snapshot.rowCount ?? snapshot.rows.length }} 行</span>
       <span v-if="snapshot.truncated" class="nw eq-warn">· 结果已截断</span>
+      <button type="button" class="eq-csv" @click="downloadQuery(snapshot, label)">
+        <Download :size="13" />{{ snapshot.truncated ? '下载已截断 CSV' : '下载 CSV' }}
+      </button>
     </p>
 
     <div
@@ -242,6 +241,16 @@ th, td[colspan]:not([colspan="1"]) {
 .eq-warn {
   color: var(--warn);
 }
+.eq-csv {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent-ink, var(--accent));
+  font-size: 12px;
+  padding: 4px;
+}
+.eq-csv:hover { text-decoration: underline; }
 .eq-table { max-height: 280px; margin: 0; overflow: auto; }
 .eq-table th,
 .eq-table td {

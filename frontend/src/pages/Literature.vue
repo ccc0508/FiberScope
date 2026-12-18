@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { MessageSquarePlus, RefreshCw, Send, Sparkles } from "lucide-vue-next";
+import { Download, MessageSquarePlus, RefreshCw, Send, Sparkles, Square } from "lucide-vue-next";
+import { downloadTurns } from "../qaExport";
 import { get } from "../api";
 import { isGarden, reducedMotion } from "../mode";
 import PageHeader from "../components/PageHeader.vue";
@@ -15,7 +16,6 @@ import {
   literatureRequest,
   streamLiteratureRecord,
   type ConversationThread,
-  type HistoryItem,
   type HistoryRecord,
   type LiveProgress,
 } from "../literature";
@@ -43,6 +43,9 @@ const historyReady = ref(false);
 
 const conversationId = ref<string | null>(null);
 const turns = ref<HistoryRecord[]>([]);
+const customTitle = ref("");
+const stopping = ref<string | null>(null);
+const stopError = ref("");
 const liveProgress = ref<LiveProgress | null>(null);
 
 let pendingSubmission: { question: string; request_id: string; conversation_id?: string } | undefined;
@@ -57,6 +60,7 @@ const processingTurn = computed<HistoryRecord | null>(
 const asking = computed(() => submitting.value || processingTurn.value !== null);
 const inConversation = computed(() => Boolean(conversationId.value && turns.value.length > 0));
 const conversationTitle = computed(() => {
+  if (customTitle.value) return customTitle.value;
   const first = turns.value[0]?.question?.trim();
   if (!first) return "新对话";
   return first.length > 36 ? `${first.slice(0, 35)}…` : first;
@@ -262,6 +266,8 @@ async function openConversation(convId: string) {
     );
     if (!polling.isCurrent(version)) return;
     conversationId.value = thread.conversation_id;
+    customTitle.value = thread.title || "";
+    stopError.value = "";
     turns.value = thread.turns;
     const activeProcessing = thread.turns.find((t) => t.status === "processing");
     if (activeProcessing) {
@@ -288,10 +294,45 @@ async function openConversation(convId: string) {
   }
 }
 
-function historyLoaded(latest?: HistoryItem) {
+async function stopGeneration() {
+  const id = processingTurn.value?.id;
+  if (!id || stopping.value === id) return;
+  stopping.value = id;
+  stopError.value = "";
+  try {
+    const record = await literatureRequest<HistoryRecord>(`history/${encodeURIComponent(id)}/cancel`, {});
+    if (processingTurn.value?.id !== id) return;
+    if (record.status === "processing") {
+      stopError.value = "正在停止后台任务，稍后将更新进度。";
+      stopStream();
+      void pollProcessingTurn(id, polling.nextVersion());
+      return;
+    }
+    polling.clearPoll();
+    polling.nextVersion();
+    answerController?.abort();
+    stopStream();
+    upsertTurn(record);
+    pendingSubmission = undefined;
+    error.value = "";
+    historyPanel.value?.refresh();
+  } catch (e) {
+    if (processingTurn.value?.id === id) stopError.value = formatLiteratureError(e, "停止失败，请重试。");
+  } finally {
+    if (stopping.value === id) stopping.value = null;
+  }
+}
+
+function onManaged(id: string, action: string, title?: string) {
+  if (conversationId.value !== id) return;
+  if (action === "rename") customTitle.value = title ?? "";
+  if (action === "delete") startNewConversation();
+}
+
+function historyLoaded(resumeId?: string) {
   historyReady.value = true;
-  if (!turns.value.length && !pendingSubmission && latest) {
-    void openConversation(latest.conversation_id || latest.id);
+  if (!turns.value.length && !pendingSubmission && resumeId) {
+    void openConversation(resumeId);
   }
 }
 
@@ -302,6 +343,8 @@ function startNewConversation() {
   answerController?.abort();
   polling.nextVersion();
   conversationId.value = null;
+  customTitle.value = "";
+  stopError.value = "";
   turns.value = [];
   liveProgress.value = null;
   error.value = "";
@@ -341,6 +384,7 @@ async function ask(fresh = false) {
   try {
     answerController = req.controller;
     submitting.value = true;
+    stopError.value = "";
     submittingQuestion.value = text;
     liveProgress.value = null;
     error.value = "";
@@ -395,6 +439,7 @@ function reaskTurn(turn: HistoryRecord) {
   if (asking.value) return;
   if (turns.value.length <= 1) {
     conversationId.value = null;
+    customTitle.value = "";
     turns.value = [];
   }
   question.value = turn.question;
@@ -489,6 +534,14 @@ load();
             <span v-if="inConversation" class="lit-badge">共 {{ turns.length }} 轮</span>
             <span class="lit-chat-hint">{{ inConversation ? "自动参考近 4 轮已完成问答" : "文献与实验数据联合问答" }}</span>
           </div>
+          <div v-if="inConversation" class="thread-exports">
+            <button type="button" title="导出整段对话为 Markdown" @click="downloadTurns(turns, conversationTitle, 'md')">
+              <Download :size="14" />整段笔记
+            </button>
+            <button type="button" title="导出整段对话为 CSV" @click="downloadTurns(turns, conversationTitle, 'csv')">
+              对话 CSV
+            </button>
+          </div>
           <button
             type="button"
             class="button lit-new-btn"
@@ -528,6 +581,7 @@ load();
               :show-turn-number="turns.length > 1"
               :is-latest="idx === turns.length - 1"
               @reask="reaskTurn"
+              @edit="pickExample"
             />
 
             <!-- Optimistic turn while POST /ask is in flight -->
@@ -570,11 +624,16 @@ load();
                 Enter 发送 · Shift+Enter 换行
                 <span id="literature-question-count" class="lit-count">{{ question.length }} / 2000</span>
               </span>
-              <button class="button primary lit-submit" type="submit" :disabled="!canAsk">
+              <button v-if="processingTurn" type="button" class="button lit-submit lit-stop"
+                :disabled="stopping === processingTurn.id" @click="stopGeneration">
+                <Square :size="13" fill="currentColor" />{{ stopping === processingTurn.id ? "正在停止…" : "停止生成" }}
+              </button>
+              <button v-else class="button primary lit-submit" type="submit" :disabled="!canAsk">
                 <Send :size="15" />{{ asking ? "查阅中…" : inConversation ? "发送追问" : "发送" }}
               </button>
             </div>
           </div>
+          <p v-if="stopError && processingTurn" role="status">{{ stopError }}</p>
           <p class="lit-chat-disclaimer">回答依据本地文献与实验数据库，引用用于追溯来源，不替代研究结论与适用条件判断。</p>
         </form>
       </section>
@@ -587,6 +646,7 @@ load();
       :submitting="submitting"
       @ready="historyLoaded"
       @select="openConversation"
+      @managed="onManaged"
     />
 
     <LiteratureLibrary v-if="!loading && !loadError" :documents="documents" :enabled="enabled" />
@@ -670,7 +730,7 @@ load();
   align-items: center;
   gap: 6px 10px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 210px;
 }
 .lit-chat-title-group h2 {
   margin: 0;
@@ -691,6 +751,16 @@ load();
   color: var(--text-3);
   white-space: nowrap;
 }
+.thread-exports, .thread-exports button {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.thread-exports button { min-height: 32px; gap: 4px; }
+.thread-exports button:hover { color: var(--accent-ink, var(--accent)); }
+.lit-stop { color: var(--danger, #bd4b32); }
 .lit-new-btn {
   flex: none;
 }
@@ -1081,7 +1151,13 @@ p.lit-state {
   }
   .lit-chat-head {
     padding: 12px 14px;
+    gap: 6px 12px;
   }
+  .lit-chat-title-group {
+    flex: 1 0 100%;
+    flex-wrap: nowrap;
+  }
+  .lit-chat-title-group .lit-badge { flex-shrink: 0; }
   .lit-chat-feed {
     padding: 16px 14px;
   }

@@ -83,6 +83,7 @@ def test_history_store_migrates_legacy_db_with_conversation_columns(tmp_path):
             """
         )
     store = HistoryStore(db_path)
+    assert 'legacy1' in next(store.export())
     store.initialize()
     legacy = store.get("s1", "legacy1")
     assert legacy is not None

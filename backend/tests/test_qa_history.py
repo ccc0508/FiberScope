@@ -295,3 +295,64 @@ def test_qa_tracing_history_context_closes_sqlite_connection(tmp_path, monkeypat
     assert ctx == {'trace_id': 'a' * 32}
     # On Windows, unlinking the SQLite database fails with PermissionError if the read-only handle leaked.
     store.path.unlink()
+
+
+def test_resume_ignores_pins_pagination_and_deleted_threads(tmp_path):
+    store = HistoryStore(tmp_path / 'history.sqlite3')
+    store.initialize()
+    owner, _ = store.session(None)
+
+    def first_page(**kwargs):
+        return store.list_conversations(owner, 1, 1, '', **kwargs)
+
+    assert first_page()['resume_conversation_id'] is None
+    pinned = store.create(owner, str(uuid4()), '置顶对话', {})['id']
+    store.complete(pinned, dict(RESULT), 30)
+    store.manage(pinned, 'pin')
+    active = store.create(owner, str(uuid4()), '正在生成', {})['id']
+    # Explicit timestamps also simulate a later completed record during processing.
+    with store.connection() as conn:
+        conn.execute("UPDATE questions SET created_at='2026-01-01' WHERE id=?", (active,))
+    page = first_page()
+    assert page['data'][0]['id'] == pinned
+    assert page['resume_conversation_id'] == active
+    store.complete(active, dict(RESULT), 30)
+    with store.connection() as conn:
+        conn.execute("UPDATE questions SET created_at='2025-01-01' WHERE id=?", (pinned,))
+    assert first_page()['resume_conversation_id'] == active
+    store.manage(active, 'delete')
+    assert first_page()['resume_conversation_id'] == pinned
+    assert first_page(deleted=True)['resume_conversation_id'] is None
+    assert store.list_conversations(owner, 1, 1, '置顶')['resume_conversation_id'] is None
+
+
+def test_public_thread_management_and_soft_delete(configured, monkeypatch):
+    client = client_for(configured)
+    monkeypatch.setattr(literature, 'run_answer', lambda *_: dict(RESULT))
+    request = {'question': '针叶木配比', 'request_id': str(uuid4())}
+    rid = client.post(BASE + '/ask', json=request).json()['id']
+    finished(client, rid)
+    thread = BASE + '/conversations/' + rid
+    manage = thread + '/manage'
+    grouped = BASE + '/history?grouped=true'
+    assert client.post(manage, json={'action': 'rename', 'title': '   '}).status_code == 422
+    assert client.post(manage, json={'action': 'rename', 'title': '研究笔记'}).json()['title'] == '研究笔记'
+    assert client.get(thread).json()['title'] == '研究笔记'
+    assert client.get(grouped + '&q=笔记').json()['data'][0]['question'] == request['question']
+    follow = {'question': '继续分析', 'conversation_id': rid}
+    second = client.post(BASE + '/ask', json=follow).json()['id']
+    finished(client, second)
+    assert client.post(manage, json={'action': 'pin'}).json()['pinned_at']
+    assert client.get(grouped).json()['data'][0]['turn_count'] == 2
+    assert client.post(manage, json={'action': 'unpin'}).json()['pinned_at'] is None
+    assert client.post(manage, json={'action': 'delete'}).json()['deleted_at']
+    for path in [thread, BASE + '/history/' + second, BASE + '/history/' + rid + '/stream']:
+        assert client.get(path).status_code == 404
+    for path in [grouped, BASE + '/history']:
+        assert client.get(path).json()['pagination']['total'] == 0
+    assert client.get(BASE + '/history/export').text == ''
+    for submission in [request, follow]:
+        assert client.post(BASE + '/ask', json=submission).status_code == 404
+    assert client.get(grouped + '&deleted=true').json()['data'][0]['title'] == '研究笔记'
+    assert client.post(manage, json={'action': 'restore'}).json()['deleted_at'] is None
+    assert [t['id'] for t in client.get(thread).json()['turns']] == [rid, second]

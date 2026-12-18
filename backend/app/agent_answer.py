@@ -123,6 +123,45 @@ def _reap_process(proc):
             pass
 
 
+def run_tracked_worker(args, env, payload, hard_timeout):
+    try:
+        proc = subprocess.Popen(
+            args,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+            start_new_session=os.name != 'nt',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except OSError:
+        raise HTTPException(503, '文献问答服务暂不可用，请稍后重试。') from None
+    tracker = _PROCESS_TRACKER.get()
+    registered = False
+    try:
+        if tracker is not None:
+            tracker[0](proc)
+            registered = True
+        stdout, _ = proc.communicate(input=payload, timeout=hard_timeout)
+    except subprocess.TimeoutExpired:
+        terminate_process_tree(proc)
+        _reap_process(proc)
+        raise HTTPException(504, '文献问答耗时过长，请稍后重试或缩短问题。') from None
+    except BaseException:
+        terminate_process_tree(proc)
+        _reap_process(proc)
+        raise
+    finally:
+        if registered and tracker is not None:
+            tracker[1](proc)
+        if proc.poll() is None:
+            terminate_process_tree(proc)
+            _reap_process(proc)
+    return proc.returncode, stdout
+
+
 @contextmanager
 def track_agent_processes(register, unregister):
     token = _PROCESS_TRACKER.set((register, unregister))
@@ -241,42 +280,7 @@ def run_agent_answer(config, question, *, run_id=None, first_round_only=False, c
         if history:
             payload_body['history'] = history
         payload = json.dumps(payload_body, ensure_ascii=False)
-        try:
-            proc = subprocess.Popen(
-                args,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding='utf-8',
-                start_new_session=os.name != 'nt',
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-            )
-        except OSError:
-            raise HTTPException(503, '文献问答服务暂不可用，请稍后重试。') from None
-        tracker = _PROCESS_TRACKER.get()
-        registered = False
-        try:
-            if tracker is not None:
-                tracker[0](proc)
-                registered = True
-            proc.communicate(input=payload, timeout=hard_timeout)
-        except subprocess.TimeoutExpired:
-            terminate_process_tree(proc)
-            _reap_process(proc)
-            raise HTTPException(504, '文献问答耗时过长，请稍后重试或缩短问题。') from None
-        except BaseException:
-            terminate_process_tree(proc)
-            _reap_process(proc)
-            raise
-        finally:
-            if registered and tracker is not None:
-                tracker[1](proc)
-            if proc.poll() is None:
-                terminate_process_tree(proc)
-                _reap_process(proc)
-        returncode = proc.returncode
+        returncode, _ = run_tracked_worker(args, env, payload, hard_timeout)
     folder=ROOT/'.rag-data/agent-runs'/rid
     if returncode or not (folder/'state.json').is_file():
         raise HTTPException(503,'文献问答服务暂不可用，请稍后重试。')
