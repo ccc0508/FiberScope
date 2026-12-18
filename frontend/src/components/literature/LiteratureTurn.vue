@@ -84,7 +84,7 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
           <span
             v-if="turn.status === 'processing'"
             class="chat-status-pill running"
-          >正在查阅</span>
+          >{{ effectiveProgress?.recovering ? "已自动恢复，继续生成中" : "正在查阅" }}</span>
           <span v-else-if="turn.status === 'paused'" class="chat-status-pill">已暂停</span>
           <span v-else-if="turn.status === 'cancelled'" class="chat-status-pill">已停止生成</span>
           <span
@@ -125,6 +125,7 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
 
       <div v-else-if="turn.status === 'paused'" class="turn-actions" role="status">
         <span v-if="turn.reason_code === 'resume_incompatible'">运行配置或证据已变化，无法继续。请结束任务后重新提问。</span>
+        <span v-else-if="turn.reason_code === 'recovery_limit'">自动恢复后再次中断，已保留进度。请手动继续或结束任务。</span>
         <span v-else-if="turn.reason_code === 'resume_start_failed'">恢复启动失败，原进度已保留。请稍后重试继续生成。</span>
         <span v-else>进度已保存{{ turn.progress?.evidence_count ? `，已收集 ${turn.progress.evidence_count} 条证据` : "" }}。可稍后从历史记录继续，结束任务后无法恢复。</span>
       </div>

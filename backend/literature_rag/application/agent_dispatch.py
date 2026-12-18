@@ -445,6 +445,8 @@ class ToolRound:
         if executions:
             s.save()
             timeout = max(.01, s.deadline - s.clock() - s.b.reserve_seconds)
+            if s.loop.pause_controller:
+                s.loop.pause_controller.before_external('tools')
             results = self.execute_group(executions, timeout)
         else:
             results = iter(())

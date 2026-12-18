@@ -81,6 +81,7 @@ export interface ProgressStep {
   detail: string;
 }
 export interface LiveProgress {
+  recovering?: boolean;
   phase: string;
   headline: string;
   elapsed_ms: number | null;
@@ -113,6 +114,9 @@ export const failureReasonMessages: Record<string, string> = {
   invalid_research_output: "回答未包含有效科研证据或输出格式未通过校验，本次失败记录已保存，可以重新提问。",
   agent_incomplete: "智能体未能在限定步骤或时间内完成作答，本次失败记录已保存，可以重新提问。",
   worker_error: "文献问答处理失败，本次失败记录已保存。",
+  recovery_uncertain: "中断时模型或工具请求已发出，无法确认结果。为避免重复执行，未自动重试。重新提问可能产生额外费用。",
+  recovery_invalid: "保存的进度缺失或校验未通过，本轮未自动恢复。请重新提问。",
+  recovery_busy: "原任务尚未释放执行权，为避免重复执行，已停止自动恢复。",
   service_restarted: "服务在处理期间中断，本次记录已保存，可以重新提问。",
 };
 

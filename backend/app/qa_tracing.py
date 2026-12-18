@@ -35,11 +35,18 @@ def history_context(path):
 
 
 @contextmanager
-def step(name, **metadata):
+def step(name, *, inherited=None, **metadata):
     node=None
     try:
         parent=current.get()
-        if parent:node=parent.start_observation(name=name,as_type='span',metadata=redact(metadata))
+        if parent:
+            node=parent.start_observation(name=name,as_type='span',metadata=redact(metadata))
+        elif inherited:
+            # After a service restart there is no active HTTP span.
+            client = telemetry().client
+            if client:
+                node = client.start_observation(trace_context=inherited, name=name, as_type='span',
+                                                metadata=redact(metadata))
     except Exception:pass
     token=current.set(node or current.get())
     try:

@@ -70,6 +70,10 @@ class HistoryStore:
                 );
                 CREATE INDEX IF NOT EXISTS questions_owner_time ON questions(owner_id, created_at DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS questions_time ON questions(created_at DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS qa_recovery (
+                    run_id TEXT PRIMARY KEY, phase TEXT NOT NULL, digest TEXT, updated REAL NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS feedback (
                     question_id TEXT PRIMARY KEY REFERENCES questions(id),
                     rating TEXT NOT NULL CHECK(rating IN ('helpful','inaccurate')),
@@ -106,7 +110,10 @@ class HistoryStore:
             conn.execute('''CREATE VIEW IF NOT EXISTS visible_questions AS
                 SELECT q.* FROM questions q JOIN conversations c ON q.conversation_id=c.id
                 WHERE c.deleted_at IS NULL''')
-            conn.execute('PRAGMA user_version=4')
+            conn.execute('''CREATE TRIGGER IF NOT EXISTS clear_qa_recovery
+                AFTER UPDATE OF status ON questions WHEN NEW.status != 'processing'
+                BEGIN DELETE FROM qa_recovery WHERE run_id=NEW.run_id; END''')
+            conn.execute('PRAGMA user_version=5')
 
     def manage(self, conversation_id: str, action: str, title: str | None = None):
         with self.connection() as conn:
@@ -137,9 +144,48 @@ class HistoryStore:
                                (conversation_id,)).fetchone()
             return dict(row) if row else None
 
-    def recover(self):
+    def recover(self, allow_agent=False):
+        """Return at most one durable job. The process lock protects this scan."""
         with self.connection() as conn:
-            conn.execute("UPDATE questions SET status='interrupted', reason_code='service_restarted', completed_at=? WHERE status='processing'", (now(),))
+            conn.execute('BEGIN IMMEDIATE')
+            stopped = [r[0] for r in conn.execute(
+                "SELECT run_id FROM qa_recovery WHERE phase='cancelled'"
+            ) if re.fullmatch(r'web-[0-9a-f]{32}', r[0] or '')]
+            conn.execute("""UPDATE questions SET status='interrupted', reason_code='user_cancelled',
+                completed_at=?, pause_digest=NULL WHERE status='processing' AND run_id IN
+                (SELECT run_id FROM qa_recovery WHERE phase='cancelled')""", (now(),))
+            # A manual resume can lose its API process before the worker starts.
+            # Only the worker taking ownership can release this digest.
+            conn.execute("""UPDATE questions SET status='interrupted', reason_code='resume_start_failed',
+                active_since=NULL WHERE status='processing' AND pause_digest IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM qa_recovery WHERE run_id=questions.run_id)""")
+            row = None
+            if allow_agent:
+                row = conn.execute("""SELECT q.* FROM visible_questions q
+                    JOIN qa_recovery r ON r.run_id=q.run_id WHERE q.status='processing'
+                    ORDER BY q.created_at DESC LIMIT 1""").fetchone()
+                if row and not re.fullmatch(r'web-[0-9a-f]{32}', row['run_id']):
+                    row = None
+            conn.execute("""UPDATE questions SET status='interrupted', reason_code='service_restarted',
+                completed_at=? WHERE status='processing' AND id!=?""", (now(), row['id'] if row else ''))
+            return (dict(row) if row else None), stopped
+
+    def request_cancel(self, run_id):
+        # Persist intent before killing the worker, including during process startup.
+        with self.connection() as conn:
+            conn.execute("""INSERT INTO qa_recovery(run_id,phase,updated)
+                VALUES(?, 'cancelled', 0) ON CONFLICT(run_id) DO UPDATE SET phase='cancelled'""", (run_id,))
+
+    def interrupt(self, record_id, reason, elapsed):
+        with self.connection() as conn:
+            conn.execute("""UPDATE questions SET status='interrupted', reason_code=?, latency_ms=?,
+                completed_at=?, active_since=NULL WHERE id=? AND status='processing'""",
+                         (reason, elapsed, now(), record_id))
+
+    def recovering(self, record_id, elapsed):
+        with self.connection() as conn:
+            conn.execute("""UPDATE questions SET reason_code='auto_recovering', latency_ms=?, active_since=?
+                WHERE id=? AND status='processing'""", (elapsed, now(), record_id))
 
     def session(self, token: str | None):
         digest = sha256(token.encode()).hexdigest() if token and len(token) <= 128 else None
@@ -326,7 +372,7 @@ class HistoryStore:
     def resume(self, record_id, checksum):
         with self.connection() as conn:
             return conn.execute("UPDATE questions SET status='processing', reason_code=NULL, "
-                                "pause_digest=NULL, active_since=? WHERE id=? AND status='interrupted' "
+                                "active_since=? WHERE id=? AND status='interrupted' "
                                 "AND pause_digest=?", (now(), record_id, checksum)).rowcount == 1
 
     def end_pause(self, record_id):
@@ -336,14 +382,14 @@ class HistoryStore:
 
     def has_paused_turn(self, conversation_id):
         with self.connection() as conn:
-            return bool(conn.execute("SELECT 1 FROM questions WHERE conversation_id=? AND pause_digest IS NOT NULL",
+            return bool(conn.execute("SELECT 1 FROM questions WHERE conversation_id=? AND status='interrupted' AND pause_digest IS NOT NULL",
                                      (conversation_id,)).fetchone())
 
     def cancel(self, record_id: str, latency_ms: int):
         # Store the explicit user intent without rebuilding the legacy SQLite CHECK constraint.
         with self.connection() as conn:
             conn.execute("UPDATE questions SET status='interrupted', reason_code='user_cancelled', "
-                         "completed_at=?, latency_ms=? WHERE id=? AND status='processing'",
+                         "completed_at=?, latency_ms=?, pause_digest=NULL WHERE id=? AND status='processing'",
                          (now(), latency_ms, record_id))
 
     @staticmethod
@@ -352,18 +398,18 @@ class HistoryStore:
         if item.get('status') == 'interrupted' and item.get('reason_code') == 'user_cancelled':
             item['status'] = 'cancelled'
         elif item.get('status') == 'interrupted' and item.get('reason_code') in (
-                'user_paused', 'resume_incompatible', 'resume_start_failed'):
+                'user_paused', 'resume_incompatible', 'resume_start_failed', 'recovery_limit'):
             item['status'] = 'paused'
         return item
 
     def complete(self, record_id: str, result: dict, latency_ms: int):
         with self.connection() as conn:
-            conn.execute("UPDATE questions SET status=?,result_json=?,configuration_json=?,completed_at=?,latency_ms=?,reason_code=?,error_status=? WHERE id=? AND status='processing'",
+            conn.execute("UPDATE questions SET status=?,pause_digest=NULL,result_json=?,configuration_json=?,completed_at=?,latency_ms=?,reason_code=?,error_status=? WHERE id=? AND status='processing'",
                          (result['status'], json.dumps(result, ensure_ascii=False), json.dumps(result.get('configuration', {}), ensure_ascii=False), now(), latency_ms, result.get('reason_code'), result.get('error_status'), record_id))
 
     def fail(self, record_id: str, reason: str, status: int, latency_ms: int):
         with self.connection() as conn:
-            conn.execute("UPDATE questions SET status='failed',reason_code=?,error_status=?,completed_at=?,latency_ms=? WHERE id=? AND status='processing'",
+            conn.execute("UPDATE questions SET status='failed',pause_digest=NULL,reason_code=?,error_status=?,completed_at=?,latency_ms=? WHERE id=? AND status='processing'",
                          (reason, status, now(), latency_ms, record_id))
 
     @staticmethod

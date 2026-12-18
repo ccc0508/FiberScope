@@ -134,6 +134,8 @@ class AgentRunSession:
         self.save()
         started = loop.clock() if self.first_round_only and initial else None
         try:
+            if loop.pause_controller:
+                loop.pause_controller.before_external('model')
             d = decide(context, schemas, remaining, output_tokens, **call_kwargs)
             entry.update(status='completed', usage=d.usage, finish_reason=d.finish_reason,
                          text=d.text, calls=[dict(id=c.id, name=c.name, arguments=c.arguments) for c in d.calls])
