@@ -430,6 +430,12 @@ async function testLiteratureRoute(context) {
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator("#lit-turn-rec-3").getByText("已暂停").waitFor();
     assert.ok(await page.locator("#literature-question").isDisabled());
+    // A second visitor resumes while this tab is away. Refocus must reconnect SSE.
+    pauseRequested = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.getByRole("button", { name: "停止生成" }).waitFor();
+    await page.getByRole("button", { name: "暂停生成" }).click();
+    await page.locator("#lit-turn-rec-3").getByText("已暂停").waitFor();
     await page.getByRole("button", { name: "继续生成" }).click();
     await page.getByRole("button", { name: "停止生成" }).click();
     await page.locator("#lit-turn-rec-3").getByText("已停止生成").waitFor();

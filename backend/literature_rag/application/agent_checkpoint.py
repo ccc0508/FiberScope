@@ -20,6 +20,18 @@ class InvalidCheckpoint(ValueError):
     """Resume was rejected before any model or tool was called."""
 
 
+def retrieval_identity(settings):
+    """Fingerprint public retrieval settings without persisting credentials."""
+    return digest(settings.model_dump(mode="json", include={
+        "top_k", "min_score", "context_expansion_enabled", "context_expansion_strategy",
+        "context_neighbor_radius", "context_max_evidence_chars", "context_max_total_chars",
+        "table_retrieval_enabled", "visual_retrieval_enabled", "visual_max_images",
+        "visual_max_total_bytes", "embedding_model", "embedding_dimensions",
+        "embedding_provider", "embedding_base_url", "rerank_enabled", "rerank_provider",
+        "rerank_model", "rerank_base_url", "rerank_timeout_seconds",
+    }))
+
+
 class Snapshot(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     version: Literal[1]
@@ -162,4 +174,7 @@ class PauseController:
             s.state['task_contract'].update(requirements=r.requirements, rejected=r.rejections)
         s.resume_dispatch = frame.pending
         s.save()
+        # Consume only after restoration succeeds and before any paid call can run.
+        # An initialization failure leaves the original file available for retry.
+        self.path.unlink()
         return frame.stage

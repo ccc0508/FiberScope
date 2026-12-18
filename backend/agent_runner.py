@@ -14,7 +14,7 @@ from uuid import uuid4
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'backend'))
 from literature_rag.application.agent_loop import AgentLoop,AgentBudget
-from literature_rag.application.agent_checkpoint import InvalidCheckpoint, PauseController
+from literature_rag.application.agent_checkpoint import InvalidCheckpoint, PauseController, retrieval_identity
 from literature_rag.adapters.providers.agent_chat import ChatAgentAdapter
 from literature_rag.config import Settings
 from literature_rag.application.context import DISCONTINUOUS_SEPARATOR
@@ -490,6 +490,7 @@ def main():
         if a.pausable:
             metadata = a.library / 'metadata.sqlite3'
             identity = dict(model=settings.llm_model, provider=settings.llm_provider,
+                            retrieval=retrieval_identity(settings),
                             thinking=settings.llm_thinking_enabled, effort=settings.llm_reasoning_effort,
                             library=str(a.library.resolve()),
                             index_mtime=metadata.stat().st_mtime_ns if metadata.is_file() else None)

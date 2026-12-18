@@ -342,6 +342,17 @@ class QuestionRunner:
             with self.lock:
                 job = self.active
                 elapsed = job.previous_ms + int((perf_counter() - started) * 1000)
+                if job.resume_digest and result is None and not job.cancelling:
+                    # A consumed checkpoint must never replay work after an execution failure.
+                    from literature_rag.application.agent_checkpoint import InvalidCheckpoint, read_snapshot
+                    try:
+                        read_snapshot(web_run_folder(job.run_id) / 'checkpoint.json',
+                                      job.resume_digest, job.run_id, question)
+                    except InvalidCheckpoint:
+                        pass
+                    else:
+                        result = dict(status='paused', pause_digest=job.resume_digest,
+                                      reason_code='resume_start_failed')
                 paused = not job.cancelling and result is not None and result.get('status') == 'paused'
                 try:
                     if job.cancelling:

@@ -450,7 +450,7 @@ def test_cancel_before_process_registration_cannot_publish_late_result(configure
         runner.close()
 
 
-@pytest.mark.parametrize("finish_action", ["resume", "cancel"])
+@pytest.mark.parametrize("finish_action", ["resume", "cancel", "retry_start", "failed_after_restore"])
 def test_durable_pause_across_restart(configured, monkeypatch, finish_action):
     from app import agent_answer
     from literature_rag.application.agent_checkpoint import Snapshot
@@ -468,6 +468,11 @@ def test_durable_pause_across_restart(configured, monkeypatch, finish_action):
         if "--resume-digest" in args:
             assert not agent_answer.pause_signal(rid).exists()
             assert args[args.index("--resume-digest")+1] == sha256(path.read_bytes()).hexdigest()
+            if finish_action == "retry_start" and len(runs) == 2:
+                raise OSError("worker could not start")
+            path.unlink()
+            if finish_action == "failed_after_restore":
+                return 1, ""
             entered.set()
             assert release.wait(5)
             state = dict(run_id=rid, status="completed", answer="恢复后的回答", model_calls=[], tool_calls=[])
@@ -509,7 +514,16 @@ def test_durable_pause_across_restart(configured, monkeypatch, finish_action):
         assert client.post(url+"/resume").status_code == 409
         assert client.post(url+"/cancel").json()["status"] == "cancelled"
         assert len(runs) == 1
+    elif finish_action == "failed_after_restore":
+        client.post(url+"/resume")
+        assert finished(client, record_id)["status"] == "failed"
     else:
+        if finish_action == "retry_start":
+            original = path.read_bytes()
+            client.post(url+"/resume")
+            retry = finished(client, record_id)
+            assert retry["status"] == "paused" and retry["reason_code"] == "resume_start_failed"
+            assert path.read_bytes() == original
         entered.clear()
         release.clear()
         assert client.post(url+"/resume").status_code == 202
@@ -519,6 +533,6 @@ def test_durable_pause_across_restart(configured, monkeypatch, finish_action):
         done = finished(client, record_id)
         assert done["status"] == "answered", done
         assert done["latency_ms"] >= paused["latency_ms"]
-        assert runs == [runs[0]] * 2
+        assert runs == [runs[0]] * (3 if finish_action == "retry_start" else 2)
     assert client.post(url+"/resume").status_code == 409
     assert not path.exists()

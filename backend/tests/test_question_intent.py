@@ -1375,9 +1375,22 @@ def test_resume_preserves_messages_dispatch_evidence_and_budgets(tmp_path, stage
         "describe_experiment_data", "query_experiment_data", "search_literature",
     ]
     assert state["resumptions"][0]["stage"] == stage
+    assert not controller.path.exists()
     assert state["tool_calls"][-1]["workflow_inputs"]["sample"]["beating_revolutions"]["value"] == 8000
     assert '"value": 8000' in str((calls+prompts)[2]["messages"])
     assert state["budget_usage"]["tools"] == 3
+
+
+def test_resume_retrieval_identity_detects_policy_changes_not_key_rotation():
+    from literature_rag.config import Settings
+    from literature_rag.application.agent_checkpoint import retrieval_identity
+    settings = Settings(_env_file=None)
+    baseline = retrieval_identity(settings)
+    for field in ("context_expansion_enabled", "table_retrieval_enabled", "rerank_enabled"):
+        assert baseline != retrieval_identity(settings.model_copy(update={field: not getattr(settings, field)}))
+    for field in ("context_max_total_chars", "context_max_evidence_chars", "top_k"):
+        assert baseline != retrieval_identity(settings.model_copy(update={field: getattr(settings, field) + 1}))
+    assert baseline == retrieval_identity(settings.model_copy(update={"embedding_api_key": "changed"}))
 
 
 def test_resume_preserves_table_proof_and_published_output_across_repeated_pauses(tmp_path):

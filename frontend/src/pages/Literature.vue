@@ -295,6 +295,45 @@ async function openConversation(convId: string) {
   }
 }
 
+// Pausing ends the SSE subscription. Another visitor can still resume or cancel.
+watch([pausedTurn, control], ([turn, action], _, onCleanup) => {
+  if (!turn || action) return;
+  const controller = new AbortController();
+  let pending = false;
+  async function sync(id: string) {
+    if (pending || document.hidden || answerController || control.value) return;
+    pending = true;
+    try {
+      const record = await literatureRequest<HistoryRecord>(
+        `history/${encodeURIComponent(id)}`, undefined, controller.signal,
+      );
+      if (controller.signal.aborted || pausedTurn.value !== turn || control.value || answerController) return;
+      if (record.status === "paused" && record.reason_code === turn?.reason_code &&
+          record.latency_ms === turn?.latency_ms) return;
+      controlError.value = "";
+      upsertTurn(record);
+      historyPanel.value?.refresh();
+      if (record.status === "processing") void attachProgressStream(id, polling.nextVersion());
+    } catch (e) {
+      if (!controller.signal.aborted && e instanceof LiteratureRequestError && e.status === 404) {
+        controlError.value = "这段对话已不可用，请刷新历史记录。";
+      }
+    } finally {
+      pending = false;
+    }
+  }
+  const refresh = () => void sync(turn.id);
+  const timer = window.setInterval(refresh, 15000);
+  window.addEventListener("focus", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  onCleanup(() => {
+    controller.abort();
+    window.clearInterval(timer);
+    window.removeEventListener("focus", refresh);
+    document.removeEventListener("visibilitychange", refresh);
+  });
+});
+
 async function controlTurn(action: "pause" | "resume" | "cancel") {
   const current = processingTurn.value ?? pausedTurn.value;
   if (!current || control.value) return;

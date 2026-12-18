@@ -351,7 +351,8 @@ class HistoryStore:
         item = dict(row)
         if item.get('status') == 'interrupted' and item.get('reason_code') == 'user_cancelled':
             item['status'] = 'cancelled'
-        elif item.get('status') == 'interrupted' and item.get('reason_code') in ('user_paused', 'resume_incompatible'):
+        elif item.get('status') == 'interrupted' and item.get('reason_code') in (
+                'user_paused', 'resume_incompatible', 'resume_start_failed'):
             item['status'] = 'paused'
         return item
 
