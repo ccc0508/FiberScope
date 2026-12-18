@@ -20,7 +20,7 @@ const props = defineProps<{
   defaultOpen?: boolean;
 }>();
 
-const PREVIEW_HEIGHT = 190;
+const PREVIEW_HEIGHT = 240;
 const openCites = reactive(new Set<string>());
 const tallCites = reactive(new Set<string>());
 const highlighted = ref<string | null>(null);
@@ -72,7 +72,11 @@ const idPrefix = computed(() =>
 );
 const headingId = computed(() => `${idPrefix.value}-title`);
 
-const collapsed = (c: Citation) => tallCites.has(c.ref) && !openCites.has(c.ref);
+const canTruncate = (c: Citation) => {
+  const k = citationKind(c);
+  return k === "paper" || k === "other";
+};
+const collapsed = (c: Citation) => canTruncate(c) && tallCites.has(c.ref) && !openCites.has(c.ref);
 function toggleCite(key: string) {
   if (openCites.has(key)) openCites.delete(key);
   else openCites.add(key);
@@ -166,8 +170,10 @@ defineExpose({ focusCitation });
         >
           <div :ref="(el) => trackExcerpt(c.ref, el)" class="lit-cite-inner" :data-cite="c.ref">
             <EvidenceExcerpt
+              v-if="!(citationKind(c) === 'image' && c.visual_assets?.length)"
               :text="c.excerpt"
               :query="c.kind === 'experiment_query'"
+              :calc="c.kind === 'calculation'"
               :label="c.ref"
             />
             <div v-if="c.visual_assets?.length" class="lit-images">
@@ -176,20 +182,15 @@ defineExpose({ focusCitation });
                   :aria-label="`查看 ${image.label} 原图，PDF 第 ${image.page} 页`">
                   <img :src="imageUrl(image.sha256)" :alt="`${image.label}，PDF 第 ${image.page} 页原图`" loading="lazy" />
                 </a>
-                <figcaption>{{ image.label }} · PDF 第 {{ image.page }} 页 · 点击查看原图</figcaption>
+                <figcaption>
+                  {{ citationKind(c) === "image" ? "点击图片查看原图" : `${image.label} · 第 ${image.page} 页` }}
+                </figcaption>
               </figure>
             </div>
-            <details v-if="(c.source_chunks?.length ?? 0) > 1" class="lit-parts">
-              <summary>查看引用的原文组成（{{ c.source_chunks?.length }} 段）</summary>
-              <div v-for="part in c.source_chunks" :key="part.chunk_id">
-                <small>PDF 第 {{ pageRange(part.page_start, part.page_end) }} 页</small>
-                <EvidenceExcerpt :text="part.text" />
-              </div>
-            </details>
           </div>
         </div>
         <button
-          v-if="tallCites.has(c.ref)"
+          v-if="canTruncate(c) && tallCites.has(c.ref)"
           type="button"
           class="lit-cite-toggle"
           :aria-expanded="openCites.has(c.ref)"
@@ -205,7 +206,7 @@ defineExpose({ focusCitation });
 
 <style scoped>
 .lit-cites {
-  --lit-preview: 190px;
+  --lit-preview: 240px;
   margin-top: 22px;
   padding-top: 18px;
   border-top: 1px solid var(--line-soft);

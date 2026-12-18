@@ -18,13 +18,18 @@ const literatureSource = ts.transpile(
 ).replace('from "./urls"', `from "${urlsModule}"`).replace('from "./http"', `from "${httpModule}"`);
 const {
   LiteratureRequestError,
+  answerBlocks,
+  citationTitle,
   failureReasonMessage,
   failureReasonMessages,
   formatLiteratureError,
   literatureRequest,
+  parseCalculationExcerpt,
+  parseInline,
   parseSseFrames,
   streamLiteratureRecord,
   timeLabel,
+  viewLabel,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(literatureSource).toString("base64")}`
 );
@@ -267,4 +272,102 @@ test("streamLiteratureRecord dispatches progress and complete events across stre
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("answerBlocks parses headings, loose lists, GFM tables, quotes, code fences and inline citations safely", () => {
+  const md = [
+    "# 本地打浆转数与打浆度趋势",
+    "",
+    "数据来源：本地视图 `fiber.v_beating_analysis`，**每个转数只有 1 条观测** [1]。",
+    "",
+    "## 1. 阔叶木浆",
+    "",
+    "- 0 转 11.5 °SR [1]",
+    "",
+    "- 中段上升：*5000 转* 27.0 °SR [1]",
+    "",
+    "| 浆种 | 转数 | 打浆度 |",
+    "| :--- | ---: | :---: |",
+    "| 阔叶木 | 10000 | **46.5** [1] |",
+    "",
+    "> 注意：`2 * 3` 保持原样 <script>alert(1)</script>",
+    "",
+    "```sql",
+    "SELECT 1;",
+    "```",
+    "",
+    "---",
+  ].join("\n");
+
+  const blocks = answerBlocks(md);
+  assert.deepEqual(
+    blocks.map((b) => b.type),
+    ["heading", "paragraph", "heading", "list", "table", "quote", "code", "hr"],
+  );
+  assert.equal(blocks[0].level, 1);
+  assert.equal(blocks[0].parts[0].text, "本地打浆转数与打浆度趋势");
+  assert.equal(blocks[2].level, 2);
+  // Loose list items separated by blank line merge into one list block
+  assert.equal(blocks[3].ordered, false);
+  assert.equal(blocks[3].items.length, 2);
+  assert.ok(blocks[3].items[1].parts.some((p) => p.em && p.text === "5000 转"));
+  assert.ok(blocks[3].items[1].parts.some((p) => p.cite && p.text === "[1]"));
+  // Table preserves alignments and inline bold + citation
+  assert.deepEqual(blocks[4].alignments, ["left", "right", "center"]);
+  assert.equal(blocks[4].rows.length, 1);
+  assert.ok(blocks[4].rows[0][2].some((p) => p.strong && p.text === "46.5"));
+  assert.ok(blocks[4].rows[0][2].some((p) => p.cite && p.text === "[1]"));
+  // Inline math multiplication with spaces is not mistaken for italic, and raw HTML stays text
+  const quoteParts = blocks[5].lines[0];
+  assert.ok(quoteParts.some((p) => p.code && p.text === "2 * 3"));
+  assert.ok(quoteParts.some((p) => !p.code && p.text.includes("<script>")));
+  assert.equal(blocks[6].lang, "sql");
+  assert.equal(blocks[6].text, "SELECT 1;");
+
+  // Plain multiplication outside backticks stays literal
+  const mulParts = parseInline("计算 2 * 3 = 6");
+  assert.equal(mulParts.some((p) => p.em), false);
+});
+
+test("citationTitle and parseCalculationExcerpt streamline all citation kinds", () => {
+  assert.equal(viewLabel("fiber.v_beating_analysis"), "打浆实验数据");
+  assert.equal(
+    citationTitle({
+      kind: "experiment_query",
+      document_id: "",
+      filename: "实验数据库查询 · fiber.v_beating_analysis",
+    }),
+    "打浆实验数据",
+  );
+  assert.equal(
+    citationTitle({
+      kind: "source_text",
+      document_id: "doc1",
+      filename: "Li-2020-PFI-refining.pdf",
+    }),
+    "Li-2020-PFI-refining",
+  );
+  assert.equal(
+    citationTitle({
+      kind: "calculation",
+      document_id: "",
+      filename: "计算结果（非论文原文）",
+    }),
+    "派生计算（非论文原文）",
+  );
+  assert.deepEqual(
+    parseCalculationExcerpt(
+      "初值：40；终值：50；单位：N·m/g；差值：10；相对变化：25%。公式：(final-initial)/initial*100",
+    ),
+    {
+      items: [
+        { label: "初值", value: "40" },
+        { label: "终值", value: "50" },
+        { label: "单位", value: "N·m/g" },
+        { label: "差值", value: "10" },
+        { label: "相对变化", value: "25%" },
+      ],
+      formula: "(final-initial)/initial*100",
+    },
+  );
 });

@@ -575,6 +575,7 @@ load();
               </button>
             </div>
           </div>
+          <p class="lit-chat-disclaimer">回答依据本地文献与实验数据库，引用用于追溯来源，不替代研究结论与适用条件判断。</p>
         </form>
       </section>
     </div>
@@ -927,6 +928,13 @@ load();
   flex-shrink: 0;
   min-height: 34px;
   padding: 0 14px;
+}
+.lit-chat-disclaimer {
+  margin: 7px 2px 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+  text-align: center;
 }
 
 .lit-badge {

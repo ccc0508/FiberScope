@@ -343,52 +343,49 @@ export async function streamLiteratureRecord(
 }
 
 /* ---------------------------------------------------------------- answer text */
-/** One inline run of an answer line: plain text, **bold**, `code` or a [n] citation token. */
+/** One inline run of an answer line: plain text, **bold**, *italic*, `code` or a [n] citation token. */
 export interface AnswerPart {
   text: string;
   strong?: boolean;
+  em?: boolean;
   code?: boolean;
   /** a "[n]" token; the page decides whether it matches a citation */
   cite?: boolean;
   /** closing punctuation right after a citation ("。", "；"), kept on the same line as it */
   after?: string;
 }
-export interface AnswerBlock {
-  /** the whole line is bold, e.g. "**1. 数据库结果**": shown as a small section lead */
-  lead: boolean;
+
+export interface AnswerListItem {
   parts: AnswerPart[];
+  indent: number;
 }
 
+export type AnswerBlock =
+  | { type: "heading"; level: 1 | 2 | 3 | 4; parts: AnswerPart[] }
+  | { type: "paragraph"; lines: AnswerPart[][] }
+  | { type: "list"; ordered: boolean; start: number; items: AnswerListItem[] }
+  | {
+      type: "table";
+      headers: AnswerPart[][];
+      alignments: ("left" | "center" | "right")[];
+      rows: AnswerPart[][][];
+    }
+  | { type: "quote"; lines: AnswerPart[][] }
+  | { type: "code"; lang: string; text: string }
+  | { type: "hr" };
+
 const CITE_TOKEN = /(\[\d+\])/;
-const citeParts = (text: string, strong?: boolean): AnswerPart[] =>
+const citeParts = (text: string, flags: { strong?: boolean; em?: boolean } = {}): AnswerPart[] =>
   text
     .split(CITE_TOKEN)
     .filter(Boolean)
-    .map((t) => ({ text: t, ...(strong ? { strong } : {}), ...(/^\[\d+\]$/.test(t) ? { cite: true } : {}) }));
+    .map((t) => ({
+      text: t,
+      ...(flags.strong ? { strong: true } : {}),
+      ...(flags.em ? { em: true } : {}),
+      ...(/^\[\d+\]$/.test(t) ? { cite: true } : {}),
+    }));
 
-/**
- * Split an answer into lines and inline runs, without ever producing HTML: **bold** and
- * `code` become flags on text runs, which the template renders through interpolation.
- * An unmatched ** or ` stays literal text.
- */
-export function answerBlocks(answer: string): AnswerBlock[] {
-  return answer
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => {
-      const whole = /^\s*\*\*([^*\n]+?)\*\*\s*$/.exec(line);
-      if (whole) return { lead: true, parts: citeParts(whole[1]!) };
-      const parts = line
-        .split(/(\*\*[^*\n]+?\*\*|`[^`\n]+`)/)
-        .filter(Boolean)
-        .flatMap((seg): AnswerPart[] => {
-          if (/^\*\*[^*\n]+?\*\*$/.test(seg)) return citeParts(seg.slice(2, -2), true);
-          if (/^`[^`\n]+`$/.test(seg)) return [{ text: seg.slice(1, -1), code: true }];
-          return citeParts(seg);
-        });
-      return { lead: false, parts: glueClosers(parts) };
-    });
-}
 /* A citation chip is an atomic inline, so a browser may break right after it and start the
    next line with "。". Move such closing punctuation into the citation part. */
 const CLOSERS = /^[。，、；：！？）】」』”’》,.;:!?)\]]+/;
@@ -410,6 +407,207 @@ function glueClosers(parts: AnswerPart[]): AnswerPart[] {
     out.push(part);
   }
   return out;
+}
+
+/**
+ * Parse inline Markdown (`code`, **bold**, *italic*, [n] citations) into safe text runs
+ * without ever emitting HTML. Unmatched markers stay literal text.
+ */
+export function parseInline(text: string): AnswerPart[] {
+  const tokens = text.split(/(`[^`\n]+`|\*\*[^*\n]+?\*\*|\*(?!\s)[^*\n]+?(?<!\s)\*)/).filter(Boolean);
+  const parts = tokens.flatMap((seg): AnswerPart[] => {
+    if (/^`[^`\n]+`$/.test(seg)) return [{ text: seg.slice(1, -1), code: true }];
+    if (/^\*\*[^*\n]+?\*\*$/.test(seg)) return citeParts(seg.slice(2, -2), { strong: true });
+    if (/^\*(?!\s)[^*\n]+?(?<!\s)\*$/.test(seg)) return citeParts(seg.slice(1, -1), { em: true });
+    return citeParts(seg);
+  });
+  return glueClosers(parts);
+}
+
+const HEADING_RE = /^\s*(#{1,4})\s+(.+?)\s*#*\s*$/;
+const WHOLE_BOLD_RE = /^\s*\*\*([^*\n]+?)\*\*\s*$/;
+const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+const FENCE_RE = /^\s*```([a-zA-Z0-9_+-]*)\s*$/;
+const UNORDERED_RE = /^(\s*)[-*•]\s+(.+)$/;
+const ORDERED_RE = /^(\s*)(\d+)[.)]\s+(.+)$/;
+const QUOTE_RE = /^\s*>\s?(.*)$/;
+const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let current = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i++;
+    } else if (trimmed[i] === "|") {
+      cells.push(current.trim());
+      current = "";
+    } else {
+      current += trimmed[i];
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableAlignments(line: string): ("left" | "center" | "right")[] {
+  return splitTableRow(line).map((cell) => {
+    const c = cell.trim();
+    const left = c.startsWith(":");
+    const right = c.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    return "left";
+  });
+}
+
+function isTableStart(lines: string[], index: number): boolean {
+  if (index + 1 >= lines.length) return false;
+  const header = lines[index]!;
+  const sep = lines[index + 1]!;
+  return header.includes("|") && TABLE_SEP_RE.test(sep);
+}
+
+function isBlockBoundary(lines: string[], index: number): boolean {
+  const line = lines[index]!;
+  if (!line.trim()) return true;
+  if (FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line)) return true;
+  if (UNORDERED_RE.test(line) || ORDERED_RE.test(line) || QUOTE_RE.test(line)) return true;
+  if (WHOLE_BOLD_RE.test(line) || isTableStart(lines, index)) return true;
+  return false;
+}
+
+/**
+ * Parse a Markdown answer into safe structured blocks (headings, lists, tables, quotes,
+ * fenced code, horizontal rules, and paragraphs) without ever producing raw HTML.
+ */
+export function answerBlocks(answer: string): AnswerBlock[] {
+  const lines = answer.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const blocks: AnswerBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    const fence = FENCE_RE.exec(line);
+    if (fence) {
+      const lang = fence[1] ?? "";
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i]!)) {
+        codeLines.push(lines[i]!);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push({ type: "code", lang, text: codeLines.join("\n") });
+      continue;
+    }
+
+    // ATX heading (# ... ####)
+    const heading = HEADING_RE.exec(line);
+    if (heading) {
+      const level = Math.min(4, Math.max(1, heading[1]!.length)) as 1 | 2 | 3 | 4;
+      blocks.push({ type: "heading", level, parts: parseInline(heading[2]!.trim()) });
+      i++;
+      continue;
+    }
+
+    // Horizontal rule
+    if (HR_RE.test(line)) {
+      blocks.push({ type: "hr" });
+      i++;
+      continue;
+    }
+
+    // Whole-line bold section lead (legacy style, e.g. "**1. 数据库结果**")
+    const wholeBold = WHOLE_BOLD_RE.exec(line);
+    if (wholeBold) {
+      blocks.push({ type: "heading", level: 3, parts: parseInline(wholeBold[1]!.trim()) });
+      i++;
+      continue;
+    }
+
+    // GFM pipe table
+    if (isTableStart(lines, i)) {
+      const headers = splitTableRow(lines[i]!).map((cell) => parseInline(cell));
+      const alignments = parseTableAlignments(lines[i + 1]!);
+      const rows: AnswerPart[][][] = [];
+      i += 2;
+      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|") && !FENCE_RE.test(lines[i]!)) {
+        const rawCells = splitTableRow(lines[i]!);
+        while (rawCells.length < headers.length) rawCells.push("");
+        rows.push(rawCells.slice(0, headers.length).map((cell) => parseInline(cell)));
+        i++;
+      }
+      blocks.push({ type: "table", headers, alignments, rows });
+      continue;
+    }
+
+    // Blockquote
+    if (QUOTE_RE.test(line)) {
+      const quoteLines: AnswerPart[][] = [];
+      while (i < lines.length) {
+        const q = QUOTE_RE.exec(lines[i]!);
+        if (!q) break;
+        if (q[1]!.trim()) quoteLines.push(parseInline(q[1]!.trim()));
+        i++;
+      }
+      if (quoteLines.length) blocks.push({ type: "quote", lines: quoteLines });
+      continue;
+    }
+
+    // Unordered or ordered list (merges loose items separated by blank lines)
+    const unorderedMatch = UNORDERED_RE.exec(line);
+    const orderedMatch = !unorderedMatch ? ORDERED_RE.exec(line) : null;
+    if (unorderedMatch || orderedMatch) {
+      const ordered = Boolean(orderedMatch);
+      const start = orderedMatch ? Math.max(1, Number.parseInt(orderedMatch[2]!, 10) || 1) : 1;
+      const items: AnswerListItem[] = [];
+      while (i < lines.length) {
+        const cur = lines[i]!;
+        const match = ordered ? ORDERED_RE.exec(cur) : UNORDERED_RE.exec(cur);
+        if (match) {
+          const spaces = match[1]!.length;
+          const content = ordered ? match[3]! : match[2]!;
+          items.push({ parts: parseInline(content.trim()), indent: Math.min(2, Math.floor(spaces / 2)) });
+          i++;
+          continue;
+        }
+        // Loose list: peek past blank lines to see if the same list continues
+        if (!cur.trim()) {
+          let lookahead = i + 1;
+          while (lookahead < lines.length && !lines[lookahead]!.trim()) lookahead++;
+          const nextLine = lines[lookahead];
+          if (nextLine && (ordered ? ORDERED_RE.test(nextLine) : UNORDERED_RE.test(nextLine))) {
+            i = lookahead;
+            continue;
+          }
+        }
+        break;
+      }
+      blocks.push({ type: "list", ordered, start, items });
+      continue;
+    }
+
+    // Paragraph (consecutive plain prose lines)
+    const paraLines: AnswerPart[][] = [];
+    while (i < lines.length && !isBlockBoundary(lines, i)) {
+      paraLines.push(parseInline(lines[i]!.trim()));
+      i++;
+    }
+    if (paraLines.length) blocks.push({ type: "paragraph", lines: paraLines });
+  }
+
+  return blocks;
 }
 
 /* ---------------------------------------------------------------- citations */
@@ -435,12 +633,75 @@ export function citationKind(c: Pick<Citation, "kind" | "document_id">): Citatio
       return c.document_id ? "paper" : "other";
   }
 }
-/** The citation's title without a repeated kind prefix ("实验数据库查询 · fiber.v_x" → "fiber.v_x"). */
+export const VIEW_LABELS: Record<string, string> = {
+  v_sample_overview: "规范样本总览",
+  v_beating_analysis: "打浆实验数据",
+  v_blend_analysis: "复配实验数据",
+  v_fiber_paper_analysis: "纤维与成纸性能数据",
+  v_recycled_cycle_summary: "再生循环汇总数据",
+  v_recycled_cycle_detail: "再生循环明细数据",
+  v_recycled_data_quality: "再生数据质量核查",
+  v_data_lineage: "实验数据溯源记录",
+};
+
+/** Map internal PostgreSQL view identifiers (e.g. "fiber.v_beating_analysis") to Chinese dataset titles. */
+export function viewLabel(raw: string): string {
+  const cleaned = raw.trim().replace(/^fiber\./i, "");
+  return VIEW_LABELS[cleaned] ?? (cleaned || "实验数据集");
+}
+
+/** Human-friendly citation title without redundant kind prefixes, internal view names, or raw .pdf extension. */
 export function citationTitle(c: Pick<Citation, "kind" | "document_id" | "filename">): string {
-  const prefix = `${citationKinds[citationKind(c)]} · `;
-  return c.filename.startsWith(prefix) && c.filename.length > prefix.length
-    ? c.filename.slice(prefix.length)
-    : c.filename;
+  const kind = citationKind(c);
+  const prefix = `${citationKinds[kind]} · `;
+  const stripped =
+    c.filename.startsWith(prefix) && c.filename.length > prefix.length
+      ? c.filename.slice(prefix.length)
+      : c.filename;
+  if (kind === "db") {
+    const labels = stripped
+      .split(/[,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(viewLabel);
+    const unique = Array.from(new Set(labels));
+    return unique.length ? unique.join(" · ") : "实验数据集";
+  }
+  if (kind === "calc") {
+    if (stripped.startsWith("计算结果")) return "派生计算（非论文原文）";
+    return stripped || "派生计算（非论文原文）";
+  }
+  if (kind === "paper") {
+    return stripped.replace(/\.pdf$/i, "");
+  }
+  return stripped;
+}
+
+export interface CalculationExcerpt {
+  items: { label: string; value: string }[];
+  formula: string | null;
+}
+
+/** Parse calculation citation text ("初值：...；终值：...。公式：...") into structured display parts. */
+export function parseCalculationExcerpt(text: string): CalculationExcerpt | null {
+  if (!text || !text.includes("初值：")) return null;
+  const [bodyPart, formulaPart] = text.split(/[。.]\s*公式[：:]/);
+  if (!bodyPart) return null;
+  const items: { label: string; value: string }[] = [];
+  for (const seg of bodyPart.split(/[；;]+/)) {
+    const idx = seg.indexOf("：");
+    if (idx <= 0) continue;
+    const label = seg.slice(0, idx).trim();
+    const value = seg.slice(idx + 1).trim();
+    if (label && value && value !== "None" && value !== "None%") {
+      items.push({ label, value });
+    }
+  }
+  if (!items.length) return null;
+  return {
+    items,
+    formula: formulaPart?.trim() || null,
+  };
 }
 /** "4" or "3–4" */
 export const pageRange = (start: number, end: number) => (end !== start ? `${start}–${end}` : `${start}`);
