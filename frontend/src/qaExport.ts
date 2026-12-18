@@ -99,20 +99,7 @@ export function researchNote(turns: HistoryRecord[], title: string): string {
     sections.join("\n\n---\n\n") + "\n";
 }
 
-export function conversationCsv(turns: HistoryRecord[]): string {
-  return csv([
-    ["对话编号", "轮次", "提问时间", "问题", "回答", "引用数量", "引用来源", "耗时 (ms)", "状态"],
-    ...turns.map((t, i) => [
-      t.conversation_id ?? t.id, t.turn_index ?? i + 1, t.created_at, t.question, t.result?.answer,
-      t.result?.citations.length ?? 0, t.result?.citations.map(c => c.ref + " " + evidenceTitle(c)).join("\n"),
-      t.latency_ms, stateNames[t.status],
-    ]),
-  ]);
-}
-
-export function downloadTurns(turns: HistoryRecord[], title: string, format: "md" | "csv") {
-  const markdown = format === "md";
-  const data = markdown ? researchNote(turns, title) : conversationCsv(turns);
-  const mime = markdown ? "text/markdown" : "text/csv";
-  saveBlob(new Blob([data], { type: mime + ";charset=utf-8" }), filename(title) + "." + format);
+export function downloadResearchNote(turns: HistoryRecord[], title: string) {
+  const note = new Blob([researchNote(turns, title)], { type: "text/markdown;charset=utf-8" });
+  saveBlob(note, filename(title) + ".md");
 }

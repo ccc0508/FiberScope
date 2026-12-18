@@ -395,11 +395,13 @@ async function testLiteratureRoute(context) {
     assert.match(await downloadText("下载 CSV"), /72\.5/);
     const note = await downloadText("整段笔记");
     assert.ok(note.includes("[1-1]") && note.includes("[2-2]") && note.includes("PFI_Beating_Cellulose.pdf"));
-    assert.match(await downloadText("对话 CSV"), /针叶木纤维平均长度/);
+    assert.equal(await page.locator(".thread-exports button").filter({ hasText: /CSV/ }).count(), 0);
     await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
     await page.locator("#lit-turn-rec-2").getByRole("button", { name: "复制 Markdown" }).click();
     assert.match(await page.getByLabel("手动复制回答").inputValue(), /参考来源/);
     await page.locator(".lh-more").click();
+    await page.getByRole("button", { name: "导出科研笔记" }).waitFor();
+    assert.equal(await page.locator(".lh-actions button").filter({ hasText: /CSV/ }).count(), 0);
     await page.getByRole("button", { name: "重命名" }).click();
     await page.getByLabel("对话名称").fill("打浆机理");
     await page.getByRole("button", { name: "保存名称" }).click();

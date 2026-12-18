@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Download, MessageSquarePlus, RefreshCw, Send, Sparkles, Square } from "lucide-vue-next";
-import { downloadTurns } from "../qaExport";
+import { downloadResearchNote } from "../qaExport";
 import { get } from "../api";
 import { isGarden, reducedMotion } from "../mode";
 import PageHeader from "../components/PageHeader.vue";
@@ -535,11 +535,8 @@ load();
             <span class="lit-chat-hint">{{ inConversation ? "自动参考近 4 轮已完成问答" : "文献与实验数据联合问答" }}</span>
           </div>
           <div v-if="inConversation" class="thread-exports">
-            <button type="button" title="导出整段对话为 Markdown" @click="downloadTurns(turns, conversationTitle, 'md')">
+            <button type="button" title="导出整段对话为 Markdown" @click="downloadResearchNote(turns, conversationTitle)">
               <Download :size="14" />整段笔记
-            </button>
-            <button type="button" title="导出整段对话为 CSV" @click="downloadTurns(turns, conversationTitle, 'csv')">
-              对话 CSV
             </button>
           </div>
           <button
