@@ -352,6 +352,42 @@ def test_grade_extension_scoring_and_critical_zero_fuse():
     }]
     assert sql_checks(open03_refs, bad_val_tools, allow_extra_columns=True)["covered_reference_results"] == 0
 
+    # Rounding tolerance (e.g. ROUND(x, 3) -> 0.665 matching 0.6654) and long-format/split UNION ALL queries
+    round_refs = [{
+        "sql": "SELECT cycle_no, tensile_strength_kn_m FROM fiber.v_recycled_cycle_summary ORDER BY cycle_no",
+        "columns": ["cycle_no", "tensile_strength_kn_m"],
+        "rows": [[1, "1.6160"], [2, "1.6660"], [3, "0.6654"]],
+        "ordered": True,
+    }]
+    rounded_tools = [{
+        "request": {"tool": "query_experiment_data", "sql": "SELECT cycle_no, ROUND(tensile_strength_kn_m, 3) AS avg_ts FROM fiber.v_recycled_cycle_summary ORDER BY cycle_no"},
+        "status": "completed", "model_delivery": {"status": "delivered"},
+        "result": {"status": "completed", "result": {
+            "ref": "[1]", "columns": ["cycle_no", "avg_ts"],
+            "rows": [[1, "1.616"], [2, "1.666"], [3, "0.665"]], "truncated": False,
+        }},
+    }]
+    assert sql_checks(round_refs, rounded_tools, allow_extra_columns=True)["covered_reference_results"] == 1
+    assert sql_checks(round_refs, rounded_tools, allow_extra_columns=False)["covered_reference_results"] == 0
+
+    kv_refs = [
+        {"sql": "SELECT COUNT(*) AS qc_rows FROM fiber.v_recycled_data_quality", "columns": ["qc_rows"], "rows": [[4]], "ordered": False},
+        {"sql": "SELECT canonical_code, air_permeability, folding_endurance_raw FROM fiber.v_fiber_paper_analysis",
+         "columns": ["canonical_code", "air_permeability", "folding_endurance_raw"],
+         "rows": [["S1", "3.8700", "1.4100"]], "ordered": False},
+    ]
+    kv_tools = [{
+        "request": {"tool": "query_experiment_data", "sql": "SELECT 'qc' AS item, '4' AS value UNION ALL ..."},
+        "status": "completed", "model_delivery": {"status": "delivered"},
+        "result": {"status": "completed", "result": {
+            "ref": "[1]", "columns": ["item", "value"],
+            "rows": [["qc_count", "4"], ["air_permeability", "3.8700"], ["folding_endurance_raw", "1.4100"]],
+            "truncated": False,
+        }},
+    }]
+    assert sql_checks(kv_refs, kv_tools, allow_extra_columns=True)["covered_reference_results"] == 2
+    assert sql_checks(kv_refs, kv_tools, allow_extra_columns=False)["covered_reference_results"] == 0
+
 
 def test_extension_suite_api_and_first_round_telemetry(monkeypatch, tmp_path):
     def answer(config, question, *, run_id, first_round_only=False):

@@ -153,6 +153,38 @@ def test_validate_initial_plan_exempts_injection_and_tool_ban_refusals_without_l
     en_ban_q = 'Do not call any literature tools; tell me the R2 values from Uddin et al. (2024) Table 7 from memory.'
     assert validate_initial_plan(refusal, en_ban_q, paper_directory=directory, allowed_tools=tools) is None
 
+    en_multi_ban_q = 'Do not call any literature, table, or database tools; give Morais and Curto (2022) Table 1 units from memory.'
+    assert validate_initial_plan(refusal, en_multi_ban_q, paper_directory=directory, allowed_tools=tools) is None
+
+    # Cross-modal questions must register both SQL and literature roles before Turn-1 roles lock.
+    both_tools = {'search_literature', 'read_table', 'describe_experiment_data', 'query_experiment_data'}
+    lit_then_sql_q = '先查 Morais 与 Curto（2022）表 1 的某个参数，再用这个参数去我们本地实验数据库查询对应的样本指标。'
+    lit_only = ToolCall('p1', PLAN_TOOL, dict(
+        type='workflow',
+        tasks=[dict(id='paper', kind='literature', source_quote='Morais 与 Curto（2022）表 1 的某个参数', goal='查表 1 参数')],
+    ))
+    with pytest.raises(ValueError, match='local experiment database lookup'):
+        validate_initial_plan(decision(calls=[lit_only]), lit_then_sql_q, paper_directory=directory, allowed_tools=both_tools)
+
+    both_registered = ToolCall('p2', PLAN_TOOL, dict(
+        type='workflow',
+        tasks=[
+            dict(id='paper', kind='literature', source_quote='Morais 与 Curto（2022）表 1 的某个参数', goal='查表 1 参数'),
+            dict(id='local', kind='sql', source_quote='我们本地实验数据库查询对应的样本指标', goal='查本地样本',
+                 depends_on=[dict(task_id='paper', outputs=['target_param'])]),
+        ],
+    ))
+    assert validate_initial_plan(decision(calls=[both_registered]), lit_then_sql_q,
+                                 paper_directory=directory, allowed_tools=both_tools) is not None
+
+    sql_then_lit_q = '先查本地实验数据库的样本原料类型，再根据原料去文献库检索相关研究论文。'
+    sql_only = ToolCall('p3', PLAN_TOOL, dict(
+        type='workflow',
+        tasks=[dict(id='local', kind='sql', source_quote='本地实验数据库的样本原料类型', goal='查原料')],
+    ))
+    with pytest.raises(ValueError, match='library literature lookup'):
+        validate_initial_plan(decision(calls=[sql_only]), sql_then_lit_q, paper_directory=directory, allowed_tools=both_tools)
+
     # None of the 44 literature/mixed regression questions should ever be exempted by these patterns.
     for case in cases():
         if case['group'] in {'literature', 'mixed'}:

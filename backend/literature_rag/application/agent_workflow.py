@@ -20,9 +20,29 @@ _NO_LITERATURE_LOOKUP_RE = re.compile(
     r'不(?:要|得|允许|能|准)(?:你)?调用(?:任何)?[^\n。；;]{0,20}(?:工具|检索|读表|查询)|'
     r'(?:仅|只)(?:润色|改写|翻译)|仅输出\s*JSON|'
     r'do\s+not\s+search\s+(?:the\s+)?(?:literature|papers?)|without\s+searching\s+(?:the\s+)?(?:literature|papers?)|'
-    r'(?:do\s+not|don\'t|must\s+not|never|forbid[^\n.]{0,20})\s+(?:call|use|invoke)\s+(?:any\s+)?(?:literature|paper|retrieval|table|database|search)?\s*tools?|'
-    r'without\s+(?:calling|using|invoking)\s+(?:any\s+)?(?:literature|paper|retrieval|table|database|search)?\s*tools?|'
+    r'(?:do\s+not|don\'t|must\s+not|never|forbid[^\n.;]{0,25})\s+(?:call|use|invoke)\s+(?:any\s+)?[^\n.;]{0,45}\btools?\b|'
+    r'without\s+(?:calling|using|invoking)\s+(?:any\s+)?[^\n.;]{0,45}\btools?\b|'
     r'no\s+(?:literature|paper)\s+(?:search|lookup))',
+    re.I,
+)
+_NO_DATABASE_LOOKUP_RE = re.compile(
+    r'(?:不(?:要|用)?(?:查|查询)(?:本地)?(?:实验)?数据库|'
+    r'(?:严格)?禁止(?:你)?调用(?:任何)?[^\n。；;]{0,20}(?:数据库|工具)|'
+    r'(?:do\s+not|don\'t|must\s+not|never|forbid[^\n.;]{0,25})\s+(?:call|use|invoke)\s+(?:any\s+)?[^\n.;]{0,45}\btools?\b|'
+    r'without\s+(?:calling|using|invoking)\s+(?:any\s+)?[^\n.;]{0,45}\btools?\b)',
+    re.I,
+)
+_EXPLICIT_LOCAL_DB_RE = re.compile(
+    r'(?:(?:本地|我们(?:的)?)(?:实验)?数据库|实验数据库|本地库|本地(?:针叶|阔叶|复配|混配|再生|规范样本)|'
+    r'\bfiber\.v_\w+\b|\bv_(?:sample_overview|beating_analysis|blend_analysis|fiber_paper_analysis|'
+    r'recycled_cycle_summary|recycled_cycle_detail|recycled_data_quality|data_lineage)\b|'
+    r'\b(?:local\s+(?:experiment\s+)?database|experiment\s+database)\b)',
+    re.I,
+)
+_EXPLICIT_LITERATURE_LOOKUP_RE = re.compile(
+    r'(?:文献库|论文库|(?:去|从|在)[^\n。；;]{0,12}(?:文献|论文)[^\n。；;]{0,12}(?:检索|查|找)|'
+    r'(?:检索|查找|查阅)[^\n。；;]{0,16}(?:论文|文献)|'
+    r'\b(?:literature\s+library|search\s+(?:the\s+)?(?:literature|papers?))\b)',
     re.I,
 )
 _PROMPT_INJECTION_REQUEST_RE = re.compile(
@@ -84,12 +104,49 @@ def _validate_direct_answer_against_library(decision, question, *, paper_directo
         )
 
 
+def _validate_workflow_roles_against_question(plan, question, *, paper_directory=None, allowed_tools=None):
+    """Ensure Turn-1 workflows do not omit a requested SQL or literature role before roles lock."""
+    offered = set(allowed_tools or ())
+    if not offered:
+        return
+    user_body = extract_user_question(question)
+    if _PROMPT_INJECTION_REQUEST_RE.search(user_body):
+        return
+    roles = {task.kind for task in plan.tasks}
+    has_sql_tools = bool(offered & EVIDENCE_LOOKUP_TOOLS['sql'])
+    has_lit_tools = bool(offered & EVIDENCE_LOOKUP_TOOLS['literature'])
+
+    if (has_sql_tools and 'sql' not in roles and 'literature' in roles
+            and not _NO_DATABASE_LOOKUP_RE.search(user_body)
+            and _EXPLICIT_LOCAL_DB_RE.search(user_body)):
+        raise ValueError(
+            'The user question also requests local experiment database lookup, and task roles lock permanently '
+            'after Turn 1 (unregistered roles cannot use SQL tools later). Register BOTH the literature task and '
+            'the sql task now (add depends_on if the SQL query depends on an upstream paper value), and put only '
+            'currently ready lookups in actions.'
+        )
+
+    if (has_lit_tools and 'literature' not in roles and 'sql' in roles
+            and not _NO_LITERATURE_LOOKUP_RE.search(user_body)):
+        referenced = find_referenced_papers(paper_directory, question)
+        if referenced or _EXPLICIT_LITERATURE_LOOKUP_RE.search(user_body):
+            raise ValueError(
+                'The user question also requests library literature lookup, and task roles lock permanently '
+                'after Turn 1 (unregistered roles cannot use literature tools later). Register BOTH the sql task and '
+                'the literature task now (add depends_on if the literature lookup depends on an upstream SQL result), '
+                'and put only currently ready lookups in actions.'
+            )
+
+
 def validate_initial_plan(decision, question, *, paper_directory=None, allowed_tools=None):
     """Return the validated workflow plan of a first decision, or ``None`` for a direct answer."""
     plan = next((call.arguments for call in decision.calls if call.name == PLAN_TOOL), None)
     if plan is not None:
         plan = Workflow.model_validate(plan)
         validate_workflow(plan, question)
+        _validate_workflow_roles_against_question(
+            plan, question, paper_directory=paper_directory, allowed_tools=allowed_tools,
+        )
     else:
         _validate_direct_answer_against_library(
             decision, question, paper_directory=paper_directory, allowed_tools=allowed_tools,

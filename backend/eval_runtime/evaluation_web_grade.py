@@ -3,7 +3,7 @@
 import json
 import sys
 from collections import Counter
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 import httpx
@@ -183,18 +183,66 @@ def grade_holdout(payload, config, post):
                 decisions=answers, model=body["model"], usage=jev.usage(body))
 
 
-def normalized_row(row):
+def normalized_row(row, *, parse_int_strings=False):
     values = []
     for cell in row:
         if isinstance(cell, (int, float, str)) and not isinstance(cell, bool):
             try:
-                number = Decimal(str(cell))
-                if number.is_finite() and (not isinstance(cell, str) or "." in cell):
-                    cell = ("number", number.normalize())
+                text = cell.strip() if isinstance(cell, str) else str(cell)
+                if not isinstance(cell, str) or "." in text or (parse_int_strings and text.lstrip("-").isdigit()):
+                    number = Decimal(text)
+                    if number.is_finite():
+                        cell = ("number", number.normalize())
             except InvalidOperation:
                 pass
         values.append(cell)
     return tuple(values)
+
+
+def _cells_match(expected_cell, actual_cell, *, allow_rounding=False):
+    if expected_cell == actual_cell:
+        return True
+    if (allow_rounding and isinstance(expected_cell, tuple) and isinstance(actual_cell, tuple)
+            and len(expected_cell) == 2 and len(actual_cell) == 2
+            and expected_cell[0] == "number" and actual_cell[0] == "number"):
+        exp_val, act_val = expected_cell[1], actual_cell[1]
+        act_exp = act_val.as_tuple().exponent
+        if isinstance(act_exp, int) and act_exp <= -2:
+            step = Decimal(10) ** act_exp
+            try:
+                if exp_val.quantize(step, rounding=ROUND_HALF_UP) == act_val:
+                    return True
+            except InvalidOperation:
+                pass
+            if abs(exp_val - act_val) <= Decimal("0.5") * step:
+                return True
+    return False
+
+
+def _rows_equal(expected_row, actual_row, *, allow_rounding=False):
+    if not allow_rounding:
+        return expected_row == actual_row
+    return len(expected_row) == len(actual_row) and all(
+        _cells_match(e, a, allow_rounding=True) for e, a in zip(expected_row, actual_row)
+    )
+
+
+def _rows_cover(expected_rows, candidate_rows, *, ordered, allow_rounding=False):
+    if not expected_rows:
+        return candidate_rows == []
+    if ordered:
+        remaining = iter(candidate_rows)
+        return all(any(_rows_equal(row, candidate, allow_rounding=allow_rounding) for candidate in remaining)
+                   for row in expected_rows)
+    if not allow_rounding:
+        return not (Counter(expected_rows) - Counter(candidate_rows))
+    pool = list(candidate_rows)
+    for row in expected_rows:
+        idx = next((i for i, cand in enumerate(pool) if _rows_equal(row, cand, allow_rounding=True)), None)
+        if idx is None:
+            return False
+        pool.pop(idx)
+    return True
 
 
 def _project_columns(output_columns, reference_columns):
@@ -217,13 +265,54 @@ def _project_columns(output_columns, reference_columns):
     return indices
 
 
-def _rows_cover(expected_rows, candidate_rows, *, ordered):
-    if not expected_rows:
-        return candidate_rows == []
-    if ordered:
-        remaining = iter(candidate_rows)
-        return all(any(candidate == row for candidate in remaining) for row in expected_rows)
-    return not (Counter(expected_rows) - Counter(candidate_rows))
+def _single_row_long_or_split_cover(out_cols, ref_cols, expected_row, output_rows):
+    """Support single-row reference queries answered via UNION ALL long-format (metric/value)
+    or split rows sharing the same entity across columns."""
+    if not output_rows or not expected_row:
+        return False
+    norm_output = [normalized_row(row, parse_int_strings=True) for row in output_rows]
+    out_lower = [str(col).strip().lower() for col in out_cols]
+    all_cells = [cell for row in norm_output for cell in row]
+
+    # Case 1: 1-column scalar (e.g. SELECT COUNT(*) -> [[4]]) represented as a metric/value row.
+    if len(expected_row) == 1:
+        target = expected_row[0]
+        return any(_cells_match(target, cell, allow_rounding=True) for cell in all_cells)
+
+    # Case 2: Split UNION ALL rows where every reference column exists by name and its expected value
+    # appears in that column across the rows (e.g., blend row + lineage row for the same sample).
+    col_indices = _project_columns(out_cols, ref_cols)
+    if col_indices is not None:
+        if all(
+            any(_cells_match(exp_val, row[col_idx], allow_rounding=True) for row in norm_output)
+            for exp_val, col_idx in zip(expected_row, col_indices)
+        ):
+            return True
+
+    # Case 3: Key-value / metric-value long table (e.g. ['item', 'value'] with rows like
+    # ['air_permeability', '3.8700'], ['folding_endurance_raw', '1.4100']).
+    # Require every non-identifier (numeric or named metric) reference column to match a row whose
+    # label contains the reference column name AND another cell in that same row matches the expected value.
+    if 2 <= len(out_cols) <= 4:
+        matched_named = 0
+        expected_named = 0
+        for ref_col, exp_val in zip(ref_cols, expected_row):
+            if exp_val is None:
+                continue
+            ref_key = str(ref_col).strip().lower()
+            if isinstance(exp_val, str) and ref_key in {"canonical_code", "sample_id", "block_code", "material_code"}:
+                continue
+            expected_named += 1
+            hit = any(
+                any(isinstance(c, str) and ref_key in c.strip().lower() for c in row)
+                and any(_cells_match(exp_val, c, allow_rounding=True) for c in row)
+                for row in norm_output
+            )
+            if hit:
+                matched_named += 1
+        if expected_named > 0 and matched_named == expected_named:
+            return True
+    return False
 
 
 def _project_rows_by_value_fallback(out_cols, ref_cols, expected_rows, output_rows, *, ordered):
@@ -231,22 +320,27 @@ def _project_rows_by_value_fallback(out_cols, ref_cols, expected_rows, output_ro
     find one consistent injective column projection across all rows that covers expected_rows."""
     if not expected_rows or not output_rows or len(out_cols) < len(ref_cols) or len(ref_cols) > 8 or len(out_cols) > 32:
         return False
-    norm_output = [normalized_row(row) for row in output_rows]
-    col_value_sets = [{row[i] for row in norm_output} for i in range(len(out_cols))]
+    norm_output = [normalized_row(row, parse_int_strings=True) for row in output_rows]
+    col_values = [[row[i] for row in norm_output] for i in range(len(out_cols))]
     out_lower = [str(col).strip().lower() for col in out_cols]
+
+    def col_covers(col_idx, need_vals):
+        vals = col_values[col_idx]
+        return all(any(_cells_match(need, cand, allow_rounding=True) for cand in vals) for need in need_vals)
+
     candidates = []
     for ref_idx, ref_col in enumerate(ref_cols):
         need_vals = {row[ref_idx] for row in expected_rows}
         ref_key = str(ref_col).strip().lower()
-        exact = [i for i, name in enumerate(out_lower) if name == ref_key and need_vals <= col_value_sets[i]]
+        exact = [i for i, name in enumerate(out_lower) if name == ref_key and col_covers(i, need_vals)]
         if exact:
             candidates.append(exact)
             continue
-        substr = [i for i, name in enumerate(out_lower) if ref_key in name and need_vals <= col_value_sets[i]]
+        substr = [i for i, name in enumerate(out_lower) if ref_key in name and col_covers(i, need_vals)]
         if substr:
             candidates.append(substr)
             continue
-        by_val = [i for i in range(len(out_cols)) if need_vals <= col_value_sets[i]]
+        by_val = [i for i in range(len(out_cols)) if col_covers(i, need_vals)]
         if not by_val:
             return False
         candidates.append(by_val)
@@ -257,7 +351,7 @@ def _project_rows_by_value_fallback(out_cols, ref_cols, expected_rows, output_ro
     def search(depth):
         if depth == len(candidates):
             projected = [tuple(row[idx] for idx in chosen) for row in norm_output]
-            return _rows_cover(expected_rows, projected, ordered=ordered)
+            return _rows_cover(expected_rows, projected, ordered=ordered, allow_rounding=True)
         for idx in candidates[depth]:
             if idx in used:
                 continue
@@ -279,7 +373,7 @@ def sql_checks(expected, tools, *, allow_extra_columns=False):
     matched = 0
     covered = 0
     for reference in expected:
-        rows = [normalized_row(row) for row in reference["rows"]]
+        rows = [normalized_row(row, parse_int_strings=allow_extra_columns) for row in reference["rows"]]
         has_rows = False
         ref_cols = reference["columns"]
         for output in completed:
@@ -287,23 +381,27 @@ def sql_checks(expected, tools, *, allow_extra_columns=False):
                 continue
             out_cols = output.get("columns", [])
             if len(out_cols) == len(ref_cols):
-                values = [normalized_row(row) for row in output["rows"]]
+                values = [normalized_row(row, parse_int_strings=allow_extra_columns) for row in output["rows"]]
                 exact = rows == values if reference["ordered"] else Counter(rows) == Counter(values)
                 if exact:
                     matched += 1
                     has_rows = True
                     break
                 if rows:
-                    has_rows |= _rows_cover(rows, values, ordered=reference["ordered"])
+                    has_rows |= _rows_cover(rows, values, ordered=reference["ordered"],
+                                            allow_rounding=allow_extra_columns)
             if not has_rows and allow_extra_columns and len(out_cols) >= len(ref_cols):
                 indices = _project_columns(out_cols, ref_cols)
                 if indices is not None:
-                    values = [normalized_row([row[idx] for idx in indices]) for row in output["rows"]]
-                    has_rows |= _rows_cover(rows, values, ordered=reference["ordered"])
+                    values = [normalized_row([row[idx] for idx in indices], parse_int_strings=True)
+                              for row in output["rows"]]
+                    has_rows |= _rows_cover(rows, values, ordered=reference["ordered"], allow_rounding=True)
                 if not has_rows:
                     has_rows |= _project_rows_by_value_fallback(
                         out_cols, ref_cols, rows, output["rows"], ordered=reference["ordered"]
                     )
+            if not has_rows and allow_extra_columns and len(rows) == 1:
+                has_rows |= _single_row_long_or_split_cover(out_cols, ref_cols, rows[0], output["rows"])
         covered += int(has_rows)
     return dict(sql_attempts=len(calls), sql_completed=sum(call["status"] == "completed" for call in calls),
                 exact_reference_matches=matched, covered_reference_results=covered, reference_checks=len(expected))

@@ -136,7 +136,8 @@ search query literally cannot be written without a specific concrete value disco
 (1–2 scalar/verbatim keys, never multi-column SQL field summaries). If both sides can be inspected
 independently and compared in the final answer (e.g. checking whether local database views cover a
 paper's modeling chain), keep depends_on=[] so they run in parallel without blocking on prose outputs.
-Include EVERY requested step in tasks, including a lookup that will run only later. A phrase like
+Tasks and tool roles are permanently locked after Turn 1 (unregistered roles cannot use their tools later):
+include EVERY requested step in tasks now, including any downstream lookup that will run only later. A phrase like
 “先查本地样本实际浆种，再按查到的浆种去文献库找论文” needs two tasks: sql, then literature
 depending on the sql task's output (e.g. display_name). If a paper determines the metric to query,
 register literature then sql with the paper definition as a required output. Do not stop the plan
