@@ -1,5 +1,6 @@
 """Collection-loop orchestration: budget checks, draft submission and workflow vs legacy turns."""
 import json
+from types import SimpleNamespace
 
 from .agent_dispatch import dispatch_round
 from .agent_evidence import check_evidence, propose_supplement, request_evidence_supplement
@@ -93,7 +94,16 @@ def run_collection_loop(s):
     Returns ``RETURN`` when ``first_round_only`` completed and ``AgentLoop.run`` should return
     immediately, else ``None``.
     """
+    if s.resume_dispatch:
+        # The decision already consumed a call. Dispatch once with exactly the
+        # previously offered names, then perform the usual per-task checks.
+        saved, s.resume_dispatch = s.resume_dispatch, None
+        calls = [SimpleNamespace(**call) for call in saved['calls']]
+        if dispatch_round(s, calls, set(saved['names']), saved['schemas'], dispatched=saved['dispatched']):
+            return BREAK
     while True:
+        if s.pause_at('collect'):
+            return RETURN
         budget_action = check_collection_budget(s)
         if budget_action == CONTINUE:
             continue
@@ -115,6 +125,11 @@ def run_collection_loop(s):
             if handle_draft_submission(s) == CONTINUE:
                 continue
             break
+        if s.loop.pause_controller and s.pause_at('dispatch', dict(
+                calls=[dict(id=c.id, name=c.name, arguments=c.arguments, native=getattr(c, 'native', True),
+                            arguments_error=getattr(c, 'arguments_error', None)) for c in calls],
+                names=sorted(names), schemas=schemas, dispatched=dispatched)):
+            return RETURN
         if dispatch_round(s, calls, names, schemas, dispatched=dispatched):
             break
     return None

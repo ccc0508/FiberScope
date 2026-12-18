@@ -44,8 +44,8 @@ const historyReady = ref(false);
 const conversationId = ref<string | null>(null);
 const turns = ref<HistoryRecord[]>([]);
 const customTitle = ref("");
-const stopping = ref<string | null>(null);
-const stopError = ref("");
+const control = ref<"pause" | "resume" | "cancel" | null>(null);
+const controlError = ref("");
 const liveProgress = ref<LiveProgress | null>(null);
 
 let pendingSubmission: { question: string; request_id: string; conversation_id?: string } | undefined;
@@ -57,7 +57,8 @@ const polling = useAbortablePolling();
 const processingTurn = computed<HistoryRecord | null>(
   () => turns.value.find((t) => t.status === "processing") ?? null,
 );
-const asking = computed(() => submitting.value || processingTurn.value !== null);
+const pausedTurn = computed(() => turns.value.find((t) => t.status === "paused"));
+const asking = computed(() => submitting.value || control.value !== null || processingTurn.value !== null);
 const inConversation = computed(() => Boolean(conversationId.value && turns.value.length > 0));
 const conversationTitle = computed(() => {
   if (customTitle.value) return customTitle.value;
@@ -70,7 +71,7 @@ const canAsk = computed(
     enabled.value &&
     (generalQuestions.value || documents.value.length > 0) &&
     !loading.value &&
-    !asking.value &&
+    !asking.value && !pausedTurn.value &&
     historyReady.value &&
     question.value.trim().length >= 2,
 );
@@ -267,7 +268,7 @@ async function openConversation(convId: string) {
     if (!polling.isCurrent(version)) return;
     conversationId.value = thread.conversation_id;
     customTitle.value = thread.title || "";
-    stopError.value = "";
+    controlError.value = "";
     turns.value = thread.turns;
     const activeProcessing = thread.turns.find((t) => t.status === "processing");
     if (activeProcessing) {
@@ -294,32 +295,77 @@ async function openConversation(convId: string) {
   }
 }
 
-async function stopGeneration() {
-  const id = processingTurn.value?.id;
-  if (!id || stopping.value === id) return;
-  stopping.value = id;
-  stopError.value = "";
-  try {
-    const record = await literatureRequest<HistoryRecord>(`history/${encodeURIComponent(id)}/cancel`, {});
-    if (processingTurn.value?.id !== id) return;
-    if (record.status === "processing") {
-      stopError.value = "正在停止后台任务，稍后将更新进度。";
-      stopStream();
-      void pollProcessingTurn(id, polling.nextVersion());
-      return;
+// Pausing ends the SSE subscription. Another visitor can still resume or cancel.
+watch([pausedTurn, control], ([turn, action], _, onCleanup) => {
+  if (!turn || action) return;
+  const controller = new AbortController();
+  let pending = false;
+  async function sync(id: string) {
+    if (pending || document.hidden || answerController || control.value) return;
+    pending = true;
+    try {
+      const record = await literatureRequest<HistoryRecord>(
+        `history/${encodeURIComponent(id)}`, undefined, controller.signal,
+      );
+      if (controller.signal.aborted || pausedTurn.value !== turn || control.value || answerController) return;
+      if (record.status === "paused" && record.reason_code === turn?.reason_code &&
+          record.latency_ms === turn?.latency_ms) return;
+      controlError.value = "";
+      upsertTurn(record);
+      historyPanel.value?.refresh();
+      if (record.status === "processing") void attachProgressStream(id, polling.nextVersion());
+    } catch (e) {
+      if (!controller.signal.aborted && e instanceof LiteratureRequestError && e.status === 404) {
+        controlError.value = "这段对话已不可用，请刷新历史记录。";
+      }
+    } finally {
+      pending = false;
     }
+  }
+  const refresh = () => void sync(turn.id);
+  const timer = window.setInterval(refresh, 15000);
+  window.addEventListener("focus", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  onCleanup(() => {
+    controller.abort();
+    window.clearInterval(timer);
+    window.removeEventListener("focus", refresh);
+    document.removeEventListener("visibilitychange", refresh);
+  });
+});
+
+async function controlTurn(action: "pause" | "resume" | "cancel") {
+  const current = processingTurn.value ?? pausedTurn.value;
+  if (!current || control.value) return;
+  const { id } = current;
+  control.value = action;
+  controlError.value = "";
+  try {
+    const record = await literatureRequest<HistoryRecord>(`history/${encodeURIComponent(id)}/${action}`, {});
+    // The old stream can finish while the control request is in flight.
+    if ((processingTurn.value ?? pausedTurn.value) !== current) return;
     polling.clearPoll();
-    polling.nextVersion();
+    const version = polling.nextVersion();
     answerController?.abort();
     stopStream();
     upsertTurn(record);
     pendingSubmission = undefined;
     error.value = "";
     historyPanel.value?.refresh();
+    if (record.status === "processing") {
+      if (action === "cancel") {
+        controlError.value = "正在停止后台任务，稍后将更新进度。";
+        void pollProcessingTurn(id, version);
+      } else {
+        void attachProgressStream(id, version);
+      }
+    }
   } catch (e) {
-    if (processingTurn.value?.id === id) stopError.value = formatLiteratureError(e, "停止失败，请重试。");
+    if ((processingTurn.value ?? pausedTurn.value)?.id === id) {
+      controlError.value = formatLiteratureError(e, "操作失败，请重试。");
+    }
   } finally {
-    if (stopping.value === id) stopping.value = null;
+    control.value = null;
   }
 }
 
@@ -344,7 +390,7 @@ function startNewConversation() {
   polling.nextVersion();
   conversationId.value = null;
   customTitle.value = "";
-  stopError.value = "";
+  controlError.value = "";
   turns.value = [];
   liveProgress.value = null;
   error.value = "";
@@ -384,7 +430,7 @@ async function ask(fresh = false) {
   try {
     answerController = req.controller;
     submitting.value = true;
-    stopError.value = "";
+    controlError.value = "";
     submittingQuestion.value = text;
     liveProgress.value = null;
     error.value = "";
@@ -574,7 +620,7 @@ load();
               :key="turn.id"
               :turn="turn"
               :live-progress="turn.status === 'processing' ? liveProgress : null"
-              :asking="asking"
+              :asking="asking || !!pausedTurn"
               :show-turn-number="turns.length > 1"
               :is-latest="idx === turns.length - 1"
               @reask="reaskTurn"
@@ -606,9 +652,9 @@ load();
               v-model="question"
               maxlength="2000"
               rows="2"
-              :disabled="asking"
+              :disabled="asking || !!pausedTurn"
               :placeholder="
-                inConversation
+                pausedTurn ? '请先继续或结束已暂停的任务，或新建对话。' : inConversation
                   ? '输入追问或补充条件（如：≥12000 转，查抗张指数）… Enter 发送，Shift+Enter 换行'
                   : '输入你的科研问题… Enter 发送，Shift+Enter 换行'
               "
@@ -617,20 +663,31 @@ load();
               @keydown="onComposerKeydown"
             />
             <div class="lit-composer-bar">
-              <span class="lit-composer-hint">
+              <span v-show="!processingTurn && !pausedTurn" class="lit-composer-hint">
                 Enter 发送 · Shift+Enter 换行
                 <span id="literature-question-count" class="lit-count">{{ question.length }} / 2000</span>
               </span>
-              <button v-if="processingTurn" type="button" class="button lit-submit lit-stop"
-                :disabled="stopping === processingTurn.id" @click="stopGeneration">
-                <Square :size="13" fill="currentColor" />{{ stopping === processingTurn.id ? "正在停止…" : "停止生成" }}
-              </button>
+              <div v-if="processingTurn || pausedTurn" class="lit-controls">
+                <button v-if="pausedTurn" type="button" class="button primary lit-submit"
+                  :disabled="!!control" @click="controlTurn('resume')">
+                  {{ control === "resume" ? "正在恢复…" : "继续生成" }}
+                </button>
+                <button v-else-if="processingTurn?.can_pause" type="button" class="button lit-submit"
+                  :disabled="!!control || processingTurn.pausing" @click="controlTurn('pause')">
+                  {{ processingTurn.pausing || control === "pause" ? "正在暂停…" : "暂停生成" }}
+                </button>
+                <button type="button" class="button lit-submit lit-stop" :disabled="!!control"
+                  @click="controlTurn('cancel')">
+                  <Square :size="13" fill="currentColor" />{{ control === "cancel" ? "正在停止…" : pausedTurn ? "结束任务" : "停止生成" }}
+                </button>
+              </div>
               <button v-else class="button primary lit-submit" type="submit" :disabled="!canAsk">
                 <Send :size="15" />{{ asking ? "查阅中…" : inConversation ? "发送追问" : "发送" }}
               </button>
             </div>
           </div>
-          <p v-if="stopError && processingTurn" role="status">{{ stopError }}</p>
+          <p v-if="controlError && (processingTurn || pausedTurn)" role="status">{{ controlError }}</p>
+          <p v-else-if="processingTurn?.pausing" role="status">当前模型请求或工具批次完成后将保存进度。停止生成会放弃进度。</p>
           <p class="lit-chat-disclaimer">回答依据本地文献与实验数据库，引用用于追溯来源，不替代研究结论与适用条件判断。</p>
         </form>
       </section>
@@ -640,7 +697,7 @@ load();
       ref="historyPanel"
       class="lit-history"
       :selected-conversation="conversationId"
-      :submitting="submitting"
+      :submitting="submitting || !!control"
       @ready="historyLoaded"
       @select="openConversation"
       @managed="onManaged"
@@ -757,6 +814,7 @@ load();
 }
 .thread-exports button { min-height: 32px; gap: 4px; }
 .thread-exports button:hover { color: var(--accent-ink, var(--accent)); }
+.lit-controls { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .lit-stop { color: var(--danger, #bd4b32); }
 .lit-new-btn {
   flex: none;

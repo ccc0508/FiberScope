@@ -61,7 +61,7 @@ class NativeCall:
 
 
 def run(question, *responses, executor=None, budget=None, first_round_only=False,
-        paper_directory=None, parallel_search_executor=None):
+        paper_directory=None, parallel_search_executor=None, pause_controller=None, clock=None):
     pending = iter(responses)
     prompts = []
     executed = []
@@ -107,7 +107,8 @@ def run(question, *responses, executor=None, budget=None, first_round_only=False
     parallel = parallel_search_executor or (lambda *_: pytest.fail("unexpected parallel executor"))
     loop = AgentLoop(adapter, execute, lambda _: None, budget=budget, unified_research=True, first_turn_intent=True,
                      evidence_supplement_enabled=False, paper_directory=directory_entries,
-                     parallel_search_executor=parallel)
+                     parallel_search_executor=parallel, pause_controller=pause_controller,
+                     **({'clock': clock} if clock else {}))
     state = loop.run(question, "workflow-test", first_round_only=first_round_only)
     return state, prompts, executed
 
@@ -1332,3 +1333,131 @@ def test_quote_matching_supports_html_table_rows_latex_braces_and_inline_tags_wi
     assert quote_problem("Softwood | 0.987 | 0.500 | 0.995", html_table, read_table=True) is not None
     assert quote_problem("Softwood | 0.695 | 0.987 | 0.995", html_table, read_table=True) is not None
     assert quote_problem("lowest R² for Softwood row is Tear index = 0.695", html_table, read_table=True) is not None
+
+
+@pytest.mark.parametrize("stage, after", [("collect", 0), ("dispatch", 1), ("collect", 2),
+                                           ("dispatch", 3), ("finalize", 4), ("validate", 4)])
+def test_resume_preserves_messages_dispatch_evidence_and_budgets(tmp_path, stage, after):
+    from hashlib import sha256
+    from literature_rag.application.agent_checkpoint import PauseController, InvalidCheckpoint
+
+    class PauseOnce(PauseController):
+        def boundary(self, s, current, pending=None):
+            if current == stage and len(s.state["model_calls"]) == after:
+                self.signal.touch()
+            return super().boundary(s, current, pending)
+
+    controller = PauseOnce(tmp_path, {"model": "test"}, lambda _: [])
+    sql, literature = "查本地最高样本打浆转数", "按实际转数查论文"
+    question = f"{sql}；{literature}"
+    replies = [
+        decision(task("sample", "sql", sql),
+                 task("paper", "literature", literature, parent="sample", keys=["beating_revolutions"]),
+                 actions=[propose("sample", directory())]),
+        [action("query_experiment_data", task_id="sample", reason="Read actual result", sql=SQL)],
+        [action("search_literature", task_id="paper", reason="Use actual value", query="8000 revolutions PFI")],
+        finish("库内样本为 8000 转 [1]。论文讨论该档位 [2]。"),
+    ]
+    paused, calls, before = run(question, *replies, pause_controller=controller)
+    assert paused["status"] == "paused", paused.get("stop_reason")
+    assert len(calls) == after
+    controller.signal.unlink()
+    checksum = sha256(controller.path.read_bytes()).hexdigest()
+    for identity, ledger, digest in [({}, [], checksum), (controller.identity, ["changed"], checksum),
+                                     (controller.identity, [], "bad")]:
+        with pytest.raises(InvalidCheckpoint):
+            run(question, pause_controller=PauseController(tmp_path, identity, lambda _: ledger, digest))
+    resume = PauseController(tmp_path, controller.identity, controller.evidence, checksum)
+    state, prompts, remaining = run(question, *replies[after:], pause_controller=resume)
+    assert state["status"] == "completed", state.get("stop_reason")
+    assert len(prompts) + len(calls) == len(state["model_calls"]) == 4
+    assert [req["tool"] for req in before + remaining] == [
+        "describe_experiment_data", "query_experiment_data", "search_literature",
+    ]
+    assert state["resumptions"][0]["stage"] == stage
+    assert not controller.path.exists()
+    assert state["tool_calls"][-1]["workflow_inputs"]["sample"]["beating_revolutions"]["value"] == 8000
+    assert '"value": 8000' in str((calls+prompts)[2]["messages"])
+    assert state["budget_usage"]["tools"] == 3
+
+
+def test_resume_retrieval_identity_detects_policy_changes_not_key_rotation():
+    from literature_rag.config import Settings
+    from literature_rag.application.agent_checkpoint import retrieval_identity
+    settings = Settings(_env_file=None)
+    baseline = retrieval_identity(settings)
+    for field in ("context_expansion_enabled", "table_retrieval_enabled", "rerank_enabled"):
+        assert baseline != retrieval_identity(settings.model_copy(update={field: not getattr(settings, field)}))
+    for field in ("context_max_total_chars", "context_max_evidence_chars", "top_k"):
+        assert baseline != retrieval_identity(settings.model_copy(update={field: getattr(settings, field) + 1}))
+    assert baseline == retrieval_identity(settings.model_copy(update={"embedding_api_key": "changed"}))
+
+
+def test_resume_preserves_table_proof_and_published_output_across_repeated_pauses(tmp_path):
+    from hashlib import sha256
+    from literature_rag.application.agent_checkpoint import PauseController
+
+    class PauseAfterTool(PauseController):
+        def boundary(self, s, stage, pending=None):
+            if stage == "collect" and len(s.state["model_calls"]) == target:
+                self.signal.touch()
+            return super().boundary(s, stage, pending)
+
+    paper, local = "查表里的宽度单位", "根据实际文献口径查本地"
+    question = f"{paper}；{local}"
+    replies = [
+        decision(task("paper", "literature", paper),
+                 task("local", "sql", local, parent="paper", keys=["width_unit"]),
+                 actions=[propose("paper", table())]),
+        [action(PUBLISH_TOOL, task_id="paper", output="width_unit", ref="[1]", quote="Width (μm)")],
+        [action("describe_experiment_data", task_id="local", reason="Match Width (μm)", views=[VIEW])],
+        [action("query_experiment_data", task_id="local", reason="Fetch the matched metric", sql=SQL)],
+        finish("原表为 μm [1]，已查询本地字段。"),
+    ]
+    checksum = None
+    all_requests = []
+    for target in [1, 2, 3]:
+        control = PauseAfterTool(tmp_path, {}, lambda _: [], checksum)
+        state, prompts, requests = run(question, replies[target-1], pause_controller=control)
+        assert state["status"] == "paused"
+        all_requests.extend(requests)
+        checksum = sha256(control.path.read_bytes()).hexdigest()
+        control.signal.unlink()
+    resume = PauseController(tmp_path, {}, lambda _: [], checksum)
+    state, prompts, requests = run(question, *replies[3:], pause_controller=resume)
+    assert state["status"] == "completed", state.get("stop_reason")
+    assert [r["tool"] for r in all_requests + requests] == ["read_table", "describe_experiment_data", "query_experiment_data"]
+    assert state["tool_calls"][-1]["workflow_inputs"]["paper"]["width_unit"]["value"] == "Width (μm)"
+    assert len(state["resumptions"]) == 3
+    assert len(state["model_calls"]) == 5
+    assert state["citation_validation"]["status"] == "passed"
+
+def test_paused_time_is_free_but_spent_budget_and_duplicate_guard_survive(tmp_path):
+    from hashlib import sha256
+    from literature_rag.application.agent_checkpoint import PauseController
+
+    now = 100.0
+    def clock():
+        return now
+
+    def read(request):
+        nonlocal now
+        now += 15
+        control.signal.touch()
+        return dict(status="completed", result=dict(table=dict(ref="[1]", text=TABLE_TEXT)))
+
+    control = PauseController(tmp_path, {}, lambda _: [])
+    question = "查看表格宽度单位"
+    plan = decision(task("paper", "literature", question), actions=[propose("paper", table())])
+    paused, _, _ = run(question, plan, executor=read, pause_controller=control, clock=clock)
+    assert paused["status"] == "paused"
+    now += 86400
+    control.signal.unlink()
+    resume = PauseController(tmp_path, {}, lambda _: [], sha256(control.path.read_bytes()).hexdigest())
+    state, _, calls = run(question, [action("read_table", reason="Repeat", task_id="paper",
+                                         document_id=PAPER, table_number="1")],
+                          finish("表格宽度单位为 μm [1]。"), pause_controller=resume, clock=clock)
+    assert state["status"] == "completed"
+    assert state["resumptions"][0]["remaining"] == AgentBudget().total_seconds - 15
+    assert not calls
+    assert state["tool_calls"][-1]["result"]["error_code"] == "duplicate_call"

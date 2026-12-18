@@ -85,6 +85,7 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
             v-if="turn.status === 'processing'"
             class="chat-status-pill running"
           >正在查阅</span>
+          <span v-else-if="turn.status === 'paused'" class="chat-status-pill">已暂停</span>
           <span v-else-if="turn.status === 'cancelled'" class="chat-status-pill">已停止生成</span>
           <span
             v-else-if="isFailure"
@@ -102,7 +103,7 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
             }}
           </span>
         </div>
-        <div v-if="turn.status !== 'processing'" class="chat-asst-actions">
+        <div v-if="turn.status !== 'processing' && turn.status !== 'paused'" class="chat-asst-actions">
           <span v-if="turn.latency_ms != null" class="chat-asst-time">用时 {{ secondsLabel(turn.latency_ms) }}</span>
           <button
             type="button"
@@ -122,6 +123,11 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
         :progress="effectiveProgress"
       />
 
+      <div v-else-if="turn.status === 'paused'" class="turn-actions" role="status">
+        <span v-if="turn.reason_code === 'resume_incompatible'">运行配置或证据已变化，无法继续。请结束任务后重新提问。</span>
+        <span v-else-if="turn.reason_code === 'resume_start_failed'">恢复启动失败，原进度已保留。请稍后重试继续生成。</span>
+        <span v-else>进度已保存{{ turn.progress?.evidence_count ? `，已收集 ${turn.progress.evidence_count} 条证据` : "" }}。可稍后从历史记录继续，结束任务后无法恢复。</span>
+      </div>
       <div v-else-if="turn.status === 'cancelled'" class="turn-actions" role="status">
         <span>已保留问题，本轮不会用于后续追问。</span>
         <button type="button" :disabled="asking" @click="emit('edit', turn.question)">编辑问题</button>

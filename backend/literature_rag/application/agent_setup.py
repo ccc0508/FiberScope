@@ -109,7 +109,9 @@ def start_session(loop, question, run_id, *, first_round_only=False, inherited_t
     build_messages(s, prompt, conversation_history=conversation_history)
     init_collection_accounting(s)
     rehydrate_inherited(s, inherited_tool_calls)
-    s.save()
+    # Never overwrite the previous trace with an empty session during restore.
+    if not (loop.pause_controller and loop.pause_controller.resume_digest):
+        s.save()
     s.closing_calls = closing_call_reserve(s)
     return s
 

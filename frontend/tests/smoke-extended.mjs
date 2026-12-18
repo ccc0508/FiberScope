@@ -169,7 +169,9 @@ async function testLiteratureRoute(context) {
 
   let renamed = null;
   let deleted = false;
+  let pauseRequested = false;
   const pendingTurn = {
+    can_pause: true,
     id: "rec-3", conversation_id: "rec-1", turn_index: 3, status: "processing",
     question: "停止后编辑这轮问题", created_at: "2026-05-01T09:10:00Z", result: null,
   };
@@ -231,11 +233,23 @@ async function testLiteratureRoute(context) {
       if (change.action === "restore") deleted = false;
       return fulfillJson(route, { title: renamed });
     }
+    if (rel === "literature/history/rec-3/pause") {
+      pauseRequested = true;
+      return fulfillJson(route, { ...pendingTurn, pausing: true });
+    }
+    if (rel === "literature/history/rec-3/resume") {
+      pauseRequested = false;
+      return fulfillJson(route, pendingTurn);
+    }
     if (rel === "literature/history/rec-3/cancel") {
       assert.equal(route.request().method(), "POST");
       return fulfillJson(route, { ...pendingTurn, status: "cancelled", reason_code: "user_cancelled" });
     }
     if (rel === "literature/history/rec-3/stream") {
+      if (pauseRequested) {
+        const body = "event: complete\ndata: " + JSON.stringify({ ...pendingTurn, status: "paused" }) + "\n\n";
+        return route.fulfill({ status: 200, contentType: "text/event-stream", body });
+      }
       return route.fulfill({ status: 200, contentType: "text/event-stream", body: ": keepalive\n\n" });
     }
     if (rel === "literature/history/rec-3") return fulfillJson(route, pendingTurn);
@@ -408,6 +422,21 @@ async function testLiteratureRoute(context) {
     await page.locator(".lit-chat-head h2").filter({ hasText: "打浆机理" }).waitFor();
     await page.locator("#literature-question").fill(pendingTurn.question);
     await page.getByRole("button", { name: "发送追问" }).click();
+    await page.getByRole("button", { name: "暂停生成" }).click();
+    await page.locator("#lit-turn-rec-3").getByText("已暂停").waitFor();
+    await page.route("**/literature/conversations/rec-1", route => fulfillJson(route, {
+      conversation_id: baseRecord.id, turns: [baseRecord, { ...pendingTurn, status: "paused" }],
+    }), { times: 1 });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator("#lit-turn-rec-3").getByText("已暂停").waitFor();
+    assert.ok(await page.locator("#literature-question").isDisabled());
+    // A second visitor resumes while this tab is away. Refocus must reconnect SSE.
+    pauseRequested = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.getByRole("button", { name: "停止生成" }).waitFor();
+    await page.getByRole("button", { name: "暂停生成" }).click();
+    await page.locator("#lit-turn-rec-3").getByText("已暂停").waitFor();
+    await page.getByRole("button", { name: "继续生成" }).click();
     await page.getByRole("button", { name: "停止生成" }).click();
     await page.locator("#lit-turn-rec-3").getByText("已停止生成").waitFor();
     await page.getByRole("button", { name: "编辑问题" }).click();

@@ -56,7 +56,7 @@ export interface HistoryItem {
   deleted_at?: string | null;
   latest_question?: string | null;
   started_at?: string | null;
-  status: "processing" | "answered" | "refused" | "failed" | "interrupted" | "cancelled";
+  status: "processing" | "paused" | "answered" | "refused" | "failed" | "interrupted" | "cancelled";
   created_at: string;
   completed_at: string | null;
   latency_ms: number | null;
@@ -89,6 +89,8 @@ export interface LiveProgress {
   steps: ProgressStep[];
 }
 export interface HistoryRecord extends HistoryItem {
+  can_pause?: boolean;
+  pausing?: boolean;
   result: Answer | null;
   progress?: LiveProgress | null;
 }
@@ -98,7 +100,7 @@ export interface ConversationThread {
   turns: HistoryRecord[];
 }
 export const stateNames: Record<HistoryItem["status"], string> = {
-  processing: "处理中", answered: "已回答", refused: "未能可靠回答", failed: "处理失败", interrupted: "处理中断", cancelled: "已停止",
+  processing: "处理中", paused: "已暂停", answered: "已回答", refused: "未能可靠回答", failed: "处理失败", interrupted: "处理中断", cancelled: "已停止",
 };
 export const failureReasonMessages: Record<string, string> = {
   timeout: "本次问答超时，记录已保存，可以重新提问。",

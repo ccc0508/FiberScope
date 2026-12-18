@@ -175,7 +175,7 @@ def tool_groups(calls, *, parallel_search):
 class AgentLoop:
     def __init__(self,adapter,executor,checkpoint,budget=None,clock=monotonic,paper_directory=None,
                  allowed_tools=None,system_prompt=None,review_enabled=True,output_schema=None,completion_check=None,coverage_priority=None,result_validator=None,extend=None,unified_research=False,evidence_judge=None,
-                 parallel_search_executor=None, evidence_supplement_enabled=True, first_turn_intent=False):
+                 parallel_search_executor=None, evidence_supplement_enabled=True, first_turn_intent=False, pause_controller=None):
         self.adapter,self.executor,self.checkpoint=adapter,executor,checkpoint
         self.budget=budget or AgentBudget();self.clock=clock
         self.paper_directory=deepcopy(paper_directory)
@@ -195,6 +195,10 @@ class AgentLoop:
         self.evidence_judge = evidence_judge if evidence_supplement_enabled else None
         self.parallel_search_executor=parallel_search_executor
         self.first_turn_intent=first_turn_intent and unified_research
+        if pause_controller and (not self.first_turn_intent or self.evidence_supplement_enabled
+                                 or extend or output_schema or result_validator):
+            raise ValueError('Pausing requires the single-agent website workflow')
+        self.pause_controller = pause_controller
 
     def run(self, question, run_id, *, inherited_tool_calls=None, first_round_only=False, conversation_history=None):
         if first_round_only and not self.first_turn_intent:
@@ -211,10 +215,18 @@ class AgentLoop:
             base_prompt=PROMPT,
             conversation_history=conversation_history,
         )
+        stage = 'collect'
+        if self.pause_controller and self.pause_controller.resume_digest:
+            stage = self.pause_controller.restore(session)
         try:
-            if run_collection_loop(session) == RETURN:
+            if stage in ('collect', 'dispatch') and run_collection_loop(session) == RETURN:
                 return session.state
-            finalize_draft(session)
+            if stage != 'validate':
+                if session.pause_at('finalize'):
+                    return session.state
+                finalize_draft(session)
+                if session.pause_at('validate'):
+                    return session.state
             run_final_review(session)
         except InitialDecisionFormatError:
             session.state.update(status='failed', stop_reason='initial_decision_format_failed',

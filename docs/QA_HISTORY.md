@@ -8,6 +8,16 @@
 在线用户评价提交功能（原 `POST /api/v1/literature/history/{record_id}/feedback`）及 `can_feedback` 字段已下线；历史记录中早期已保存的评价仍可在详情与导出中只读查看，不再支持新增或修改评价。
 “导出全部记录”下载 JSONL，包括所有访问者未删除的记录及早期遗留评价，不受当前列表搜索/分页限制。
 
+### 暂停与继续
+
+- 默认单 Agent 引擎支持“暂停生成”。当前模型决策或整批工具会先完成。页面显示“已暂停”后可以关闭浏览器，稍后通过历史记录中的“继续生成”恢复。若任务先完成，以最终回答为准。
+- 已暂停的任务释放执行槽位。可以新建对话，同一对话需要先继续或结束本轮。其他问题正在生成时，继续请求返回 429，可稍后重试。暂停与继续沿用公开对话的操作范围。
+- 已暂停的页面在重新获得焦点、恢复可见时检查状态，可见期间每 15 秒同步一次。其他访问者继续生成后，页面会重新订阅进度。
+- 恢复时若子进程启动或初始化失败且原断点仍完整，记录回到暂停状态（`resume_start_failed`），可以重试。状态恢复成功后，在执行下一步之前消耗原断点，避免重复执行。此后需再次暂停才能获得新断点。
+- 断点校验覆盖向量模型、重排、检索阈值、上下文补全策略及长度限制、表格和图片检索配置。单独轮换密钥不影响校验。旧版缺少检索配置摘要的断点无法继续，需要结束任务后重新提问。
+- 继续沿用原记录、运行编号、对话上下文、证据编号、依赖输出和剩余预算。暂停等待时间不计入运行耗时。原始问题中的日期以最初提问时间为准。恢复时已有结果沿用快照，新查询读取当时数据库，跨暂停期间不保持数据库事务。
+- 主动停止、结束任务或服务在运行中异常退出后，无法从该轮继续。已确认暂停的记录在服务重启后仍可手动继续。旧引擎、多 Agent 和首轮评测未接入。
+
 ### 停止与管理
 
 - 按“停止生成”后，后台只终止指定轮次的进程树，清理完成后释放问答槽位。重复操作不会改变已完成的结果。已经发给供应商的请求仍可能计费。
@@ -15,10 +25,16 @@
 - 回答下方可复制正文、复制 Markdown 或下载本轮笔记。对话标题栏及历史菜单可导出整段 Markdown 科研笔记。笔记按轮次标识引用，保留来源定位及证据快照。图片保留文献 ID、图片 ID、图名和页码，不嵌入图片文件。
 - 实验查询卡片可下载独立 CSV，使用保存的查询结果和单位，不重新查询或调用模型。结果被截断时文件名及表中都有标记。表格文本中可能被电子表格解释为公式的内容会加单引号保护。
 
+### 检查点与备份
+
+记录库迁移至 v4。为兼容原表状态约束，已暂停的轮次在库内使用 `interrupted` 和 `user_paused` 或 `resume_incompatible`，API 显示 `paused`。`pause_digest` 仅在服务端保存。检查点缺失或损坏时拒绝继续。运行配置、文献目录或证据校验不通过时仍保持暂停，用户可结束该轮后重新提问。
+
+仅在请求暂停时写入 `.rag-data/agent-runs/<run_id>/checkpoint.json`。其中包括模型消息、原图、待派发动作及任务和预算状态，不进入公开详情或 JSONL。完成或取消时清理检查点。软删除仅隐藏对话，恢复对话后仍可操作。运维应限制本机目录访问，迁移时停服并连同记录库、运行目录、`.rag-data/tool-traces.sqlite3` 和原文献库一并保存。单独备份历史库无法继续暂停的任务。
+
 ## 存储与会话
 
 记录库为`LITERATURE_DATA_DIR/qa_history.sqlite3`，默认项目根目录`.rag-data/qa_history.sqlite3`。
-首次访问历史或提问时自动升级至版本 3，依据原有对话编号补齐标题、置顶与回收站元数据。只写此记录库，不修改实验PostgreSQL、文献元数据、PDF或向量索引内容。
+首次访问历史或提问时自动升级至版本 4，保留对话管理元数据，新增暂停检查点摘要和本次开始时间。只写此记录库，不修改实验PostgreSQL、文献元数据、PDF或向量索引内容。
 SQLite使用WAL和短事务；一个Uvicorn进程使用一个后台线程执行问答、每次运行一个受总时限约束的独立子进程（默认 `LITERATURE_ENGINE=agent`、`LITERATURE_AGENT_ARCHITECTURE=single`、`LITERATURE_TIMEOUT_SECONDS=370`，上限 600 秒）。
 `.qa-history.lock`阻止多个API进程同时使用此记录库，避免错误地将另一进程的任务标成中断。
 为兼容旧库的状态约束，主动停止保存为 `interrupted` 和 `reason_code=user_cancelled`，API 及 JSONL 统一返回 `cancelled`。重启后首次访问时，将上次遗留的处理中记录标为interrupted。未接收的422/403/429请求不建立问答记录。
@@ -59,6 +75,8 @@ Token用量只保存供应商实际提供的整数；未提供或子进程超时
 | GET /history | page默认1，page_size默认10最多100，q字面子串搜索最多200字符；固定时间倒序+ID倒序 |
 | GET /history/{record_id} | 公开的完整结果、配置及历史遗留评价（不含 `can_feedback`）；处理中也可读取 |
 | GET /history/{record_id}/citations/{reference}/location | 按引用编号 `[reference]` 查询对应文献的页码范围与原文高亮区域坐标 |
+| POST /history/{record_id}/pause | 请求在下一处安全边界暂停，202 时继续等待确认 |
+| POST /history/{record_id}/resume | 继续同一轮，202 时重新订阅进度 |
 | POST /history/{record_id}/cancel | 停止指定轮次，200 返回最终状态，202 表示仍在清理 |
 | GET /conversations/{conversation_id} | 获取标题、置顶时间和全部问答 |
 | POST /conversations/{conversation_id}/manage | 通过 action 选择 rename、pin、unpin、delete 或 restore，重命名需传 title |
@@ -69,7 +87,7 @@ Token用量只保存供应商实际提供的整数；未提供或子进程超时
 POST /ask已从同步答案改为记录响应：首次接收202，包含id/status=processing；随后轮询GET /history/{record_id}。
 相同会话+相同request_id重复提交不会再次调用模型；完成后重放返回200及同一记录。
 相同编号不同问题返回409，另一个问答占用槽位返回429。模型失败/超时通过历史status=failed返回，
-error_status保留503/504；status还包含answered/refused/interrupted/cancelled。
+error_status保留503/504；status还包含answered/refused/interrupted/cancelled/paused。
 记录有result（可为null）、feedback（可为null）、configuration、created_at/completed_at、latency_ms、reason_code。
 result内部保留原回答的answer/citations。客户端等待请求超时时应先查看历史或沿用原提交编号重试。
 

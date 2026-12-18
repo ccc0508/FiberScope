@@ -83,6 +83,10 @@ class HistoryStore:
                 );
             ''')
             columns = {row['name'] for row in conn.execute('PRAGMA table_info(questions)')}
+            if 'pause_digest' not in columns:
+                conn.execute('ALTER TABLE questions ADD COLUMN pause_digest TEXT')
+            if 'active_since' not in columns:
+                conn.execute('ALTER TABLE questions ADD COLUMN active_since TEXT')
             if 'run_id' not in columns:
                 conn.execute('ALTER TABLE questions ADD COLUMN run_id TEXT')
             if 'conversation_id' not in columns:
@@ -102,7 +106,7 @@ class HistoryStore:
             conn.execute('''CREATE VIEW IF NOT EXISTS visible_questions AS
                 SELECT q.* FROM questions q JOIN conversations c ON q.conversation_id=c.id
                 WHERE c.deleted_at IS NULL''')
-            conn.execute('PRAGMA user_version=3')
+            conn.execute('PRAGMA user_version=4')
 
     def manage(self, conversation_id: str, action: str, title: str | None = None):
         with self.connection() as conn:
@@ -307,6 +311,34 @@ class HistoryStore:
             row = conn.execute('SELECT * FROM questions WHERE owner_id=? AND request_key=?', (owner, key)).fetchone()
             return self.decode(row) if row else None
 
+    def paused_run(self, record_id):
+        with self.connection() as conn:
+            row = conn.execute("SELECT run_id, pause_digest FROM visible_questions WHERE id=? "
+                               "AND status='interrupted' AND pause_digest IS NOT NULL", (record_id,)).fetchone()
+            return tuple(row) if row else None
+
+    def pause(self, record_id, checksum, latency_ms, reason='user_paused'):
+        with self.connection() as conn:
+            conn.execute("UPDATE questions SET status='interrupted', reason_code=?, latency_ms=?, "
+                         "pause_digest=?, active_since=NULL WHERE id=? AND status='processing'",
+                         (reason, latency_ms, checksum, record_id))
+
+    def resume(self, record_id, checksum):
+        with self.connection() as conn:
+            return conn.execute("UPDATE questions SET status='processing', reason_code=NULL, "
+                                "pause_digest=NULL, active_since=? WHERE id=? AND status='interrupted' "
+                                "AND pause_digest=?", (now(), record_id, checksum)).rowcount == 1
+
+    def end_pause(self, record_id):
+        with self.connection() as conn:
+            conn.execute("UPDATE questions SET reason_code='user_cancelled', completed_at=?, pause_digest=NULL "
+                         "WHERE id=? AND status='interrupted' AND pause_digest IS NOT NULL", (now(), record_id))
+
+    def has_paused_turn(self, conversation_id):
+        with self.connection() as conn:
+            return bool(conn.execute("SELECT 1 FROM questions WHERE conversation_id=? AND pause_digest IS NOT NULL",
+                                     (conversation_id,)).fetchone())
+
     def cancel(self, record_id: str, latency_ms: int):
         # Store the explicit user intent without rebuilding the legacy SQLite CHECK constraint.
         with self.connection() as conn:
@@ -319,6 +351,9 @@ class HistoryStore:
         item = dict(row)
         if item.get('status') == 'interrupted' and item.get('reason_code') == 'user_cancelled':
             item['status'] = 'cancelled'
+        elif item.get('status') == 'interrupted' and item.get('reason_code') in (
+                'user_paused', 'resume_incompatible', 'resume_start_failed'):
+            item['status'] = 'paused'
         return item
 
     def complete(self, record_id: str, result: dict, latency_ms: int):
@@ -337,6 +372,7 @@ class HistoryStore:
         item.pop('owner_id', None)
         item.pop('request_key', None)
         item.pop('run_id', None)
+        item.pop('pause_digest', None)
         item['conversation_id'] = item.get('conversation_id') or item['id']
         item['turn_index'] = int(item.get('turn_index') or 1)
         item.setdefault('parent_id', None)

@@ -22,7 +22,7 @@ def context():
 
 
 def history_context(path):
-    match=re.fullmatch(r'/api/v1/literature/history/([a-f0-9]{32})',path)
+    match=re.fullmatch(r'/api/v1/literature/history/([a-f0-9]{32})(?:/pause|/resume|/cancel)?',path)
     if not match:return None
     try:
         from .literature import LiteratureSettings
