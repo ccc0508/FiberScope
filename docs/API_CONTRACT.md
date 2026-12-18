@@ -52,7 +52,7 @@
 | POST | `/api/v1/literature/history/{record_id}/cancel` | 停止指定轮次，已完成时返回原结果。200 返回终态记录，主动停止为 `cancelled`。清理尚未结束时返回 202，可继续订阅或轮询 |
 | POST | `/api/v1/literature/conversations/{conversation_id}/manage` | 公开管理对话。JSON 的 `action` 可取 `rename`（传 1–100 字符的 `title`）、`pin`、`unpin`、`delete`、`restore`。有进行中轮次时删除返回 409。返回 `id`、`title`、`pinned_at`、`deleted_at` |
 | GET | `/api/v1/literature/history/export` | 流式导出全部公开问答记录的 JSONL（`application/x-ndjson`） |
-| GET | `/api/v1/literature/history/{record_id}` | 公开读取记录状态、结果、证据、配置、实时处理进度快照（仅 `processing` 时返回 `progress`）及遗留历史评价（不含 `can_feedback`） |
+| GET | `/api/v1/literature/history/{record_id}` | 公开读取记录状态、结果、证据、配置、实时处理进度快照（`processing` 和 `paused` 时返回 `progress`，自动恢复执行期间附带 `progress.recovering=true`，沿用原记录 ID）及遗留历史评价（不含 `can_feedback`） |
 | GET | `/api/v1/literature/history/{record_id}/stream` | 订阅单条问答记录的 SSE（`text/event-stream`）实时处理进度流（推送 `progress`、`complete`、`error` 事件与保活心跳）。进度摘要仅展示预定义操作及受限元数据。`evidence_count` 按已交付给模型的可引用编号去重，未交付结果不计入 |
 | GET | `/api/v1/literature/conversations/{conversation_id}` | 公开读取对话的自定义标题、置顶时间和全部轮次（按 `turn_index` 升序，含进行中轮次的实时进度快照） |
 | GET | `/api/v1/literature/history/{record_id}/citations/{reference}/location` | 查询指定问答记录中引用编号 `[reference]` 对应的文献页码范围与原文高亮区域坐标 |

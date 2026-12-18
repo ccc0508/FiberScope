@@ -97,7 +97,8 @@ def _research(r):
 
 
 class PauseController:
-    def __init__(self, folder: Path, identity, evidence, resume_digest=None):
+    def __init__(self, folder: Path, identity, evidence, resume_digest=None, *, journal=None):
+        self.journal = journal
         self.path = folder / 'checkpoint.json'
         self.signal = folder.parent / (folder.name + '.pause')
         self.identity = identity
@@ -108,9 +109,14 @@ class PauseController:
         return digest([self.identity, asdict(s.b), s.loop.paper_directory, sorted(s.loop.allowed_tools),
                        s.state['pipeline_version'], s.goal_search])
 
+    def before_external(self, phase):
+        if self.journal:
+            self.journal.mark(phase)
+
     def boundary(self, s, stage, pending=None):
         remaining = s.remaining()
-        if not self.signal.exists() or remaining <= 0:
+        requested = self.signal.exists()
+        if (not requested and not self.journal) or remaining <= 0:
             return False
         frame = Snapshot(
             version=1, stage=stage, pending=pending, state=s.state, messages=s.messages,
@@ -118,7 +124,19 @@ class PauseController:
             remaining=remaining, workflow=_workflow(s.workflow), research=_research(s.research),
             accounting=_accounting(s),
         )
-        save_state(self.path, frame.model_dump(mode='json'))
+        if self.journal:
+            # Keep the last committed file intact until SQLite authorizes its successor.
+            pending = self.path.with_name('checkpoint.next.json')
+            save_state(pending, frame.model_dump(mode='json'))
+            self.journal.mark('paused' if requested else 'ready', pending)
+            pending.replace(self.path)
+        else:
+            save_state(self.path, frame.model_dump(mode='json'))
+        if not requested:
+            if self.journal and self.signal.with_suffix('.handoff').exists():
+                s.state.update(status='handoff', stop_reason='service_shutdown')
+                return True
+            return False
         s.state.update(status='paused', stop_reason='user_paused', pause_stage=stage,
                        budget_usage=dict(model=s.model_calls_used(), tools=s.tool_count,
                                          search=s.search_count, search_rounds=s.state['search_rounds']))
@@ -176,5 +194,9 @@ class PauseController:
         s.save()
         # Consume only after restoration succeeds and before any paid call can run.
         # An initialization failure leaves the original file available for retry.
-        self.path.unlink()
+        if self.journal:
+            # A new boundary or an in-flight marker will supersede this one.
+            self.journal.mark('ready', self.path)
+        else:
+            self.path.unlink()
         return frame.stage

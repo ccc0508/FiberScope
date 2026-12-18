@@ -135,6 +135,9 @@ class ActiveQuestion:
     run_id: str
     resume_digest: str | None = None
     previous_ms: int = 0
+    recover_since: str | None = None
+    reconciled_at: float | None = None
+    closing: bool = False
     pausing: bool = False
     process: subprocess.Popen | None = None
     cancelling: bool = False
@@ -185,9 +188,10 @@ class QuestionRunner:
     def cleanup_pause(rid, *, keep=False):
         try:
             pause_signal(rid).unlink(missing_ok=True)
+            pause_signal(rid).with_suffix('.handoff').unlink(missing_ok=True)
             if not keep:
                 folder = web_run_folder(rid)
-                for file in ('checkpoint.json', 'checkpoint.tmp'):
+                for file in ('checkpoint.json', 'checkpoint.tmp', 'checkpoint.next.json', 'checkpoint.next.tmp'):
                     (folder / file).unlink(missing_ok=True)
         except OSError:
             logger.warning('Unable to clean pause files for %s', rid)
@@ -255,6 +259,7 @@ class QuestionRunner:
                     self.store.end_pause(record_id)
                     self.cleanup_pause(paused[0])
                 return
+            self.store.request_cancel(job.run_id)
             proc = None if job.cancelling else job.process
             job.cancelling = True
         # Never hold the runner lock while waiting for the worker to exit.
@@ -272,9 +277,19 @@ class QuestionRunner:
                 self.config.root.mkdir(parents=True, exist_ok=True)
                 self.process_lock.acquire(timeout=0)
                 self.store.initialize()
-                self.store.recover()
+                pending, stopped = self.store.recover(self.config.supports_general_questions)
+                for rid in stopped:
+                    self.cleanup_pause(rid)
                 self._closing = False
                 self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='literature-qa')
+                if pending:
+                    self.slot.acquire()
+                    self.active = ActiveQuestion(
+                        pending['id'], pending['run_id'], previous_ms=pending['latency_ms'] or 0,
+                        recover_since=pending['active_since'] or pending['created_at'],
+                    )
+                    self.executor.submit(self.perform, pending['id'], pending['question'],
+                                         json.loads(pending['configuration_json']), perf_counter(), pending['run_id'])
             except (sqlite3.Error, OSError, LockTimeout):
                 self.process_lock.release()
                 raise HTTPException(503, '问答记录库暂不可用，请检查目录权限或是否启动了多个服务实例。') from None
@@ -296,12 +311,49 @@ class QuestionRunner:
         return owner
 
     def perform(self, record_id, question, configuration, started, run_id=None, conversation_history=None):
-        with step("qa.background_job", record_id=record_id):
+        with step("qa.background_job", record_id=record_id, inherited=configuration.get('observability')):
             self._perform(record_id, question, configuration, started, run_id=run_id,
                           conversation_history=conversation_history)
 
-    def _perform(self, record_id, question, configuration, started, run_id=None, conversation_history=None):
+    def _run_with_recovery(self, job, question, history):
         from .agent_answer import bind_agent_run_id, bind_conversation_history, track_agent_processes
+        from .qa_recovery import reconcile
+        from literature_rag.application.agent_recovery import RecoveryJournal
+        recovering = bool(job.recover_since)
+        timed_out = False
+        while True:
+            if recovering:
+                from_restart = bool(job.recover_since)
+                with step('qa.reconcile', record_id=job.record_id):
+                    result = reconcile(self.store, job, question, timeout=self.config.timeout_seconds + 30,
+                                       timed_out=timed_out)
+                if from_restart and not job.recover_since:
+                    # previous_ms already includes the surviving worker's time through commit.
+                    job.reconciled_at = perf_counter()
+                if result is not None:
+                    return result
+            with self.lock:
+                if job.cancelling or self._closing:
+                    return None
+            try:
+                with (bind_agent_run_id(job.run_id, job.resume_digest),
+                      bind_conversation_history(history),
+                      track_agent_processes(self._register_process, self._unregister_process)):
+                    return run_answer(self.config, question)
+            except (HTTPException, OSError, subprocess.SubprocessError) as error:
+                if isinstance(error, HTTPException) and error.status_code not in (503, 504):
+                    raise
+                if not self.config.supports_general_questions or self._closing or job.cancelling:
+                    raise
+                entry = RecoveryJournal(self.store.path, job.run_id).read()
+                if not entry:
+                    raise
+                timed_out = isinstance(error, HTTPException) and error.status_code == 504
+                # Only an interrupted worker can reach this path. A normal model
+                # error is already a terminal result, never a reason to replay.
+                recovering = True
+
+    def _perform(self, record_id, question, configuration, started, run_id=None, conversation_history=None):
         result = None
         reason, status = 'worker_error', 503
         try:
@@ -311,15 +363,12 @@ class QuestionRunner:
             with step('qa.library_check'):
                 ready = self.config.supports_general_questions or bool(documents(self.config))
             if ready:
-                with (bind_agent_run_id(run_id, self.active.resume_digest),
-                      bind_conversation_history(conversation_history),
-                      track_agent_processes(self._register_process, self._unregister_process)):
-                    result = run_answer(self.config, question)
+                result = self._run_with_recovery(self.active, question, conversation_history)
             else:
                 result = {'status': 'refused', 'answer': '文献库中暂无已完成导入的文献，请先补充文献。',
                           'citations': [], 'latency_ms': 0, 'reason_code': 'empty_library',
                           'retrieved_evidence': [], 'claims': [], 'generation_calls': []}
-            if result.get('status') == 'paused':
+            if result is None or result.get('status') in ('paused', 'interrupted'):
                 return
             from .qa_images import cache_answer_images
             try:
@@ -341,8 +390,22 @@ class QuestionRunner:
             # the worker releases the slot, after the child process has been reaped.
             with self.lock:
                 job = self.active
-                elapsed = job.previous_ms + int((perf_counter() - started) * 1000)
-                if job.resume_digest and result is None and not job.cancelling:
+                active_start = job.reconciled_at if job.reconciled_at is not None else started
+                elapsed = job.previous_ms + int((perf_counter() - active_start) * 1000)
+                from literature_rag.application.agent_recovery import RecoveryJournal
+                # A service shutdown is different from the user pressing Stop.
+                # Leave an unfinished journal for the next owner of the process lock.
+                preserve = False
+                if result is None and not job.cancelling and self.config.supports_general_questions:
+                    try:
+                        journal = RecoveryJournal(self.store.path, job.run_id).read()
+                    except sqlite3.Error:
+                        # Unavailable journal must not authorize a possibly consumed snapshot.
+                        journal = {}
+                    preserve = self._closing and journal is not None
+                else:
+                    journal = None
+                if job.resume_digest and result is None and not job.cancelling and journal is None:
                     # A consumed checkpoint must never replay work after an execution failure.
                     from literature_rag.application.agent_checkpoint import InvalidCheckpoint, read_snapshot
                     try:
@@ -355,12 +418,16 @@ class QuestionRunner:
                                       reason_code='resume_start_failed')
                 paused = not job.cancelling and result is not None and result.get('status') == 'paused'
                 try:
-                    if job.cancelling:
+                    if preserve:
+                        logger.info('Handing interrupted question %s to the next API process', record_id)
+                    elif job.cancelling:
                         with step('qa.cancelled', record_id=record_id):
                             self.store.cancel(record_id, elapsed)
                     elif paused:
                         with step('qa.paused', record_id=record_id):
                             self.store.pause(record_id, result['pause_digest'], elapsed, result['reason_code'])
+                    elif result is not None and result['status'] == 'interrupted':
+                        self.store.interrupt(record_id, result['reason_code'], elapsed)
                     elif result is None:
                         with step('qa.save_failure', reason=reason, record_id=record_id):
                             self.store.fail(record_id, reason, status, elapsed)
@@ -372,8 +439,10 @@ class QuestionRunner:
                 except Exception as error:
                     logger.error('Failed to save question %s: %s', record_id, type(error).__name__)
                     self._mark_save_error_locked(record_id)
+                    preserve = True
                 finally:
-                    self.cleanup_pause(job.run_id, keep=paused)
+                    if not preserve:
+                        self.cleanup_pause(job.run_id, keep=paused)
                     self.active = None
                     self.slot.release()
                     job.finished.set()
@@ -438,9 +507,23 @@ class QuestionRunner:
             self._closing = True
             executor = self.executor
             self.executor = None
-            proc = self.active.process if self.active else None
+            job = self.active
+            if job:
+                job.closing = True
+            proc = job.process if job else None
         if proc is not None:
-            terminate_process_tree(proc)
+            # A short grace period lets a live agent finish the current operation.
+            # A user cancellation never waits for this hand-off.
+            if self.config.supports_general_questions and not job.cancelling:
+                from literature_rag.application.agent_recovery import RecoveryJournal
+                try:
+                    if RecoveryJournal(self.store.path, job.run_id).read():
+                        pause_signal(job.run_id).with_suffix('.handoff').touch()
+                        job.finished.wait(10)
+                except (sqlite3.Error, OSError):
+                    logger.warning('Could not signal graceful shutdown for %s', job.record_id)
+            if proc.poll() is None:
+                terminate_process_tree(proc)
         if executor is not None:
             executor.shutdown(wait=True)
             self.process_lock.release()
@@ -453,6 +536,11 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
     @asynccontextmanager
     async def lifespan(app):
         try:
+            if config.enabled and config.supports_general_questions and runner.store.path.exists():
+                try:
+                    await asyncio.to_thread(runner.ensure)
+                except HTTPException:
+                    logger.warning('QA recovery unavailable during startup; retry on first access')
             yield
         finally:
             runner.close()
@@ -485,6 +573,8 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
             snapshot['elapsed_ms'] = item['latency_ms'] or 0
         elif item.get('active_since'):
             snapshot['elapsed_ms'] = (snapshot['elapsed_ms'] or 0) + (item['latency_ms'] or 0)
+        if item.get('reason_code') == 'auto_recovering':
+            snapshot['recovering'] = True
         item['progress'] = snapshot
         return item
 

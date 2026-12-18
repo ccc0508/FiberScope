@@ -293,7 +293,7 @@ def run_agent_answer(config, question, *, run_id=None, first_round_only=False, c
         if first_round_only:
             args.append('--first-round-only')
         elif not specialists and _CURRENT_RUN_ID.get() == rid:
-            args.append('--pausable')
+            args.extend(['--pausable', '--recovery-db', str(config.root / 'qa_history.sqlite3')])
             if resume:
                 args.extend(['--resume-digest', resume])
         payload_body = {'question': question}
@@ -302,18 +302,27 @@ def run_agent_answer(config, question, *, run_id=None, first_round_only=False, c
         payload = json.dumps(payload_body, ensure_ascii=False)
         returncode, _ = run_tracked_worker(args, env, payload, hard_timeout)
     folder=ROOT/'.rag-data/agent-runs'/rid
+    if returncode == 124:
+        raise HTTPException(504, '文献问答超时。')
     if returncode == 78 and resume:
         return dict(status='paused', pause_digest=resume, reason_code='resume_incompatible')
     if returncode or not (folder/'state.json').is_file():
         raise HTTPException(503,'文献问答服务暂不可用，请稍后重试。')
     with step('qa.read_agent_state', run_id=rid):
         state=json.loads((folder/'state.json').read_text('utf-8'))
+    if state.get('status') == 'handoff':
+        raise HTTPException(503, '问答进度已保存，等待服务重启。')
     if state.get('status') == 'paused':
         return dict(status='paused', pause_digest=sha256((folder/'checkpoint.json').read_bytes()).hexdigest(),
                     reason_code='user_paused')
     if first_round_only:
         return dict(agent_run=state, agent_tool_trace=[], agent_evidence=[])
+    return adapt_saved_run(state, rid, round((perf_counter()-start)*1000))
+
+
+def adapt_saved_run(state, rid, elapsed_ms):
+    from .qa_tracing import step
     from literature_rag.application.tools import ToolTraceStore
     store=ToolTraceStore(ROOT/'.rag-data/tool-traces.sqlite3')
     with step('qa.adapt_answer', run_id=rid):
-        return adapt_run(state,store.evidence(rid),store.read(rid),round((perf_counter()-start)*1000))
+        return adapt_run(state,store.evidence(rid),store.read(rid),elapsed_ms)

@@ -75,3 +75,16 @@ def test_cors_preflight_is_not_traced(monkeypatch):
         assert nodes==[client] and looked_up==[]
         http.post('/api/v1/literature/ask',json={})
     assert [n.values.get('name') for n in nodes[1:]]==['HTTP POST /api/v1/literature/ask']
+
+
+def test_restart_can_link_to_saved_trace_without_http_parent(monkeypatch):
+    nodes = []
+    client = Node(nodes)
+    monkeypatch.setattr(qa_tracing, 'telemetry', lambda: SimpleNamespace(client=client))
+    original = dict(trace_id='a' * 32, parent_span_id='2' * 16)
+    with qa_tracing.step('qa.background_job', inherited=original):
+        with qa_tracing.step('qa.reconcile'):
+            assert qa_tracing.context()['trace_id'] == original['trace_id']
+    assert nodes[1].values['trace_context'] == original
+    assert nodes[2].parent is nodes[1]
+    assert qa_tracing.context() is None
