@@ -40,8 +40,12 @@ export function downloadQuery(query: QueryExcerpt, label?: string) {
 function evidenceTitle(c: Citation) {
   const kind = citationKind(c);
   const page = c.page_start ? "PDF 第 " + pageRange(c.page_start, c.page_end || c.page_start) + " 页" : "";
-  const figures = (c.visual_assets ?? []).map(a => [a.label, a.page && "第 " + a.page + " 页"].filter(Boolean).join(" "));
-  return [citationKinds[kind], c.filename || c.document_id, page, ...figures].filter(Boolean).join(" · ");
+  const figures = (c.visual_assets ?? []).map(a => [
+    a.label, a.page && "第 " + a.page + " 页", a.id && "图片 ID " + a.id,
+  ].filter(Boolean).join(" "));
+  const document = (figures.length || c.kind === "source_image") && c.filename && c.document_id
+    ? "文献 ID " + c.document_id : "";
+  return [citationKinds[kind], c.filename || c.document_id, page, document, ...figures].filter(Boolean).join(" · ");
 }
 
 function code(text: string, language = "") {

@@ -330,7 +330,35 @@ async function testLiteratureRoute(context) {
   });
 
   try {
-    await page.goto(urlFor("/literature"), { waitUntil: "networkidle" });
+    // Changing lists before the initial response must not strand the composer.
+    let releaseHistory;
+    const waitingForHistory = new Promise(resolve => { releaseHistory = resolve; });
+    const historyPattern = "**/literature/history?**";
+    const firstRequest = page.waitForRequest(req => apiPathAfterPrefix(req.url()) === "literature/history");
+    await page.route(historyPattern, async route => {
+      await waitingForHistory;
+      await route.abort();
+    }, { times: 1 });
+    await page.goto(urlFor("/literature"), { waitUntil: "domcontentloaded" });
+    await firstRequest;
+    await page.getByRole("button", { name: "回收站", exact: true }).click();
+    await page.getByText("回收站为空。").waitFor();
+    releaseHistory();
+    await page.locator("#literature-question").fill("可以提问吗？");
+    await page.locator(".lit-submit:enabled").waitFor();
+
+    // The server can resume a running thread even when only a pinned one is visible.
+    await page.route(historyPattern, route => fulfillJson(route, {
+      data: [{ ...baseRecord, id: "pin", conversation_id: "pin", question: "旧置顶", pinned_at: baseRecord.created_at }],
+      resume_conversation_id: baseRecord.id, pagination: { total: 2, total_pages: 2 },
+    }), { times: 1 });
+    await page.route("**/literature/conversations/rec-1", route => fulfillJson(route, {
+      conversation_id: baseRecord.id, turns: [baseRecord, pendingTurn],
+    }), { times: 1 });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator(".history-row").filter({ hasText: "旧置顶" }).waitFor();
+    await page.locator(".lit-stop").waitFor();
+    await page.reload({ waitUntil: "networkidle" });
     await page.locator(".lit-history .history-row").first().waitFor();
     await page.locator(".chat-asst-content").waitFor();
     assert.match(await page.locator(".connection").textContent(), /文献库已连接/);

@@ -461,6 +461,19 @@ test("notes distinguish per-turn citations and preserve original Markdown and co
   assert.ok(!copyText(turns[0], "数据 [1]").includes("**"));
 });
 
+test("image sources with identical labels and pages retain document and asset IDs", () => {
+  const citations = ["a", "b"].map((key, i) => ({
+    ref: "[" + (i + 1) + "]", kind: "source_image", filename: "Figure 3", document_id: "doc-" + key,
+    page_start: 4, visual_assets: [{ label: "Figure 3", page: 4, id: "asset-" + key }],
+  }));
+  const turn = { status: "answered", result: { answer: "对比 [1] [2]", citations } };
+  for (const text of [researchNote([turn], "对比"), conversationCsv([turn]), copyText(turn)]) {
+    for (const key of ["a", "b"]) {
+      assert.ok(text.includes("文献 ID doc-" + key + " · Figure 3 第 4 页 图片 ID asset-" + key));
+    }
+  }
+});
+
 test("CSV exports quote cells, protect formulas and disclose truncated query results", () => {
   const query = parseQueryExcerpt(JSON.stringify({
     columns: ["x", "y"], rows: [[-1.5, "=SUM(1,2)"], [0, null]], truncated: true,

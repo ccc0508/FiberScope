@@ -7,7 +7,7 @@ import { describeHttpError, downloadBlob, isAbortError } from "../http";
 import { apiPath } from "../urls";
 
 const props = defineProps<{ selectedConversation?: string | null; submitting?: boolean }>();
-const emit = defineEmits<{ select: [conversationId: string]; ready: [latest?: HistoryItem]; managed: [id: string, action: string, title?: string] }>();
+const emit = defineEmits<{ select: [conversationId: string]; ready: [resumeId?: string]; managed: [id: string, action: string, title?: string] }>();
 const items = ref<HistoryItem[]>([]), search = ref(""), page = ref(1), total = ref(0), pages = ref(0);
 const loading = ref(false), error = ref(""), exporting = ref(false), exportError = ref(""), exportNotice = ref("");
 const trash = ref(false);
@@ -73,7 +73,8 @@ async function manage(item: HistoryItem, action: Action) {
 let controller: AbortController | undefined;
 let exportController: AbortController | undefined;
 let disposed = false;
-async function refresh(initial = false) {
+let readySent = false;
+async function refresh() {
   controller?.abort();
   const current = new AbortController();
   controller = current;
@@ -81,6 +82,7 @@ async function refresh(initial = false) {
   error.value = "";
   const timer = window.setTimeout(() => current.abort(), 15000);
   try {
+    const canResume = !trash.value && !search.value && page.value === 1;
     const query = new URLSearchParams({
       page: String(page.value),
       page_size: "6",
@@ -88,12 +90,21 @@ async function refresh(initial = false) {
       grouped: "true",
       deleted: String(trash.value),
     });
-    const result = await literatureRequest<{ data: HistoryItem[]; pagination: { total: number; total_pages: number } }>(`history?${query}`, undefined, current.signal, { timeoutMs: 0 });
+    const result = await literatureRequest<{
+      data: HistoryItem[];
+      resume_conversation_id?: string | null;
+      pagination: { total: number; total_pages: number };
+    }>(`history?${query}`, undefined, current.signal, { timeoutMs: 0 });
     if (current.signal.aborted || disposed) return;
     items.value = result.data;
     total.value = result.pagination.total;
     pages.value = result.pagination.total_pages;
-    if (initial) emit("ready", trash.value ? undefined : items.value[0]);
+    // A list switch may abort the initial request. Signal readiness on the first successful load.
+    if (!readySent) {
+      readySent = true;
+      const fallback = items.value.find(item => item.status === "processing") ?? items.value[0];
+      emit("ready", canResume ? result.resume_conversation_id ?? fallback?.conversation_id ?? fallback?.id : undefined);
+    }
   } catch (e) {
     if (disposed || controller !== current) return;
     error.value = current.signal.aborted ? "历史读取超时，请重试。" : describeHttpError(e, "历史读取失败。");
@@ -131,7 +142,7 @@ async function download() {
 }
 defineExpose({ refresh });
 onBeforeUnmount(() => { disposed = true; controller?.abort(); exportController?.abort(); });
-refresh(true);
+refresh();
 </script>
 
 <template>
@@ -157,7 +168,7 @@ refresh(true);
     <div v-if="exportError" class="history-error history-export-error" role="alert"><p>{{ exportError }}</p> <button class="button" :disabled="exporting" @click="download">重新导出</button></div>
     <p v-else-if="exportNotice" class="history-state history-export-notice" role="status">{{ exportNotice }}</p>
     <p v-if="manageError && !dialog?.open" role="alert" class="history-error">{{ manageError }}</p>
-    <div v-if="error" class="history-error" role="alert"><p>{{ error }}</p> <button class="button" :disabled="loading" @click="refresh(true)">重试</button></div>
+    <div v-if="error" class="history-error" role="alert"><p>{{ error }}</p> <button class="button" :disabled="loading" @click="refresh()">重试</button></div>
     <p v-else-if="loading && !items.length" class="history-state" role="status">正在读取历史…</p>
     <p v-else-if="!items.length" class="history-state">{{ search ? "没有匹配的问题。" : trash ? "回收站为空。" : "暂无记录，开始提问后会自动保存。" }}</p>
     <ol v-else class="history-list" :class="{ refreshing: loading }" :aria-busy="loading">

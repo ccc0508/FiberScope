@@ -16,7 +16,6 @@ import {
   literatureRequest,
   streamLiteratureRecord,
   type ConversationThread,
-  type HistoryItem,
   type HistoryRecord,
   type LiveProgress,
 } from "../literature";
@@ -330,10 +329,10 @@ function onManaged(id: string, action: string, title?: string) {
   if (action === "delete") startNewConversation();
 }
 
-function historyLoaded(latest?: HistoryItem) {
+function historyLoaded(resumeId?: string) {
   historyReady.value = true;
-  if (!turns.value.length && !pendingSubmission && latest) {
-    void openConversation(latest.conversation_id || latest.id);
+  if (!turns.value.length && !pendingSubmission && resumeId) {
+    void openConversation(resumeId);
   }
 }
 

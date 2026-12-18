@@ -389,6 +389,13 @@ class HistoryStore:
         with self.connection() as conn:
             conn.execute('BEGIN')
             total = conn.execute(f'SELECT count(*) FROM ({match})', params).fetchone()[0]
+            # The active conversation may be off the first page when older threads are pinned.
+            resume = None
+            if not deleted and page == 1 and not search:
+                resume = conn.execute("""
+                    SELECT conversation_id FROM visible_questions
+                    ORDER BY (status='processing') DESC, created_at DESC, id DESC LIMIT 1
+                """).fetchone()
             rows = conn.execute(f'''
                 WITH conv AS ({match})
                 SELECT last_q.id, first_q.question, last_q.question AS latest_question,
@@ -403,6 +410,7 @@ class HistoryStore:
                 LIMIT ? OFFSET ?
             ''', (*params, page_size, (page - 1) * page_size)).fetchall()
         return {'data': [self.public_status(row) for row in rows],
+                'resume_conversation_id': resume['conversation_id'] if resume else None,
                 'pagination': {'page': page, 'page_size': page_size, 'total': total,
                                'total_pages': (total + page_size - 1) // page_size}}
 

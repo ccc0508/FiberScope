@@ -297,6 +297,35 @@ def test_qa_tracing_history_context_closes_sqlite_connection(tmp_path, monkeypat
     store.path.unlink()
 
 
+def test_resume_ignores_pins_pagination_and_deleted_threads(tmp_path):
+    store = HistoryStore(tmp_path / 'history.sqlite3')
+    store.initialize()
+    owner, _ = store.session(None)
+
+    def first_page(**kwargs):
+        return store.list_conversations(owner, 1, 1, '', **kwargs)
+
+    assert first_page()['resume_conversation_id'] is None
+    pinned = store.create(owner, str(uuid4()), '置顶对话', {})['id']
+    store.complete(pinned, dict(RESULT), 30)
+    store.manage(pinned, 'pin')
+    active = store.create(owner, str(uuid4()), '正在生成', {})['id']
+    # Explicit timestamps also simulate a later completed record during processing.
+    with store.connection() as conn:
+        conn.execute("UPDATE questions SET created_at='2026-01-01' WHERE id=?", (active,))
+    page = first_page()
+    assert page['data'][0]['id'] == pinned
+    assert page['resume_conversation_id'] == active
+    store.complete(active, dict(RESULT), 30)
+    with store.connection() as conn:
+        conn.execute("UPDATE questions SET created_at='2025-01-01' WHERE id=?", (pinned,))
+    assert first_page()['resume_conversation_id'] == active
+    store.manage(active, 'delete')
+    assert first_page()['resume_conversation_id'] == pinned
+    assert first_page(deleted=True)['resume_conversation_id'] is None
+    assert store.list_conversations(owner, 1, 1, '置顶')['resume_conversation_id'] is None
+
+
 def test_public_thread_management_and_soft_delete(configured, monkeypatch):
     client = client_for(configured)
     monkeypatch.setattr(literature, 'run_answer', lambda *_: dict(RESULT))

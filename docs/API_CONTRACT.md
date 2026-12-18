@@ -46,7 +46,7 @@
 | GET | `/api/v1/literature/documents/{document_id}/pdf` | 读取允许目录内的文献原 PDF，支持浏览器 `#page=N` 跳页 |
 | GET | `/api/v1/literature/images/{checksum}` | 读取历史缓存中校验通过的引用原图 PNG |
 | POST | `/api/v1/literature/ask` | 提交科研问题（`question`、`request_id`，可选 `conversation_id` 续接多轮对话）。首次接收返回 202，已完成的相同请求重放返回 200。同一提交编号更改问题、切换对话或在新建与追问之间切换返回 409 |
-| GET | `/api/v1/literature/history` | 公开问答历史列表，支持 `page`、`page_size`、字面子串搜索 `q`。按对话聚合时传 `grouped=true`，支持搜索首问、追问及自定义标题，返回 `title`、`pinned_at`、`latest_question`、`turn_count`，置顶优先，其余按最近活动倒序。叠加 `deleted=true` 只返回回收站摘要 |
+| GET | `/api/v1/literature/history` | 公开问答历史列表，支持 `page`、`page_size`、字面子串搜索 `q`。按对话聚合时传 `grouped=true`，支持搜索首问、追问及自定义标题，返回 `title`、`pinned_at`、`latest_question`、`turn_count`，置顶优先，其余按最近活动倒序。无搜索条件的历史首页通过顶层 `resume_conversation_id` 指定正在生成或最近提问的对话，不受置顶和分页影响。其余页面或无记录时该字段为 `null`。叠加 `deleted=true` 只返回回收站摘要 |
 | POST | `/api/v1/literature/history/{record_id}/cancel` | 停止指定轮次，已完成时返回原结果。200 返回终态记录，主动停止为 `cancelled`。清理尚未结束时返回 202，可继续订阅或轮询 |
 | POST | `/api/v1/literature/conversations/{conversation_id}/manage` | 公开管理对话。JSON 的 `action` 可取 `rename`（传 1–100 字符的 `title`）、`pin`、`unpin`、`delete`、`restore`。有进行中轮次时删除返回 409。返回 `id`、`title`、`pinned_at`、`deleted_at` |
 | GET | `/api/v1/literature/history/export` | 流式导出全部公开问答记录的 JSONL（`application/x-ndjson`） |
