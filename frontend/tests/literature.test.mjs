@@ -437,7 +437,7 @@ const exportSource = ts.transpile(
   { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
 ).replace('from "./literature"', 'from "data:text/javascript;base64,' + Buffer.from(literatureSource).toString("base64") + '"')
  .replace('from "./http"', 'from "' + httpModule + '"');
-const { researchNote, conversationCsv, queryCsv, copyText } = await import(
+const { researchNote, queryCsv, copyText } = await import(
   "data:text/javascript;base64," + Buffer.from(exportSource).toString("base64")
 );
 
@@ -467,7 +467,7 @@ test("image sources with identical labels and pages retain document and asset ID
     page_start: 4, visual_assets: [{ label: "Figure 3", page: 4, id: "asset-" + key }],
   }));
   const turn = { status: "answered", result: { answer: "对比 [1] [2]", citations } };
-  for (const text of [researchNote([turn], "对比"), conversationCsv([turn]), copyText(turn)]) {
+  for (const text of [researchNote([turn], "对比"), copyText(turn)]) {
     for (const key of ["a", "b"]) {
       assert.ok(text.includes("文献 ID doc-" + key + " · Figure 3 第 4 页 图片 ID asset-" + key));
     }
@@ -476,13 +476,12 @@ test("image sources with identical labels and pages retain document and asset ID
 
 test("CSV exports quote cells, protect formulas and disclose truncated query results", () => {
   const query = parseQueryExcerpt(JSON.stringify({
-    columns: ["x", "y"], rows: [[-1.5, "=SUM(1,2)"], [0, null]], truncated: true,
+    columns: ["x", "y"], rows: [[-1.5, "=SUM(1,2)"], [0, null], [1, '+a,"b"\nline']], truncated: true,
     column_metadata: [{ name: "x", position: 0, unit: "mm", unit_status: "tentative" }],
   }));
   const csv = queryCsv(query);
   assert.ok(csv.startsWith('\uFEFF"x (mm，单位暂定)"'));
   assert.ok(csv.includes('"-1.5","\'=SUM(1,2)","已截断"'));
   assert.ok(csv.includes('"0","","已截断"'));
-  const history = conversationCsv([{status: "cancelled", question: '+a,"b"\nline', latency_ms: 88}]);
-  assert.ok(history.includes('"\'+a,""b""\nline"') && history.includes('"88","已停止"'));
+  assert.ok(csv.includes('"\'+a,""b""\nline"'));
 });

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue";
 import { Copy, Download, FileCode2, RotateCcw, Sparkles } from "lucide-vue-next";
-import { copyText, downloadTurns } from "../../qaExport";
+import { copyText, downloadResearchNote } from "../../qaExport";
 import AnswerBlocks from "./AnswerBlocks.vue";
 import { answerBlocks } from "../../answerMarkdown";
 import LiteratureCitations from "./LiteratureCitations.vue";
@@ -151,7 +151,7 @@ const isFailure = computed(() => props.turn.status === "failed" || props.turn.st
         <div class="turn-actions">
           <button type="button" @click="copyAnswer(false)"><Copy :size="13" />复制回答</button>
           <button type="button" @click="copyAnswer(true)"><FileCode2 :size="13" />复制 Markdown</button>
-          <button type="button" @click="downloadTurns([turn], turn.question, 'md')"><Download :size="13" />导出本轮笔记</button>
+          <button type="button" @click="downloadResearchNote([turn], turn.question)"><Download :size="13" />导出本轮笔记</button>
           <span role="status">{{ copyNotice }}</span>
         </div>
         <textarea v-if="manualText" ref="manual" class="manual-copy" :value="manualText" readonly aria-label="手动复制回答" />

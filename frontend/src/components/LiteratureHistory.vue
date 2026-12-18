@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref } from "vue";
 import { ChevronDown, Download, Ellipsis, History, Pin, RefreshCw, Search } from "lucide-vue-next";
-import { downloadTurns } from "../qaExport";
+import { downloadResearchNote } from "../qaExport";
 import { type ConversationThread, literatureRequest, secondsLabel, stateNames, timeLabel, type HistoryItem } from "../literature";
 import { describeHttpError, downloadBlob, isAbortError } from "../http";
 import { apiPath } from "../urls";
@@ -18,7 +18,7 @@ const draft = ref("");
 const target = ref<HistoryItem>();
 const operation = ref<"rename" | "delete">("rename");
 const manageError = ref("");
-type Action = "rename" | "pin" | "unpin" | "delete" | "restore" | "md" | "csv";
+type Action = "rename" | "pin" | "unpin" | "delete" | "restore" | "md";
 
 function switchList() {
   trash.value = !trash.value;
@@ -50,9 +50,9 @@ async function manage(item: HistoryItem, action: Action) {
   saving.value = true;
   manageError.value = "";
   try {
-    if (action === "csv" || action === "md") {
+    if (action === "md") {
       const thread = await literatureRequest<ConversationThread>(url);
-      downloadTurns(thread.turns, thread.title || item.question, action);
+      downloadResearchNote(thread.turns, thread.title || item.question);
     } else {
       const result = await literatureRequest<{ title?: string }>(url + "/manage", {
         action, ...(action === "rename" ? { title: draft.value.trim() } : {}),
@@ -211,7 +211,6 @@ refresh();
             {{ item.pinned_at ? "取消置顶" : "置顶" }}
           </button>
           <button :disabled="saving" @click="manage(item, 'md')">导出科研笔记</button>
-          <button :disabled="saving" @click="manage(item, 'csv')">导出 CSV</button>
           <button class="lh-danger" :disabled="saving || props.submitting || item.status === 'processing'"
             :title="item.status === 'processing' ? '请先停止生成' : undefined" @click="confirmChange(item, 'delete')">删除</button>
         </div>
