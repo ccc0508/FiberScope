@@ -130,7 +130,8 @@ def test_pool_bounds_parallel_streams_and_reuses_them(session, monkeypatch):
     from threading import Barrier, Event
 
     pool = QuestionWorkerPool('run', worker_path=session.path)
-    ready, release = Barrier(3, timeout=10), Event()
+    modes = [1, 2, 3]
+    ready, release = Barrier(len(modes) + 1, timeout=10), Event()
     original = _ToolWorker._exchange
 
     def hold(proc, payload, responses):
@@ -141,23 +142,23 @@ def test_pool_bounds_parallel_streams_and_reuses_them(session, monkeypatch):
     monkeypatch.setattr(_ToolWorker, '_exchange', staticmethod(hold))
     monkeypatch.setattr(agent_runner, 'run_tool_worker', lambda *_: pytest.fail('unexpected one-shot process'))
     try:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            requests = [dict(run_id='run', mode=i, tool_call={'tool': 'search_literature'}) for i in (1, 2)]
+        with ThreadPoolExecutor(max_workers=len(modes)) as executor:
+            requests = [dict(run_id='run', mode=i, tool_call={'tool': 'search_literature'}) for i in modes]
             futures = [executor.submit(pool.call, request, 15) for request in requests]
             try:
                 ready.wait()
                 processes = [w.process for w in pool._workers]
-                assert len({p.pid for p in processes}) == 2
-                expired = pool.call(dict(run_id='run', mode=3), .05)
+                assert len({p.pid for p in processes}) == len(modes)
+                expired = pool.call(dict(run_id='run', mode=4), .05)
                 assert expired['error_code'] == 'tool_timeout'
                 assert expired['worker_diagnostic']['kind'] == 'pool_deadline_exhausted'
             finally:
                 release.set()
-            assert [f.result()['mode'] for f in futures] == [1, 2]
-            # Second parallel wave must use the very same two processes.
+            assert [f.result()['mode'] for f in futures] == modes
+            # Second parallel wave must reuse the same processes.
             futures = [executor.submit(pool.call, request, 15) for request in requests]
             ready.wait()
-            assert [f.result()['mode'] for f in futures] == [1, 2]
+            assert [f.result()['mode'] for f in futures] == modes
             assert [w.process for w in pool._workers] == processes
     finally:
         pool.close()

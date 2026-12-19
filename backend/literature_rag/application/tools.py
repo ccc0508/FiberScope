@@ -35,7 +35,7 @@ SEARCH_HITS_PER_DOCUMENT = 3
 SHARED_SEARCH_HITS_PER_DOCUMENT = 8
 MAX_SCOPED_QUERIES_PER_PAPER = 5
 MAX_PARALLEL_SEARCHES = 5
-QUESTION_WORKER_LIMIT = 2
+QUESTION_WORKER_LIMIT = 3
 SEARCH_DECOMPOSITION_GUIDANCE = """
 Scope searches to exact document_id when the paper is known. Leave it out for a full-library search.
 """
