@@ -5,6 +5,7 @@ import os
 import pytest
 
 import agent_runner
+import literature_worker
 from agent_runner import QuestionWorkerPool, _ToolWorker
 from literature_rag.application.tools import ToolTraceStore
 from tests.test_body_table_context import source_library
@@ -66,6 +67,49 @@ else:
     finally:
         session.close()
     assert proc.poll() is not None
+
+
+def test_literature_runtime_caches_immutable_resources_without_sharing_tool_state(tmp_path, monkeypatch):
+    """P2.3 keeps expensive library clients per worker, not per request."""
+    (tmp_path / 'metadata.sqlite3').touch()
+    calls = {name: 0 for name in ('search', 'tables', 'visual', 'assets', 'body', 'reranker')}
+
+    monkeypatch.setattr(literature_worker, '_search_clients',
+                        lambda settings, root: (calls.__setitem__('search', calls['search'] + 1) or
+                                                (object(), object())))
+
+    from literature_rag.application.table_evidence import TableRelations
+    from literature_rag.application.visual_evidence import VisualAssetDirectory, VisualCatalog
+    from literature_rag.application.body_context import BodySectionCatalog
+    import literature_rag.adapters.providers.rerank as rerank_provider
+
+    def loader(name):
+        def load(cls, *args):
+            calls[name] += 1
+            return object()
+        return classmethod(load)
+
+    monkeypatch.setattr(TableRelations, 'load', loader('tables'))
+    monkeypatch.setattr(VisualCatalog, 'load', loader('visual'))
+    monkeypatch.setattr(VisualAssetDirectory, 'load', loader('assets'))
+    monkeypatch.setattr(BodySectionCatalog, 'load', loader('body'))
+    monkeypatch.setattr(rerank_provider, 'build_reranker',
+                        lambda settings: calls.__setitem__('reranker', calls['reranker'] + 1) or object())
+
+    runtime = literature_worker.LiteratureRuntime(tmp_path)
+    try:
+        assert runtime.search_clients() == runtime.search_clients()
+        assert runtime.tables() is runtime.tables()
+        assert runtime.images(full=True) is runtime.images(full=True)
+        assert runtime.images(validate=False) is runtime.images(validate=False)
+        # A later validated image lookup upgrades the unvalidated cache once.
+        assert runtime.images(validate=True) is runtime.images(validate=True)
+        assert runtime.body() is runtime.body()
+        assert runtime.reranker_client() is runtime.reranker_client()
+    finally:
+        runtime.close()
+    assert calls == {'search': 1, 'tables': 1, 'visual': 1,
+                     'assets': 2, 'body': 1, 'reranker': 1}
 
 
 @pytest.fixture

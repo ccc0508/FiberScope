@@ -47,6 +47,98 @@ def _search_clients(settings, root):
     return embedder, vectors
 
 
+class _ReadOnlyMetadata:
+    def __init__(self, path, sqlite3):
+        from literature_rag.adapters.sqlite.metadata_store import SqliteMetadataStore
+
+        class Store(SqliteMetadataStore):
+            def _connect(self):
+                conn = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)
+                conn.row_factory = sqlite3.Row
+                return conn
+
+        self.store = Store(path)
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+
+class LiteratureRuntime:
+    """Cache immutable library resources while keeping each tool's service state local."""
+
+    def __init__(self, data_dir):
+        import sqlite3
+        from literature_rag.config import Settings
+        self.root = Path(data_dir).resolve()
+        self.settings = Settings(_env_file=Path(__file__).resolve().parent / '.env.literature')
+        self.metadata = _ReadOnlyMetadata(self.root / 'metadata.sqlite3', sqlite3).store
+        self.embedder = None
+        self.vectors = None
+        self.table_relations = None
+        self.visual_catalog = None
+        self.visual_assets = None
+        self.visual_assets_validated = False
+        self.body_catalog = None
+        self.reranker = None
+        self.trace_store = None
+
+    def search_clients(self):
+        if self.embedder is None or self.vectors is None:
+            self.embedder, self.vectors = _search_clients(self.settings, self.root)
+        return self.embedder, self.vectors
+
+    def tables(self):
+        if self.table_relations is None:
+            from literature_rag.application.table_evidence import TableRelations
+            self.table_relations = TableRelations.load(
+                self.root, self.metadata, self.settings.embedding_provider,
+                self.settings.embedding_model, self.settings.embedding_dimensions)
+        return self.table_relations
+
+    def images(self, *, full=False, validate=False):
+        if full:
+            if self.visual_catalog is None:
+                from literature_rag.application.visual_evidence import VisualCatalog
+                self.visual_catalog = VisualCatalog.load(
+                    self.root, self.metadata, self.settings.embedding_provider,
+                    self.settings.embedding_model, self.settings.embedding_dimensions)
+            return self.visual_catalog
+        if self.visual_assets is None or (validate and not self.visual_assets_validated):
+            from literature_rag.application.visual_evidence import VisualAssetDirectory
+            self.visual_assets = VisualAssetDirectory.load(
+                self.root, self.metadata if validate else None)
+            self.visual_assets_validated = validate or self.visual_assets_validated
+        return self.visual_assets
+
+    def body(self):
+        if self.body_catalog is None:
+            from literature_rag.application.body_context import BodySectionCatalog
+            self.body_catalog = BodySectionCatalog.load(self.root, self.metadata)
+        return self.body_catalog
+
+    def reranker_client(self):
+        if self.reranker is None:
+            from literature_rag.adapters.providers.rerank import build_reranker
+            self.reranker = build_reranker(self.settings)
+        return self.reranker
+
+    def tools_store(self):
+        if self.trace_store is None:
+            from literature_rag.application.tools import ToolTraceStore
+            self.trace_store = ToolTraceStore(
+                Path(__file__).resolve().parents[1] / '.rag-data/tool-traces.sqlite3')
+        return self.trace_store
+
+    def close(self):
+        for client in (self.embedder, self.reranker):
+            close = getattr(getattr(client, 'client', None), 'close', None)
+            if close:
+                try:
+                    close()
+                except Exception:
+                    pass
+
+
 def _answer_clients(settings, root, body, worker_started):
     if settings.llm_provider == 'deepseek':
         from literature_rag.adapters.providers.deepseek import DeepSeekGenerator as generator_type
@@ -82,13 +174,21 @@ def _answer_clients(settings, root, body, worker_started):
     return generator, evidence_reviewer
 
 
-def main(body):
-    result = _execute(body)
-    if result is not None:
-        print(json.dumps(result, ensure_ascii=False))
+def main(body, runtime=None):
+    owned = runtime is None
+    tool = body.get('tool_call', {}).get('tool') if isinstance(body.get('tool_call'), dict) else None
+    if runtime is None and tool not in ('describe_experiment_data', 'query_experiment_data'):
+        runtime = LiteratureRuntime(body['data_dir'])
+    try:
+        result = _execute(body, runtime)
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=False))
+    finally:
+        if owned and runtime is not None:
+            runtime.close()
 
 
-def _execute(body):
+def _execute(body, runtime):
     from time import perf_counter
     worker_started=perf_counter()
     # SQL workers never need vector stores, embedding clients or generation providers.
@@ -99,22 +199,20 @@ def _execute(body):
         store = ToolTraceStore(Path(__file__).resolve().parents[1]/'.rag-data/tool-traces.sqlite3')
         return execute(body['tool_call'], body['run_id'], store)
 
-    import sqlite3
     from dataclasses import asdict
     from literature_rag.config import Settings
-    from literature_rag.adapters.sqlite.metadata_store import SqliteMetadataStore
     from literature_rag.application.retrieve import RetrievalService
     from literature_rag.application.context import ContextOptions
     from literature_rag.diagnostics import configuration_snapshot, combined_usage
     from literature_rag.domain.errors import ProviderError, InfrastructureError
 
-    root = Path(body['data_dir']).resolve()
+    root = runtime.root
     assembling = 'assemble_scoped_search' in body
     answering = 'tool_call' not in body and not assembling
     needs_search = answering or (not assembling and tool == 'search_literature')
     if needs_search and not (root / 'chroma/chroma.sqlite3').is_file():
         raise FileNotFoundError('missing vector index')
-    settings = Settings(_env_file=Path(__file__).resolve().parent / '.env.literature')
+    settings = runtime.settings
     if not answering:
         # The Agent already constructs its search query. Do not rewrite it again.
         settings = settings.model_copy(update={'query_rewrite_enabled': False, 'query_rewrite_mode': 'dual'})
@@ -125,34 +223,25 @@ def _execute(body):
                       not all((settings.llm_api_key, settings.llm_model))):
         raise ValueError('missing or unsupported generation configuration')
 
-    class ReadOnlyMetadata(SqliteMetadataStore):
-        def _connect(self):
-            conn = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)
-            conn.row_factory = sqlite3.Row
-            return conn
-
-    metadata = ReadOnlyMetadata(root / 'metadata.sqlite3')
+    metadata = runtime.metadata
     embedder = vectors = None
     if needs_search:
-        embedder, vectors = _search_clients(settings, root)
+        embedder, vectors = runtime.search_clients()
     need_tables, need_visual = sidecar_needs(body)
     table_relations = None
     if settings.table_retrieval_enabled and need_tables:
-        from literature_rag.application.table_evidence import TableRelations, TableVectorSearch
-        table_relations = TableRelations.load(root, metadata, settings.embedding_provider,
-                                             settings.embedding_model, settings.embedding_dimensions)
+        from literature_rag.application.table_evidence import TableVectorSearch
+        table_relations = runtime.tables()
         if needs_search:
             vectors = TableVectorSearch(vectors, table_relations)
     visual_catalog=None
     if settings.visual_retrieval_enabled and need_visual == 'full':
-        from literature_rag.application.visual_evidence import VisualCatalog,VisualVectorSearch
-        visual_catalog=VisualCatalog.load(root,metadata,settings.embedding_provider,
-            settings.embedding_model,settings.embedding_dimensions)
+        from literature_rag.application.visual_evidence import VisualVectorSearch
+        visual_catalog=runtime.images(full=True)
         if needs_search:
             vectors = VisualVectorSearch(vectors, visual_catalog)
     elif settings.visual_retrieval_enabled and need_visual == 'assets':
-        from literature_rag.application.visual_evidence import VisualAssetDirectory
-        visual_catalog = VisualAssetDirectory.load(root, metadata if tool in IMAGE_TOOLS else None)
+        visual_catalog = runtime.images(validate=tool in IMAGE_TOOLS)
     query_rewriter=None
     if answering and settings.query_rewrite_enabled:
         from literature_rag.adapters.providers.query_rewrite import DeepSeekQueryRewriter
@@ -162,8 +251,7 @@ def _execute(body):
     reranker=None
     rerank_calls=[]
     if needs_search and settings.rerank_enabled:
-        from literature_rag.adapters.providers.rerank import build_reranker
-        provider_reranker = build_reranker(settings)
+        provider_reranker = runtime.reranker_client()
 
         class CapturedReranker:
             @property
@@ -234,8 +322,7 @@ def _execute(body):
                                       settings.context_max_evidence_chars,settings.context_max_total_chars)
         body_context_catalog=None
         if settings.context_expansion_strategy == 'body_section' and (assembling or tool not in IMAGE_TOOLS):
-            from literature_rag.application.body_context import BodySectionCatalog
-            body_context_catalog=BodySectionCatalog.load(root,metadata)
+            body_context_catalog=runtime.body()
         service_type = CapturedRetriever if answering else RetrievalService
         retriever = service_type(metadata, vectors, embedder,context_options,table_relations,reranker,
             body_context_catalog=body_context_catalog,query_rewriter=query_rewriter,
@@ -255,8 +342,8 @@ def _execute(body):
             return dict(result=output, context_diagnostics=retriever.last_context_diagnostics,
                         internal_steps=records())
         if 'tool_call' in body:
-            from literature_rag.application.tools import LiteratureTools, ToolTraceStore
-            store = ToolTraceStore(Path(__file__).resolve().parents[1]/'.rag-data/tool-traces.sqlite3')
+            from literature_rag.application.tools import LiteratureTools
+            store = runtime.tools_store()
             toolset = LiteratureTools(retriever, root, store, min_score=settings.min_score,
                 provenance=configuration)
             return toolset.call(body['tool_call'], run_id=body['run_id'],
@@ -315,22 +402,42 @@ def run_stream():
     from literature_rag.diagnostics import sanitize_worker_exception_details, worker_exception_details
     from literature_rag.stage_trace import StageTrace
 
+    runtime = None
     for line in sys.stdin.buffer:
         request_id = None
+        candidate = runtime
+        owns_candidate = False
         try:
             request = json.loads(line)
             request_id = request['request_id']
             body = request['body']
             if 'tool_call' not in body and 'assemble_scoped_search' not in body:
                 raise ValueError('expected a tool or shared context request')
+            data_dir = Path(body['data_dir']).resolve()
+            candidate = runtime
+            owns_candidate = False
+            if candidate is None:
+                candidate = LiteratureRuntime(data_dir)
+                owns_candidate = True
+            elif candidate.root != data_dir:
+                raise ValueError('worker data directory cannot change during a session')
             with StageTrace():
-                result = _execute(body)
+                result = _execute(body, candidate)
+            # Commit a newly created runtime only after the request completed.
+            # An invalid first request must not poison the worker with a bad
+            # data directory or partially initialized library resources.
+            if owns_candidate:
+                runtime = candidate
             reply = dict(request_id=request_id, result=result)
         except Exception as error:
+            if owns_candidate and candidate is not runtime:
+                candidate.close()
             reply = dict(request_id=request_id,
                          error=sanitize_worker_exception_details(worker_exception_details(error)))
         sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=False).encode('utf-8') + b'\n')
         sys.stdout.buffer.flush()
+    if runtime is not None:
+        runtime.close()
 
 
 def run_cli():
