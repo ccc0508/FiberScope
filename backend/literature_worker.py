@@ -83,6 +83,12 @@ def _answer_clients(settings, root, body, worker_started):
 
 
 def main(body):
+    result = _execute(body)
+    if result is not None:
+        print(json.dumps(result, ensure_ascii=False))
+
+
+def _execute(body):
     from time import perf_counter
     worker_started=perf_counter()
     # SQL workers never need vector stores, embedding clients or generation providers.
@@ -91,8 +97,7 @@ def main(body):
         from app.experiment_sql import execute
         from literature_rag.application.tools import ToolTraceStore
         store = ToolTraceStore(Path(__file__).resolve().parents[1]/'.rag-data/tool-traces.sqlite3')
-        print(json.dumps(execute(body['tool_call'], body['run_id'], store), ensure_ascii=False))
-        return
+        return execute(body['tool_call'], body['run_id'], store)
 
     import sqlite3
     from dataclasses import asdict
@@ -247,20 +252,17 @@ def main(body):
                 raise ValueError('Invalid shared search evidence')
             expanded = retriever.assemble_context(seeds, payload['query'])
             output = LiteratureTools(retriever, root, None).search_result(expanded)
-            print(json.dumps(dict(result=output, context_diagnostics=retriever.last_context_diagnostics,
-                                  internal_steps=records()), ensure_ascii=False))
-            return
+            return dict(result=output, context_diagnostics=retriever.last_context_diagnostics,
+                        internal_steps=records())
         if 'tool_call' in body:
             from literature_rag.application.tools import LiteratureTools, ToolTraceStore
             store = ToolTraceStore(Path(__file__).resolve().parents[1]/'.rag-data/tool-traces.sqlite3')
             toolset = LiteratureTools(retriever, root, store, min_score=settings.min_score,
                 provenance=configuration)
-            result = toolset.call(body['tool_call'], run_id=body['run_id'],
+            return toolset.call(body['tool_call'], run_id=body['run_id'],
                 parent_call_id=body.get('parent_call_id'),
                 defer_search_registration=body.get('defer_search_registration', False),
                 rank_search_only=body.get('rank_search_only', False))
-            print(json.dumps(result, ensure_ascii=False))
-            return
         if settings.corrective_review_enabled:
             from literature_rag.application.corrective_review import CorrectiveReviewService,TargetedEvidenceReader
             evidence_reviewer=CorrectiveReviewService(evidence_reviewer,TargetedEvidenceReader(retriever),
@@ -308,6 +310,29 @@ def main(body):
                       'retrieved_evidence': [asdict(e) for e in evidence_by_chunk.values()]}, ensure_ascii=False))
 
 
+def run_stream():
+    """Private request/reply channel. Keep only the interpreter alive across calls."""
+    from literature_rag.diagnostics import sanitize_worker_exception_details, worker_exception_details
+    from literature_rag.stage_trace import StageTrace
+
+    for line in sys.stdin.buffer:
+        request_id = None
+        try:
+            request = json.loads(line)
+            request_id = request['request_id']
+            body = request['body']
+            if 'tool_call' not in body and 'assemble_scoped_search' not in body:
+                raise ValueError('expected a literature tool request')
+            with StageTrace():
+                result = _execute(body)
+            reply = dict(request_id=request_id, result=result)
+        except Exception as error:
+            reply = dict(request_id=request_id,
+                         error=sanitize_worker_exception_details(worker_exception_details(error)))
+        sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=False).encode('utf-8') + b'\n')
+        sys.stdout.buffer.flush()
+
+
 def run_cli():
     body = None
     try:
@@ -325,4 +350,4 @@ def run_cli():
 
 
 if __name__ == '__main__':
-    run_cli()
+    run_stream() if '--server' in sys.argv[1:] else run_cli()

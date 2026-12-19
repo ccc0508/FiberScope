@@ -3,6 +3,8 @@ import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from queue import Empty, Queue
+from threading import Lock, Thread
 import json
 from pathlib import Path
 import subprocess
@@ -26,6 +28,16 @@ from literature_rag.diagnostics import (
 from literature_rag.stage_trace import StageTrace, stage
 from literature_rag.application.paper_directory import load_paper_directory
 from literature_rag.state_io import save_state
+
+
+def _stderr_signatures(stderr):
+    stderr = stderr.lower()
+    return [name for name, markers in (
+        ('memory_allocation', (b'out of memory', b'failed to allocate', b'paging file is too small')),
+        ('native_panic', (b'panicked at',)),
+        ('python_fatal_error', (b'fatal python error',)),
+        ('sqlite_lock', (b'database is locked',)),
+    ) if any(marker in stderr for marker in markers)]
 
 
 def run_tool_worker(body, timeout):
@@ -61,15 +73,8 @@ def run_tool_worker(body, timeout):
                     except (ValueError, RecursionError):
                         pass
                 break
-        stderr = result.stderr.lower()
-        signatures = [name for name, markers in (
-            ('memory_allocation', (b'out of memory', b'failed to allocate', b'paging file is too small')),
-            ('native_panic', (b'panicked at',)),
-            ('python_fatal_error', (b'fatal python error',)),
-            ('sqlite_lock', (b'database is locked',)),
-        ) if any(marker in stderr for marker in markers)]
         return failure('nonzero_exit', returncode=result.returncode,
-                       exceptions=exceptions, stderr_signatures=signatures, **sizes)
+                       exceptions=exceptions, stderr_signatures=_stderr_signatures(result.stderr), **sizes)
     try:
         output = json.loads(result.stdout.decode('utf-8'))
     except json.JSONDecodeError as error:
@@ -79,6 +84,123 @@ def run_tool_worker(body, timeout):
     if not isinstance(output, dict):
         return failure('invalid_response_type', response_type=type(output).__name__, **sizes)
     return output
+
+
+class LiteratureWorkerSession:
+    """One lazy worker per question. Overlapping searches keep their own isolated processes."""
+
+    def __init__(self, worker_path=None):
+        self.path = worker_path or ROOT / 'backend/literature_worker.py'
+        self.process = None
+        self.lock = Lock()
+        self.stderr_signatures = set()
+
+    def _start(self):
+        self.process = subprocess.Popen(
+            [sys.executable, '-I', '-X', 'utf8', str(self.path), '--server'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        self.stderr_reader = Thread(target=self._drain_stderr, args=(self.process.stderr,), daemon=True)
+        self.stderr_reader.start()
+
+    def _drain_stderr(self, pipe):
+        # Drain even very large native diagnostics without storing raw provider text.
+        tail = b''
+        while data := pipe.read1(8192):
+            self.stderr_signatures.update(_stderr_signatures(tail + data))
+            tail = data[-32:]
+
+    @staticmethod
+    def _exchange(proc, payload, responses):
+        # Both writes (large shared-search seeds) and reads must respect the deadline.
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            responses.put(proc.stdout.readline())
+        except (OSError, ValueError) as error:
+            responses.put(error)
+
+    def call(self, body, timeout):
+        operation = body.get('tool_call', {}).get('tool', 'assemble_scoped_search')
+
+        def failure(kind, *, code='worker_failed', **details):
+            return dict(status='failed', error_code=code,
+                        worker_diagnostic=dict(kind=kind, operation=operation, **details))
+
+        if timeout <= 0:
+            return failure('deadline_exhausted', code='tool_timeout')
+        if not self.lock.acquire(blocking=False):
+            # The existing bounded parallel executor registers results in request order.
+            return run_tool_worker(body, timeout)
+        try:
+            deadline = monotonic() + timeout
+            request_id = uuid4().hex
+            payload = json.dumps(dict(request_id=request_id, body=body), ensure_ascii=False).encode('utf-8') + b'\n'
+            if self.process is None or self.process.poll() is not None:
+                self.close()
+                self._start()
+            self.stderr_signatures.clear()
+            if monotonic() >= deadline:
+                return failure('deadline_exhausted', code='tool_timeout')
+            responses = Queue(maxsize=1)
+            io = Thread(target=self._exchange, args=(self.process, payload, responses), daemon=True)
+            io.start()
+            try:
+                raw = responses.get(timeout=max(0, deadline - monotonic()))
+            except Empty:
+                self.close(abort=True)
+                return failure('timeout', code='tool_timeout', timeout_seconds=timeout)
+            if isinstance(raw, Exception):
+                raise raw
+            if not raw:
+                proc = self.process
+                self.close(abort=True)
+                return failure('worker_exited', returncode=proc.returncode,
+                               stderr_signatures=sorted(self.stderr_signatures))
+            reply = json.loads(raw)
+            if not isinstance(reply, dict) or reply.get('request_id') != request_id:
+                self.close(abort=True)
+                return failure('invalid_response_id')
+            if 'error' in reply:
+                return failure('request_error', exceptions=sanitize_worker_exception_details(reply['error']))
+            result = reply.get('result')
+            if not isinstance(result, dict):
+                self.close(abort=True)
+                return failure('invalid_response_type')
+            return result
+        except (OSError, ValueError, RecursionError) as error:
+            self.close(abort=True)
+            return failure('process_io_error' if isinstance(error, OSError) else 'invalid_response',
+                           exceptions=worker_exception_details(error))
+        finally:
+            self.lock.release()
+
+    def close(self, *, abort=False):
+        proc, self.process = self.process, None
+        if proc is None:
+            return
+        # EOF normally lets the worker release its own resources. On timeout kill
+        # before touching buffered stdin, which the exchange thread may still hold.
+        try:
+            if not abort:
+                proc.stdin.close()
+                proc.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            proc.wait()
+            self.stderr_reader.join()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 def finalize_shared_search(records, run_id, timeout, *, assemble, context_limits=None):
@@ -472,10 +594,14 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
     store=ToolTraceStore(ROOT/'.rag-data/tool-traces.sqlite3')
 
     telemetry.tool_steps = store.internal_steps
+    literature_worker = LiteratureWorkerSession()
 
     def worker(body, timeout):
         body['data_dir'] = str(a.library.resolve())
-        return run_tool_worker(body, timeout)
+        tool = body.get('tool_call', {}).get('tool')
+        if tool in ('describe_experiment_data', 'query_experiment_data'):
+            return run_tool_worker(body, timeout)
+        return literature_worker.call(body, timeout)
 
     def execute(request, rid, timeout, *, defer_search_registration=False, rank_search_only=False):
         body = dict(tool_call=request, run_id=rid, defer_search_registration=defer_search_registration,
@@ -524,6 +650,7 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
         if journal and result['status'] not in ('paused', 'handoff'):
             journal.mark('finished', state_path)
     finally:
+        literature_worker.close()
         telemetry.close()
         telemetry.flush()
     (out/'evidence.json').write_text(json.dumps(store.evidence(run_id),ensure_ascii=False,indent=2),encoding='utf-8')
