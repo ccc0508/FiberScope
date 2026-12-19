@@ -1,10 +1,9 @@
-"""Private PDF intake, deliberately separate from publishing an index."""
+"""Shared PDF intake, deliberately separate from publishing an index."""
 from contextlib import asynccontextmanager
 from datetime import date
 from hashlib import sha256
 import json
 import logging
-from secrets import compare_digest
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
@@ -31,7 +30,7 @@ class Confirmation(BaseModel):
 
 
 def page_count(payload):
-    # Optional parsing dependency, loaded only on an authenticated upload.
+    # Optional parsing dependency, loaded only on upload.
     try:
         import pymupdf
     except ImportError:
@@ -108,19 +107,16 @@ def router(config, check_origin):
     path = config.catalog_path
     settings = MinerUSettings()
 
-    def authorize(request: Request, response: Response):
+    def intake_request(request: Request, response: Response):
         check_origin(request)
         response.headers["Cache-Control"] = "no-store"
-        if not compare_digest(request.headers.get("Authorization", "").encode(),
-                              ("Bearer " + config.intake_token).encode()):
-            raise HTTPException(401, "请输入有效的文献管理令牌。")
 
     @asynccontextmanager
     async def lifespan(_):
         await run_in_threadpool(initialize, path, config.library_root)
         yield
 
-    routes = APIRouter(prefix="/intake", dependencies=[Depends(authorize)], lifespan=lifespan)
+    routes = APIRouter(prefix="/intake", dependencies=[Depends(intake_request)], lifespan=lifespan)
 
     @routes.get("")
     def records():

@@ -279,7 +279,7 @@ def run_agent_answer(config, question, *, run_id=None, first_round_only=False, c
     from .qa_tracing import step, context
     with step('qa.agent_process', run_id=rid):
         env = agent_subprocess_env(context())
-        if getattr(config, 'intake_token', '') and config.catalog_path.is_file():
+        if getattr(config, 'intake_enabled', False) and config.catalog_path.is_file():
             env['FIBERSCOPE_PAPER_CATALOG'] = str(config.catalog_path)
         args = [
             sys.executable, '-I', '-X', 'utf8',

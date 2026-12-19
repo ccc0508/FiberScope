@@ -16,7 +16,6 @@ from literature_rag.application.paper_catalog import connect, initialize, legacy
 from literature_rag.application.paper_directory import load_paper_directory
 
 URL = "/api/v1/literature/intake"
-AUTH = {"Authorization": "Bearer local-test"}
 FIELDS = dict(title="修正后的题名", authors=["甲", "乙"], year=2023, doi="10.1234/2022.foo", abstract="摘要")
 
 
@@ -58,7 +57,7 @@ def config(tmp_path, monkeypatch):
             db.execute("INSERT INTO documents(id,filename,file_hash) VALUES (?,?,?)",
                        (did, did + ".pdf", item["pdf_sha256"]))
             db.execute("INSERT INTO chunks VALUES (?)", (did,))
-    return literature.LiteratureSettings(_env_file=None, enabled=True, intake_token="local-test",
+    return literature.LiteratureSettings(_env_file=None, enabled=True, intake_enabled=True,
                                          data_dir=tmp_path, library_dir=index)
 
 
@@ -76,7 +75,7 @@ def client(config, monkeypatch):
 
 def upload(client, data):
     return client.post(URL, content=data, params={"filename": "article.pdf"},
-                       headers={**AUTH, "Content-Type": "application/pdf"})
+                       headers={"Content-Type": "application/pdf"})
 
 
 def test_seed_is_idempotent_hash_bound_and_read_only(config):
@@ -98,7 +97,7 @@ def test_seed_is_idempotent_hash_bound_and_read_only(config):
 
 
 def test_management_is_opt_in(config):
-    config.intake_token = ""
+    config.intake_enabled = False
     app = FastAPI()
     app.include_router(literature.router(config))
     with TestClient(app) as client:
@@ -106,17 +105,19 @@ def test_management_is_opt_in(config):
         assert not config.catalog_path.exists()
 
 
-def test_private_upload_and_pdf_validation(client, config, pdf):
-    assert client.get(URL).status_code == 401
-    assert client.get(URL + "/" + "a" * 64 + "/pdf").status_code == 401
-    assert client.get(URL, headers={**AUTH, "origin": "https://example.org"}).status_code == 403
+def test_shared_intake_and_pdf_validation(client, config, pdf):
+    assert client.get("/api/v1/literature/documents").json()["intake_enabled"] is True
+    response = client.get(URL)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert client.get(URL + "/" + "a" * 64 + "/pdf").status_code == 404
+    assert client.get(URL, headers={"origin": "https://example.org"}).status_code == 403
     assert upload(client, b"invalid").status_code == 422
     assert upload(client, b"%PDF-broken").status_code == 422
-    assert client.get(URL + "/invalid/pdf", headers=AUTH).status_code == 422
+    assert client.get(URL + "/invalid/pdf").status_code == 422
     with sqlite3.connect(config.library_root / "metadata.sqlite3") as db:
         db.execute("UPDATE documents SET file_hash=?", (sha256(pdf).hexdigest(),))
     assert upload(client, pdf).status_code == 409
-    assert not client.get(URL, headers=AUTH).json()["items"]
+    assert not client.get(URL).json()["items"]
 
 
 def test_upload_review_and_confirm_do_not_publish(config, client, pdf):
@@ -125,17 +126,17 @@ def test_upload_review_and_confirm_do_not_publish(config, client, pdf):
     assert result.status_code == 202
     url = URL + "/" + result.json()["id"]
     assert upload(client, pdf).status_code == 409
-    assert client.get(url + "/pdf", headers=AUTH).content == pdf
-    data = client.get(url, headers=AUTH).json()
+    assert client.get(url + "/pdf").content == pdf
+    data = client.get(url).json()
     assert (data["year"], data["doi"], data["tables"], data["images"]) == (2023, FIELDS["doi"], 1, 1)
     assert data["authors"] == ["Alice A", "Soffia B"] and data["abstract"] == "Research"
     assert data["status"] == "review"
     for invalid in ({"year": None}, {"authors": ["  "]}, {"title": ""}, {"extra": "not allowed"}):
-        assert client.post(url + "/confirm", headers=AUTH, json={**FIELDS, **invalid}).status_code == 422
-    assert client.post(url + "/confirm", json=FIELDS, headers=AUTH).status_code == 200
-    assert client.post(url + "/confirm", json=FIELDS, headers=AUTH).status_code == 409
-    assert client.post(url + "/retry", headers=AUTH).status_code == 409
-    confirmed = client.get(url, headers=AUTH).json()
+        assert client.post(url + "/confirm", json={**FIELDS, **invalid}).status_code == 422
+    assert client.post(url + "/confirm", json=FIELDS).status_code == 200
+    assert client.post(url + "/confirm", json=FIELDS).status_code == 409
+    assert client.post(url + "/retry").status_code == 409
+    confirmed = client.get(url).json()
     assert confirmed["status"] == "confirmed" and FIELDS.items() <= confirmed.items()
     with connect(config.catalog_path) as db:
         assert json.loads(db.execute("SELECT proposal FROM intakes").fetchone()[0])["title"] == "Paper title"
@@ -151,16 +152,16 @@ def test_failure_redaction_busy_recovery_and_retry(config, client, pdf, monkeypa
     with monkeypatch.context() as patch:
         patch.setattr(paper_intake, "fetch_archive", fail)
         url = URL + "/" + upload(client, pdf).json()["id"]
-    item = client.get(URL, headers=AUTH).json()["items"][0]
+    item = client.get(URL).json()["items"][0]
     assert item["status"] == "failed" and "secret" not in item["error"]
     with connect(config.catalog_path) as db:
         db.execute("UPDATE intakes SET status='parsing'")
     with FileLock(str(config.catalog_path) + ".lock"):
-        assert client.get(URL, headers=AUTH).json()["items"][0]["status"] == "parsing"
+        assert client.get(URL).json()["items"][0]["status"] == "parsing"
         assert upload(client, pdf).status_code == 409
-    assert client.get(URL, headers=AUTH).json()["items"][0]["status"] == "failed"
-    assert client.post(url + "/retry", headers=AUTH).status_code == 202
-    assert client.get(url, headers=AUTH).json()["status"] == "review"
+    assert client.get(URL).json()["items"][0]["status"] == "failed"
+    assert client.post(url + "/retry").status_code == 202
+    assert client.get(url).json()["status"] == "review"
 
 
 @pytest.mark.parametrize("status", [404, 410, 403, 429, 503])

@@ -5,9 +5,9 @@
 ## 启用
 
 1. 在原文献问答环境中安装 `backend/requirements-parsing-review.txt` 的依赖。上传前由 PyMuPDF 检查 PDF 和页数。
-2. 保留 `backend/.env.literature` 现有配置，启用 `LITERATURE_ENABLED=true`，将 `LITERATURE_INTAKE_TOKEN` 设为独立的随机管理令牌。可用 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成。留空时入口隐藏，管理接口不注册。
+2. 在 `backend/.env.literature` 中设置 `LITERATURE_ENABLED=true` 和 `LITERATURE_INTAKE_ENABLED=true`。文献管理默认关闭，开启后**所有能访问该站点的访客均可上传、下载、重试解析和确认文献**。共享站点前请确认论文授权范围及解析额度。
 3. 在服务端 `backend/.env.mineru` 配置 `MINERU_API_TOKEN`。服务地址限 `https://mineru.net`，默认模型为 `vlm`。没有解析令牌仍可核对历史记录，上传和重试停用。
-4. 重启后端，使用更新后的前端打开“文献问答 → 管理文献”，输入文献管理令牌。令牌仅在窗口打开期间保存在内存中。仅在本机或 HTTPS 下使用，避免在公网 HTTP 传输令牌和论文。反向代理需允许 PDF 请求体，应用限制为 25 MiB、200 页。
+4. 重启后端，在新版前端点击“文献问答 → 管理文献”即可进入。反向代理需允许 PDF 请求体，应用限制为 25 MiB、200 页。
 
 ## 核对与恢复
 
@@ -23,7 +23,7 @@
 
 ## 管理 API
 
-管理接口统一位于 `/api/v1/literature/intake`，使用 `Authorization: Bearer <管理令牌>`。下表中的 `{digest}` 是 64 位小写 PDF SHA-256。
+管理接口统一位于 `/api/v1/literature/intake`，无需登录，保留请求来源校验。下表中的 `{digest}` 是 64 位小写 PDF SHA-256。
 
 | 方法 | 相对路径 | 功能 |
 | --- | --- | --- |

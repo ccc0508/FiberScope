@@ -19,7 +19,6 @@ type Review = Paper & {
 
 const dialog = ref<HTMLDialogElement>();
 const picker = ref<HTMLInputElement>();
-const token = ref("");
 const catalog = ref<Catalog>();
 const selected = ref("");
 const review = ref<Review>();
@@ -35,23 +34,21 @@ let session = new AbortController();
 function openManager() {
   session = new AbortController();
   dialog.value?.showModal();
+  void run(refresh);
 }
 
 function reset() {
   session.abort();
   window.clearTimeout(timer);
-  token.value = selected.value = error.value = authorLines.value = "";
+  selected.value = error.value = authorLines.value = "";
   catalog.value = review.value = undefined;
   busy.value = false;
 }
 onBeforeUnmount(reset);
 
-function headers() {
-  return { Authorization: "Bearer " + token.value };
-}
 function request<T>(path: string, options: HttpRequestOptions = {}) {
   return httpJson<T>(root + path, {
-    ...options, signal: session.signal, headers: { ...headers(), ...options.headers },
+    ...options, signal: session.signal,
   });
 }
 
@@ -136,7 +133,7 @@ async function retry() {
 }
 
 async function download() {
-  await downloadBlob(root + "/" + selected.value + "/pdf", { headers: headers(), signal: session.signal });
+  await downloadBlob(root + "/" + selected.value + "/pdf", { signal: session.signal });
 }
 </script>
 
@@ -145,24 +142,21 @@ async function download() {
     <BookOpen :size="15" />管理文献
   </button>
   <Teleport to="body">
-    <dialog ref="dialog" class="intake" :class="{ locked: !catalog }" aria-labelledby="intake-title" @close="reset">
+    <dialog ref="dialog" class="intake" aria-labelledby="intake-title" @close="reset">
       <header>
         <h2 id="intake-title">管理文献</h2>
-        <button v-if="catalog" class="button" :disabled="busy" @click="run(refresh)">刷新</button>
+        <button class="button" :disabled="busy" @click="run(refresh)">刷新</button>
         <button class="button" aria-label="关闭文献管理" @click="dialog?.close()"><X :size="16" /></button>
       </header>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
-      <form v-if="!catalog" class="login" @submit.prevent="run(refresh)">
-        <label>文献管理令牌<input v-model.trim="token" type="password" autocomplete="off" required autofocus /></label>
-        <button class="button primary" :disabled="busy">进入管理</button>
-      </form>
-      <div v-else class="workspace">
+      <p v-if="!catalog && busy" class="loading" role="status">正在加载文献和导入记录…</p>
+      <div v-if="catalog" class="workspace">
         <aside>
           <input ref="picker" type="file" accept="application/pdf,.pdf" hidden @change="upload" />
           <button class="button primary" :disabled="busy || parsing || !catalog.parser_ready" @click="picker?.click()">
             <FilePlus2 :size="16" />上传 PDF
           </button>
-          <p v-if="catalog.parser_ready">文件将发送至 MinerU 解析。仅上传可共享的论文，限 25 MB、200 页。</p>
+          <p v-if="catalog.parser_ready">PDF 会发送至 MinerU 解析，所有访客均可下载和确认。限 25 MB、200 页。</p>
           <p v-else>管理端尚未配置 MinerU，暂时无法上传。</p>
           <h3>导入记录 · {{ catalog.items.length }}</h3>
           <button v-for="row in catalog.items" :key="row.id" class="record" :aria-pressed="selected === row.id"
@@ -227,16 +221,15 @@ async function download() {
   border-radius: var(--radius); font-size: 14px; overflow-wrap: anywhere;
 }
 .intake::backdrop { background: rgb(16 10 31 / 45%); }
-.locked { width: min(400px, 94vw); }
 header, .heading { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 header { padding: 16px 22px; border-bottom: 1px solid var(--line); }
 h2, h3 { margin: 0 auto 0 0; font-size: 17px; line-height: 1.5; }
 h3 { font-size: 15px; }
 p { margin: 7px 0 14px; color: var(--text-2); font-size: 13px; line-height: 1.6; }
 .error, .failed { color: var(--bad); }
-.error { margin: 12px 22px; }
+.error, .loading { margin: 12px 22px; }
 .workspace { display: grid; grid-template-columns: 270px minmax(0, 1fr); }
-aside, section, .login { padding: 22px; max-height: 73dvh; overflow: auto; }
+aside, section { padding: 22px; max-height: 73dvh; overflow: auto; }
 aside { background: var(--surface-2); }
 aside > .primary { width: 100%; }
 aside h3 { margin: 24px 0 10px; }
@@ -253,7 +246,7 @@ article { border-top: 1px solid var(--line); padding-top: 14px; line-height: 1.5
 article a, summary { color: var(--bl-ink); cursor: pointer; }
 details { margin-bottom: 16px; }
 details p { max-height: 220px; overflow: auto; white-space: pre-line; background: var(--surface-2); padding: 12px; }
-fieldset, .login { display: grid; gap: 14px; }
+fieldset { display: grid; gap: 14px; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 fieldset p { margin: 0; }
 label { display: grid; gap: 6px; font-size: 13px; }
