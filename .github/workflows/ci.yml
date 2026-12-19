@@ -225,7 +225,18 @@ jobs:
       - name: Run backend test suite (including real PostgreSQL integration tests)
         env:
           TEST_DB_ENV: ${{ github.workspace }}/.ci/app.env
-        run: python -m pytest -q -c backend/pytest.ini backend/tests
+          PYTHONPATH: backend
+        run: >-
+          python -m pytest -q -c backend/pytest.ini backend/tests
+          -p eval_runtime.system_closure --closure-report output/system-closure-v1/ci.jsonl
+
+      - name: Upload system regression results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: system-closure-v1
+          path: output/system-closure-v1/ci.jsonl
+          if-no-files-found: error
 
   frontend:
     runs-on: ubuntu-latest
