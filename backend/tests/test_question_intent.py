@@ -1533,3 +1533,19 @@ def test_paused_time_is_free_but_spent_budget_and_duplicate_guard_survive(tmp_pa
     assert state["resumptions"][0]["remaining"] == AgentBudget().total_seconds - 15
     assert not calls
     assert state["tool_calls"][-1]["result"]["error_code"] == "duplicate_call"
+
+
+def test_source_quote_repair_accepts_fenced_json_and_rejects_empty_values():
+    from literature_rag.application.agent_workflow import SourceQuoteRepair
+    repair = SourceQuoteRepair('```json\n{"type":"workflow","tasks":[{"id":"t1","goal":"查数据","source_quote":"旧"}]}\n```', {'t1': 'bad'})
+    merged = repair.merge({'t1': '查数据'})
+    assert merged['tasks'][0]['source_quote'] == '查数据'
+    with pytest.raises(ValueError, match='non-empty'):
+        repair.merge({'t1': None})
+
+
+def test_empty_source_quote_is_reported_as_validation_problem():
+    from literature_rag.application.question_intent import _ground_source_quotes
+    from types import SimpleNamespace
+    with pytest.raises(Exception, match='empty'):
+        _ground_source_quotes([SimpleNamespace(id='t1', source_quote='')], '用户问题')

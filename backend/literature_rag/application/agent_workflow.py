@@ -173,7 +173,11 @@ class SourceQuoteRepair:
     """Lock the decoded workflow and accept only replacement spans keyed by failed task ID."""
 
     def __init__(self, original, problems):
-        self.original = json.loads(original)
+        text = original.strip()
+        wrapped = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n?\s*```", text, re.I | re.S)
+        if wrapped:
+            text = wrapped[1]
+        self.original = json.loads(text)
         self.problems = problems
 
     def messages(self, question):
@@ -207,6 +211,8 @@ class SourceQuoteRepair:
             payload = replacements
         if not isinstance(payload, dict) or payload.keys() != self.problems.keys():
             raise ValueError('Return exactly the requested source_quote IDs.')
+        if any(not isinstance(value, str) or not value.strip() for value in payload.values()):
+            raise ValueError('Each repaired source_quote must be a non-empty string.')
         tasks = [dict(t, source_quote=payload[t['id']]) if t['id'] in self.problems else t
                  for t in self.original['tasks']]
         return dict(self.original, tasks=tasks)

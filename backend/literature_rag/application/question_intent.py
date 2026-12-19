@@ -212,6 +212,9 @@ def _ground_source_quotes(tasks, question):
     """Match whitespace runs, then keep the actual user text for downstream evidence registration."""
     problems = {}
     for task in tasks:
+        if not isinstance(task.source_quote, str) or not task.source_quote.strip():
+            problems[task.id] = "empty"
+            continue
         pattern = re.compile(r"\s+".join(map(re.escape, task.source_quote.split())))
         match = pattern.search(question)
         if not match:
