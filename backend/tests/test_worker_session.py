@@ -5,7 +5,7 @@ import os
 import pytest
 
 import agent_runner
-from agent_runner import LiteratureWorkerSession
+from agent_runner import QuestionWorkerPool, _ToolWorker
 from literature_rag.application.tools import ToolTraceStore
 from tests.test_body_table_context import source_library
 
@@ -35,28 +35,34 @@ else:
     store = ToolTraceStore(tmp_path / '.rag-data/tool-traces.sqlite3')
     table = dict(tool='read_table', document_id='paper', chunk_id=chunks[2].id, reason='核对表格')
     directory = dict(tool='list_sections', document_id='paper', reason='查看目录')
-    session = LiteratureWorkerSession()
-    assert session.process is None
+    session = QuestionWorkerPool('run')
+    assert not any(w.process for w in session._workers)
+    sql = dict(tool='query_experiment_data', sql='SELECT sqrt(4)', reason='validation')
     try:
         # Fail before registration, then verify subsequent calls use independent state.
         failed = session.call(dict(tool_call=directory, run_id='run', data_dir=str(tmp_path / 'missing')), 15)
         assert failed['error_code'] == 'worker_failed'
         assert str(tmp_path) not in json.dumps(failed)
-        proc = session.process
+        proc, = [w.process for w in session._workers if w.process]
         ids = []
-        for request in [directory, table, table]:
+        for request in [directory, table, sql, table]:
             body = dict(tool_call=request, run_id='run', data_dir=str(library))
             actual = session.call(body, 15)
-            assert session.process is proc
-            assert actual['status'] == 'completed'
+            assert [w.process for w in session._workers if w.process] == [proc]
+            if request is sql:
+                assert actual['error_code'] == 'unsupported_sql'
+            else:
+                assert actual['status'] == 'completed'
             ids.append(actual.pop('call_id'))
             expected = agent_runner.run_tool_worker(body, 15)
             expected.pop('call_id')
             assert actual == expected
-        assert len(set(ids)) == 3
+        assert len(set(ids)) == 4
+        assert store.internal_steps('run', ids[2])[0]['name'] == 'sql.validation'
+        assert not store.internal_steps('run', ids[3])
         assert [r['call_id'] for r in store.read('run')][::2] == ids
         evidence, = store.evidence('run')
-        assert evidence['ref'] == '[1]' and set(ids[1:]) <= set(evidence['call_ids'])
+        assert evidence['ref'] == '[1]' and set(ids[1::2]) <= set(evidence['call_ids'])
     finally:
         session.close()
     assert proc.poll() is not None
@@ -87,7 +93,7 @@ for line in sys.stdin:
         result = dict(deferred_search_record=dict(status='completed'))
     print(json.dumps(dict(request_id=req['request_id'], result=result)), flush=True)
 """, encoding='utf-8')
-    worker = LiteratureWorkerSession(script)
+    worker = _ToolWorker(script)
     try:
         yield worker
     finally:
@@ -119,26 +125,93 @@ def test_parallel_registration_and_assembly_keep_their_own_response_shapes(sessi
     assert session.process is proc
 
 
-def test_overlapping_tools_do_not_share_the_stream(session, monkeypatch):
-    from threading import Event, Thread
+def test_pool_bounds_parallel_streams_and_reuses_them(session, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
 
-    busy, release = Event(), Event()
-    exchange = session._exchange
+    pool = QuestionWorkerPool('run', worker_path=session.path)
+    ready, release = Barrier(3, timeout=10), Event()
+    original = _ToolWorker._exchange
 
-    def hold(*args):
-        busy.set()
-        assert release.wait(5)
-        exchange(*args)
+    def hold(proc, payload, responses):
+        ready.wait()
+        release.wait(10)
+        original(proc, payload, responses)
 
-    monkeypatch.setattr(session, '_exchange', hold)
-    monkeypatch.setattr(agent_runner, 'run_tool_worker', lambda body, timeout: dict(mode=body['mode']))
-    results = []
-    thread = Thread(target=lambda: results.append(session.call(dict(mode='first'), 10)))
-    thread.start()
+    monkeypatch.setattr(_ToolWorker, '_exchange', staticmethod(hold))
+    monkeypatch.setattr(agent_runner, 'run_tool_worker', lambda *_: pytest.fail('unexpected one-shot process'))
     try:
-        assert busy.wait(5)
-        assert session.call(dict(mode='parallel'), 5) == dict(mode='parallel')
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            requests = [dict(run_id='run', mode=i, tool_call={'tool': 'search_literature'}) for i in (1, 2)]
+            futures = [executor.submit(pool.call, request, 15) for request in requests]
+            try:
+                ready.wait()
+                processes = [w.process for w in pool._workers]
+                assert len({p.pid for p in processes}) == 2
+                expired = pool.call(dict(run_id='run', mode=3), .05)
+                assert expired['error_code'] == 'tool_timeout'
+                assert expired['worker_diagnostic']['kind'] == 'pool_deadline_exhausted'
+            finally:
+                release.set()
+            assert [f.result()['mode'] for f in futures] == [1, 2]
+            # Second parallel wave must use the very same two processes.
+            futures = [executor.submit(pool.call, request, 15) for request in requests]
+            ready.wait()
+            assert [f.result()['mode'] for f in futures] == [1, 2]
+            assert [w.process for w in pool._workers] == processes
     finally:
-        release.set()
-        thread.join(10)
-    assert results == [dict(status='completed', mode='first')]
+        pool.close()
+    assert all(p.poll() is not None for p in processes)
+    with pytest.raises(RuntimeError, match='closed'):
+        pool.call(dict(run_id='run'), 5)
+
+
+def test_pool_does_not_replay_failed_request_or_accept_another_run(session):
+    pool = QuestionWorkerPool('run', max_workers=1, worker_path=session.path)
+    try:
+        with pytest.raises(ValueError, match='another question'):
+            pool.call(dict(run_id='another'), 5)
+        assert pool._workers[0].process is None
+        assert pool.call(dict(run_id='run', mode='exit'), 5)['error_code'] == 'worker_failed'
+        assert pool._workers[0].process is None
+        assert pool.call(dict(run_id='run', mode='next'), 5)['mode'] == 'next'
+    finally:
+        pool.close()
+
+
+def test_five_scoped_queries_queue_and_commit_in_request_order(tmp_path):
+    script = tmp_path / 'search.py'
+    script.write_text("""
+import json, os, sys, time
+for line in sys.stdin:
+    envelope = json.loads(line)
+    body = envelope['body']
+    request = body['tool_call']
+    doc = request['document_id']
+    if doc == 'a':
+        time.sleep(.15)
+    evidence = dict(ref='[1]', document_id=doc, chunk_id=doc, filename=doc+'.pdf',
+                    text=doc, page_start=1, page_end=1)
+    record = dict(status='completed', call_id=doc, run_id=body['run_id'], input=request,
+                  result=dict(evidence=[evidence], pid=os.getpid()))
+    print(json.dumps(dict(request_id=envelope['request_id'],
+                          result=dict(deferred_search_record=record))), flush=True)
+""", encoding='utf-8')
+    store = ToolTraceStore(tmp_path / 'ledger.sqlite3')
+    pool = QuestionWorkerPool('run', max_workers=2, worker_path=script)
+    requests = [(dict(tool='search_literature', document_id=doc, query='test'), i)
+                for i, doc in enumerate('abcde')]
+
+    def execute(request, run_id, timeout, *, defer_search_registration):
+        assert defer_search_registration
+        return pool.call(dict(run_id=run_id, tool_call=request), timeout)
+
+    try:
+        outputs = list(agent_runner.execute_parallel_searches(
+            requests, 'run', 15, execute=execute, trace_store=store))
+    finally:
+        pool.close()
+    assert len({r['result']['pid'] for r in outputs}) == 2
+    assert [r['call_id'] for r in outputs] == list('abcde')
+    assert [(e['ref'], e['content']['document_id']) for e in store.evidence('run')] == [
+        (f'[{i}]', doc) for i, doc in enumerate('abcde', 1)]

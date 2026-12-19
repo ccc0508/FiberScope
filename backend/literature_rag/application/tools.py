@@ -35,6 +35,7 @@ SEARCH_HITS_PER_DOCUMENT = 3
 SHARED_SEARCH_HITS_PER_DOCUMENT = 8
 MAX_SCOPED_QUERIES_PER_PAPER = 5
 MAX_PARALLEL_SEARCHES = 5
+QUESTION_WORKER_LIMIT = 2
 SEARCH_DECOMPOSITION_GUIDANCE = """
 Scope searches to exact document_id when the paper is known. Leave it out for a full-library search.
 """
@@ -43,7 +44,7 @@ Search one connected fact or procedure with one query. For different required ev
 paper, such as methods and validation results, use separate focused queries for that paper.
 Use at most {MAX_SCOPED_QUERIES_PER_PAPER} distinct scoped queries per paper for the question.
 Do not split by synonyms or optional details. Submit independent scoped queries together.
-At most {MAX_PARALLEL_SEARCHES} scoped searches execute concurrently in a round.
+Up to {QUESTION_WORKER_LIMIT} tools run concurrently. Additional requests wait for a free worker.
 Same-paper queries in a round share up to {SHARED_SEARCH_HITS_PER_DOCUMENT} main hits after reranking.
 """
 

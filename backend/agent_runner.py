@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from queue import Empty, Queue
-from threading import Lock, Thread
+from threading import Condition, Thread
 import json
 from pathlib import Path
 import subprocess
@@ -21,7 +21,9 @@ from literature_rag.adapters.providers.agent_chat import ChatAgentAdapter
 from literature_rag.config import Settings
 from literature_rag.application.context import DISCONTINUOUS_SEPARATOR
 from literature_rag.application.tool_feedback import executor_failure
-from literature_rag.application.tools import MAX_PARALLEL_SEARCHES, SHARED_SEARCH_HITS_PER_DOCUMENT, ToolTraceStore
+from literature_rag.application.tools import (
+    MAX_PARALLEL_SEARCHES, QUESTION_WORKER_LIMIT, SHARED_SEARCH_HITS_PER_DOCUMENT, ToolTraceStore,
+)
 from literature_rag.diagnostics import (
     TOOL_WORKER_ERROR_PREFIX, sanitize_worker_exception_details, worker_exception_details,
 )
@@ -86,13 +88,12 @@ def run_tool_worker(body, timeout):
     return output
 
 
-class LiteratureWorkerSession:
-    """One lazy worker per question. Overlapping searches keep their own isolated processes."""
+class _ToolWorker:
+    """One lazy request/reply stream. The pool grants exclusive access during a call."""
 
     def __init__(self, worker_path=None):
         self.path = worker_path or ROOT / 'backend/literature_worker.py'
         self.process = None
-        self.lock = Lock()
         self.stderr_signatures = set()
 
     def _start(self):
@@ -130,9 +131,6 @@ class LiteratureWorkerSession:
 
         if timeout <= 0:
             return failure('deadline_exhausted', code='tool_timeout')
-        if not self.lock.acquire(blocking=False):
-            # The existing bounded parallel executor registers results in request order.
-            return run_tool_worker(body, timeout)
         try:
             deadline = monotonic() + timeout
             request_id = uuid4().hex
@@ -173,8 +171,6 @@ class LiteratureWorkerSession:
             self.close(abort=True)
             return failure('process_io_error' if isinstance(error, OSError) else 'invalid_response',
                            exceptions=worker_exception_details(error))
-        finally:
-            self.lock.release()
 
     def close(self, *, abort=False):
         proc, self.process = self.process, None
@@ -201,6 +197,51 @@ class LiteratureWorkerSession:
                     pipe.close()
                 except OSError:
                     pass
+
+
+class QuestionWorkerPool:
+    """Bound active processes per question, including SQL and shared context assembly."""
+
+    def __init__(self, run_id, *, max_workers=QUESTION_WORKER_LIMIT, worker_path=None):
+        if not 1 <= max_workers <= MAX_PARALLEL_SEARCHES:
+            raise ValueError('invalid tool worker limit')
+        self.run_id = run_id
+        self._condition = Condition()
+        self._closed = False
+        # Only start a process on first use. Prefer the last returned worker so
+        # a sequential question pays for one interpreter, even across tool types.
+        self._workers = [_ToolWorker(worker_path) for _ in range(max_workers)]
+        self._idle = self._workers.copy()
+
+    def call(self, body, timeout):
+        if body.get('run_id') != self.run_id:
+            raise ValueError('tool request belongs to another question')
+        deadline = monotonic() + timeout
+        with self._condition:
+            self._condition.wait_for(lambda: self._idle or self._closed, timeout=timeout)
+            if self._closed:
+                raise RuntimeError('question worker pool closed')
+            if not self._idle or monotonic() >= deadline:
+                operation = body.get('tool_call', {}).get('tool', 'assemble_scoped_search')
+                return dict(status='failed', error_code='tool_timeout',
+                            worker_diagnostic=dict(kind='pool_deadline_exhausted', operation=operation))
+            worker = self._idle.pop()
+        try:
+            # A timed-out/crashed worker retires its process. The next caller
+            # starts a replacement without replaying a possibly completed request.
+            return worker.call(body, deadline - monotonic())
+        finally:
+            with self._condition:
+                self._idle.append(worker)
+                self._condition.notify_all()
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+            self._condition.wait_for(lambda: len(self._idle) == len(self._workers))
+        for worker in self._workers:
+            worker.close()
 
 
 def finalize_shared_search(records, run_id, timeout, *, assemble, context_limits=None):
@@ -594,14 +635,11 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
     store=ToolTraceStore(ROOT/'.rag-data/tool-traces.sqlite3')
 
     telemetry.tool_steps = store.internal_steps
-    literature_worker = LiteratureWorkerSession()
+    tool_pool = QuestionWorkerPool(run_id)
 
     def worker(body, timeout):
         body['data_dir'] = str(a.library.resolve())
-        tool = body.get('tool_call', {}).get('tool')
-        if tool in ('describe_experiment_data', 'query_experiment_data'):
-            return run_tool_worker(body, timeout)
-        return literature_worker.call(body, timeout)
+        return tool_pool.call(body, timeout)
 
     def execute(request, rid, timeout, *, defer_search_registration=False, rank_search_only=False):
         body = dict(tool_call=request, run_id=rid, defer_search_registration=defer_search_registration,
@@ -650,7 +688,7 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
         if journal and result['status'] not in ('paused', 'handoff'):
             journal.mark('finished', state_path)
     finally:
-        literature_worker.close()
+        tool_pool.close()
         telemetry.close()
         telemetry.flush()
     (out/'evidence.json').write_text(json.dumps(store.evidence(run_id),ensure_ascii=False,indent=2),encoding='utf-8')

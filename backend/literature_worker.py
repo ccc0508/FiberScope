@@ -322,7 +322,7 @@ def run_stream():
             request_id = request['request_id']
             body = request['body']
             if 'tool_call' not in body and 'assemble_scoped_search' not in body:
-                raise ValueError('expected a literature tool request')
+                raise ValueError('expected a tool or shared context request')
             with StageTrace():
                 result = _execute(body)
             reply = dict(request_id=request_id, result=result)
