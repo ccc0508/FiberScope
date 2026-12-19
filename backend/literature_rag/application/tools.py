@@ -1,6 +1,6 @@
 """Read-only literature tools and durable per-call provenance. No agent policy."""
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime, UTC
 from hashlib import sha256
@@ -217,6 +217,13 @@ class ToolTraceStore:
         with self.connect() as db:
             return [json.loads(r[0]) for r in db.execute(
                 'SELECT record FROM tool_calls WHERE run_id=? ORDER BY rowid', (run_id,))]
+
+    def internal_steps(self, run_id, call_id):
+        """Read only this tool's timings. Optional telemetry must not wait on busy writers."""
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
+            row = db.execute("SELECT json_extract(record, '$.internal_steps') FROM tool_calls "
+                             "WHERE run_id=? AND id=?", (run_id, call_id)).fetchone()
+        return json.loads(row[0]) if row and row[0] else []
 
     def complete(self, record):
         from .evidence_ledger import register_result

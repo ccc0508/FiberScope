@@ -163,28 +163,26 @@ def finalize_shared_search(records, run_id, timeout, *, assemble, context_limits
         })
 
 
-def execute_parallel_searches(executions, run_id, timeout, *, execute, trace_store, tool_context,
+def execute_parallel_searches(executions, run_id, timeout, *, execute, trace_store,
                               assemble=None, context_limits=None):
     # Each subprocess has its own retriever. Register final evidence in request order.
     deadline = monotonic() + timeout
-    contexts = [tool_context(index=index) for _, index in executions]
     document_counts = Counter(request.get('document_id') for request, _ in executions)
 
-    def search(request, context):
+    def search(request):
         remaining = deadline - monotonic()
         if remaining <= 0:
             return dict(status='failed', error_code='tool_timeout')
         document = request.get('document_id')
         shared = assemble is not None and document and document_counts[document] > 1
         try:
-            return execute(request, run_id, remaining, context=context, defer_search_registration=True,
+            return execute(request, run_id, remaining, defer_search_registration=True,
                            **({'rank_search_only': True} if shared else {}))
         except Exception as error:
             return executor_failure(error)
 
     with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_SEARCHES, len(executions))) as pool:
-        futures = [pool.submit(search, request, context)
-                   for (request, _), context in zip(executions, contexts, strict=True)]
+        futures = [pool.submit(search, request) for request, _ in executions]
         results = [future.result() for future in futures]
         batches = defaultdict(list)
         for (request, _), result in zip(executions, results, strict=True):
@@ -473,16 +471,16 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
                 pass  # Optional remote link must never fail the local answer.
     store=ToolTraceStore(ROOT/'.rag-data/tool-traces.sqlite3')
 
-    def worker(body, timeout, context=None):
+    telemetry.tool_steps = store.internal_steps
+
+    def worker(body, timeout):
         body['data_dir'] = str(a.library.resolve())
-        if context:
-            body['trace_context'] = context
         return run_tool_worker(body, timeout)
 
-    def execute(request, rid, timeout, *, context=None, defer_search_registration=False, rank_search_only=False):
+    def execute(request, rid, timeout, *, defer_search_registration=False, rank_search_only=False):
         body = dict(tool_call=request, run_id=rid, defer_search_registration=defer_search_registration,
                     rank_search_only=rank_search_only)
-        return worker(body, timeout, context if defer_search_registration else telemetry.active_tool_context())
+        return worker(body, timeout)
 
     def assemble(seeds, query, rid, timeout):
         return worker(dict(assemble_scoped_search=dict(seeds=seeds, query=query), run_id=rid), timeout)
@@ -490,7 +488,7 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
     def parallel_search(executions, rid, timeout):
         context_limits = (settings.context_max_evidence_chars, settings.context_max_total_chars)
         return execute_parallel_searches(executions, rid, timeout, execute=execute,
-                                         trace_store=store, tool_context=telemetry.active_tool_context, assemble=assemble,
+                                         trace_store=store, assemble=assemble,
                                          context_limits=context_limits if settings.context_expansion_enabled else None)
 
     unified = a.architecture == 'single' and not a.prompt_file

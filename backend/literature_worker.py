@@ -39,6 +39,14 @@ def request_budget(body):
 def main(body):
     from time import perf_counter
     worker_started=perf_counter()
+    # SQL workers never need vector stores, embedding clients or generation providers.
+    if body.get('tool_call', {}).get('tool') in ('describe_experiment_data', 'query_experiment_data'):
+        from app.experiment_sql import execute
+        from literature_rag.application.tools import ToolTraceStore
+        store = ToolTraceStore(Path(__file__).resolve().parents[1]/'.rag-data/tool-traces.sqlite3')
+        print(json.dumps(execute(body['tool_call'], body['run_id'], store), ensure_ascii=False))
+        return
+
     import sqlite3
     from dataclasses import asdict
     from literature_rag.config import Settings
@@ -53,12 +61,6 @@ def main(body):
     from literature_rag.diagnostics import configuration_snapshot, combined_usage
     from literature_rag.domain.errors import ProviderError, InfrastructureError
 
-    if body.get('tool_call', {}).get('tool') in ('describe_experiment_data', 'query_experiment_data'):
-        from app.experiment_sql import execute
-        from literature_rag.application.tools import ToolTraceStore
-        store = ToolTraceStore(Path(__file__).resolve().parents[1]/'.rag-data/tool-traces.sqlite3')
-        print(json.dumps(execute(body['tool_call'], body['run_id'], store), ensure_ascii=False))
-        return
     root = Path(body['data_dir']).resolve()
     if not (root / 'chroma/chroma.sqlite3').is_file():
         raise FileNotFoundError('missing vector index')
@@ -288,14 +290,8 @@ def run_cli():
     try:
         body = json.loads(sys.stdin.read())
         from literature_rag.stage_trace import StageTrace
-        from literature_rag.observability import LangfuseTrace
-        context = body.pop('trace_context', None)
-        telemetry = LangfuseTrace.configured(Path(__file__).resolve().parents[1]) if context else LangfuseTrace()
-        try:
-            with StageTrace(telemetry.client, context):
-                main(body)
-        finally:
-            telemetry.flush()
+        with StageTrace():
+            main(body)
     except Exception as error:
         if isinstance(body, dict) and ('tool_call' in body or 'assemble_scoped_search' in body):
             from literature_rag.diagnostics import TOOL_WORKER_ERROR_PREFIX, worker_exception_details

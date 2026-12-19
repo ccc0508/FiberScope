@@ -133,7 +133,7 @@ def validate_sql(text):
 
 
 def connect():
-    from app.main import Settings
+    from app.settings import Settings
     s = Settings()
     return psycopg.connect(host=s.pghost, port=s.pgport, dbname=s.pgdatabase,
         user=s.pguser, password=s.pgpassword, connect_timeout=3,
