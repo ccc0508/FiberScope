@@ -3,6 +3,16 @@ from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 
+import asyncio
+import inspect
+
+# ChromaDB 1.5.9 still calls the deprecated asyncio alias on Python 3.14.
+# The inspect equivalent has the same callable classification and keeps the
+# compatibility fix local to the Chroma adapter until an upstream release
+# removes the deprecated call.
+if hasattr(asyncio, 'iscoroutinefunction') and asyncio.iscoroutinefunction is not inspect.iscoroutinefunction:
+    asyncio.iscoroutinefunction = inspect.iscoroutinefunction
+
 import chromadb
 
 from literature_rag.domain.errors import InfrastructureError
