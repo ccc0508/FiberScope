@@ -29,6 +29,16 @@ class InitialDecisionFormatError(ValueError):
         self.detail = detail
 
 
+class SourceQuoteError(ValueError):
+    def __init__(self, problems):
+        self.problems = problems
+        super().__init__(" ".join(
+            f"{key}.source_quote must be one continuous, uniquely occurring span of the user question "
+            f"after whitespace normalization ({reason})."
+            for key, reason in problems.items()
+        ))
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
 
@@ -116,7 +126,8 @@ paper in paper_directory. Whenever the question names a paper in paper_directory
 paper's table, figure, units, data origin, validation or mechanism), even if framed as a
 methodological yes/no judgment, you MUST use type=workflow and call literature tools first (unless
 the user explicitly forbids literature lookup).
-For local research use type=workflow. Quote exact spans of the user question in source_quote.
+For local research use type=workflow. For each source_quote copy one short, unique, continuous
+span of the current user question. Never join rows with punctuation or paraphrase; use goal for summaries.
 Use sql, literature, direct (an independent everyday item in a mixed question), or clarify.
 Use clarify with a user-facing question when an essential choice is missing. Link affected tasks
 to that clarification. Continue the independent tasks. Do not guess missing conditions.
@@ -197,6 +208,24 @@ def _is_sql_schema_output(key):
     return key in _SQL_SCHEMA_OUTPUT_EXACT or key.endswith(_SQL_SCHEMA_OUTPUT_SUFFIXES)
 
 
+def _ground_source_quotes(tasks, question):
+    """Match whitespace runs, then keep the actual user text for downstream evidence registration."""
+    problems = {}
+    for task in tasks:
+        pattern = re.compile(r"\s+".join(map(re.escape, task.source_quote.split())))
+        match = pattern.search(question)
+        if not match:
+            problems[task.id] = "not found"
+        elif pattern.search(question, match.start() + 1):
+            problems[task.id] = "ambiguous"
+        elif len(match[0]) > (1500 if task.kind in LOCAL_ROLES else 2000):
+            problems[task.id] = "choose a shorter span"
+        else:
+            task.source_quote = match[0]
+    if problems:
+        raise SourceQuoteError(problems)
+
+
 def validate_workflow(workflow, question):
     tasks = {task.id: task for task in workflow.tasks}
     if len(tasks) != len(workflow.tasks):
@@ -217,9 +246,6 @@ def validate_workflow(workflow, question):
         return ancestors[task_id]
 
     for task in tasks.values():
-        start = question.find(task.source_quote)
-        if start < 0 or question.find(task.source_quote, start + 1) >= 0:
-            raise ValueError(f"{task.id}.source_quote must be one exact, uniquely occurring span of the user question.")
         parents = visit(task.id, set())
         if task.kind == "clarify" and invalid_references(task.clarification, {}):
             raise ValueError(f"{task.id}.clarification must not contain bracketed citation references.")
@@ -270,6 +296,7 @@ def validate_workflow(workflow, question):
                 "The user explicitly asked you to confirm a threshold/condition before running the gated SQL query. "
                 "Link the gated sql task via depends_on to the clarify task and omit SQL actions until confirmed."
             )
+    _ground_source_quotes(tasks.values(), question)
 
 
 def _normalize_view_name(name):
