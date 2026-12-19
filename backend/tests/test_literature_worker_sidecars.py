@@ -32,11 +32,12 @@ def worker(tmp_path, monkeypatch):
 
     class Generator:
         model_name = 'fake-generator'
-        def __init__(self, *args, **kwargs): pass
+        def __init__(self, *args, **kwargs): pytest.fail('a tool must not initialize the generator')
 
     class Tools:
         def __init__(self, retriever, root, store, **kwargs):
-            seen.update(visual=retriever.visual_catalog, tables=retriever.table_relations)
+            seen.update(visual=retriever.visual_catalog, tables=retriever.table_relations,
+                        vectors=retriever.vectors, embedder=retriever.embedder)
 
         def call(self, request, **kwargs):
             return {'status': 'completed', 'tool': request['tool']}
@@ -57,7 +58,7 @@ def worker(tmp_path, monkeypatch):
                         staticmethod(lambda *a, **k: loads.append('visual') or NS(assets=['full'])))
     monkeypatch.setattr(visual_evidence, 'VisualVectorSearch', lambda vectors, catalog: vectors)
     monkeypatch.setattr(visual_evidence.VisualAssetDirectory, 'load',
-                        staticmethod(lambda root: loads.append('assets') or NS(assets=['handles'])))
+                        staticmethod(lambda root, metadata=None: loads.append('checked' if metadata else 'assets') or NS(assets=['handles'])))
 
     def run(tool):
         loads.clear(); seen.clear()
@@ -70,7 +71,7 @@ def worker(tmp_path, monkeypatch):
 def test_directory_tools_skip_visual_and_table_sidecars(worker, tool, capsys):
     loads, seen = worker(tool)
     assert loads == []
-    assert seen == {'visual': None, 'tables': None}
+    assert seen == {'visual': None, 'tables': None, 'vectors': None, 'embedder': None}
     assert json.loads(capsys.readouterr().out)['tool'] == tool
 
 
@@ -80,10 +81,18 @@ def test_read_table_uses_asset_handles_without_full_visual_catalog(worker, capsy
     assert seen['visual'].assets == ['handles'] and seen['tables'] is None
 
 
-@pytest.mark.parametrize('tool', ['search_literature', 'view_image', 'find_figure'])
-def test_retrieval_and_image_tools_keep_full_sidecars(worker, tool, capsys):
+@pytest.mark.parametrize('tool', ['view_image', 'find_figure'])
+def test_image_lookups_check_sources_without_loading_vectors(worker, tool):
     loads, seen = worker(tool)
+    assert loads == ['checked']
+    assert seen['visual'].assets == ['handles']
+    assert seen['tables'] is seen['vectors'] is seen['embedder'] is None
+
+
+def test_search_keeps_full_sidecars(worker):
+    loads, seen = worker('search_literature')
     assert loads == ['tables', 'visual']
+    assert seen['vectors'] is not None and seen['embedder'] is not None
     assert seen['visual'].assets == ['full'] and seen['tables'] is not None
 
 
@@ -123,3 +132,65 @@ def test_visual_asset_directory_reads_manifest_without_touching_images(tmp_path)
     (tmp_path / 'visual-retrieval.json').write_text(json.dumps(manifest), encoding='utf-8')
     with pytest.raises(InfrastructureError):
         VisualAssetDirectory.load(tmp_path)
+
+
+def test_direct_table_cli_without_chroma_or_provider_clients(tmp_path):
+    """Run in a clean interpreter to catch expensive imports even when clients aren't constructed."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from tests.test_body_table_context import source_library
+
+    source, chunks = source_library(tmp_path)
+    request = dict(tool='read_table', document_id='paper', chunk_id=chunks[2].id, reason='verify table')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('RAG_')}
+    env.update(RAG_CONTEXT_EXPANSION_ENABLED='true', RAG_CONTEXT_EXPANSION_STRATEGY='body_section')
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import literature_worker
+literature_worker.__file__ = sys.argv[2]
+literature_worker.run_cli()
+unwanted = {'openai', 'chromadb', 'langfuse', 'literature_rag.adapters.providers.rerank',
+            'literature_rag.adapters.providers.deepseek', 'literature_rag.adapters.providers.dashscope',
+            'literature_rag.adapters.providers.evidence_review'} & sys.modules.keys()
+assert not unwanted, unwanted
+"""
+    p = subprocess.run([sys.executable, '-I', '-X', 'utf8', '-c', script,
+                        str(Path(literature_worker.__file__).parent), str(tmp_path / 'backend/literature_worker.py')],
+                       input=json.dumps(dict(data_dir=str(source), run_id='test', tool_call=request)),
+                       capture_output=True, encoding='utf-8', env=env, timeout=30)
+    assert p.returncode == 0, p.stderr
+    result = json.loads(p.stdout)['result']
+    assert result['table']['text'] == chunks[2].text
+    assert result['table']['ref'] == '[1]'
+
+
+def test_direct_image_lookup_rejects_wrong_parent_and_changed_pixels(tmp_path):
+    from hashlib import sha256
+    from literature_rag.application.visual_evidence import VERSION, VisualAssetDirectory, verified_image_path
+    from literature_rag.domain.errors import InfrastructureError
+
+    (tmp_path / 'structure.json').write_bytes(b'{}')
+    pixels = b'\x89PNG\r\n\x1a\noriginal'
+    digest = sha256(pixels).hexdigest()
+    image = tmp_path / 'visual-assets' / (digest + '.png')
+    image.parent.mkdir()
+    image.write_bytes(pixels)
+    asset = dict(id='image', document_id='doc', parent_chunk_id='c1', label='Fig. 1', page=2,
+                 bbox=[1, 2, 3, 4], image_path='visual-assets/' + image.name, sha256=digest,
+                 width=10, height=10, byte_size=len(pixels), kind='figure')
+    manifest = dict(version=VERSION, status='ready', assets=[asset], structure_sha256=sha256(b'{}').hexdigest(),
+                    parent_text_sha256={'c1': sha256(b'caption').hexdigest()})
+    (tmp_path / 'visual-retrieval.json').write_text(json.dumps(manifest), encoding='utf-8')
+    parent = NS(id='c1', document_id='other', kind='figure_caption', text='caption', page_start=2, page_end=2)
+    metadata = NS(get_chunks=lambda ids: [parent])
+    with pytest.raises(InfrastructureError, match='invalid source parent'):
+        VisualAssetDirectory.load(tmp_path, metadata)
+    parent.document_id = 'doc'
+    handle = VisualAssetDirectory.load(tmp_path, metadata).assets[0]
+    assert verified_image_path(tmp_path, handle) == image.resolve()
+    image.write_bytes(pixels[:-1] + b'x')
+    with pytest.raises(InfrastructureError):
+        verified_image_path(tmp_path, handle)

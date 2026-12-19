@@ -1,13 +1,10 @@
 """Optional live checkpoint projection. Local records remain authoritative."""
-from contextvars import ContextVar
 import logging
 import json
 import os
 import re
 from pathlib import Path
 from threading import Thread
-
-current_tool_index = ContextVar("fiberscope_tool_index", default=None)
 
 log = logging.getLogger(__name__)
 
@@ -24,9 +21,33 @@ def redact(value):
     return value
 
 
+def _emit_stages(client, tool, steps):
+    """Replay the worker's pre-order records under the matching tool, at their original times."""
+    from langfuse import LangfuseSpan
+    from opentelemetry.trace import set_span_in_context
+
+    # Langfuse 5.2 start_observation has no start_time. Use its own OTel tracer
+    # (not the global provider) and keep the SDK-specific access confined here.
+    parents = {None: tool._otel_span}
+    for step in steps:
+        parent = parents[step['parent_id']]
+        span = client._otel_tracer.start_span(step['name'], context=set_span_in_context(parent),
+                                              start_time=step['started_at_ns'])
+        try:
+            LangfuseSpan(otel_span=span, langfuse_client=client,
+                         input=redact(step.get('input')), output=redact(step.get('output')),
+                         metadata={k: step[k] for k in ('status', 'duration_ms', 'started_at_ns', 'ended_at_ns')},
+                         level='ERROR' if step['status'] == 'failed' else 'DEFAULT',
+                         status_message=step.get('error_type'))
+            parents[step['id']] = span
+        finally:
+            span.end(end_time=step['ended_at_ns'])
+
+
 class LangfuseTrace:
     def __init__(self, client=None, model=None):
         self.client, self.model = client, model
+        self.tool_steps = None
         self.root = None
         self.nodes = {}
         self.ended = set()
@@ -58,19 +79,16 @@ class LangfuseTrace:
             node.end(**({'end_time':end_time} if end_time else {}))
             self.ended.add(key)
 
-    def active_tool_context(self, *, index=None):
-        if self.disabled:
-            return None
-        if index is None:
-            index = current_tool_index.get()
-        if index is not None:
-            key=f'tool:{index}'
-            node=self.nodes.get(key)
-            return {'trace_id':node.trace_id,'parent_span_id':node.id} if node and key not in self.ended else None
-        for key, node in reversed(list(self.nodes.items())):
-            if key.startswith('tool:') and key not in self.ended:
-                return {'trace_id': node.trace_id, 'parent_span_id': node.id}
-        return None
+    def _project_tool_steps(self, node, run_id, call_id):
+        if not self.tool_steps or not call_id:
+            return
+        try:
+            steps = self.tool_steps(run_id, call_id)
+            if steps:
+                _emit_stages(self.client, node, steps)
+        except Exception as error:
+            # A missing record or SDK incompatibility must not disable the rest of the trace.
+            log.warning('Tool stage projection unavailable: %s', type(error).__name__)
 
     def update(self, state):
         if not self.client or self.disabled:
@@ -140,6 +158,7 @@ class LangfuseTrace:
                 'model_delivery':call.get('model_delivery')}),
                 level='ERROR' if call['status']=='failed' else 'DEFAULT')
             if call['status'] != 'started':
+                self._project_tool_steps(node, state['run_id'], (call.get('result') or {}).get('call_id'))
                 self.end(key,node)
         # End the specialist only after all its final observations have been updated.
         for child in state.get('children', []):

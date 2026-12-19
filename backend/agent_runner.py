@@ -3,6 +3,8 @@ import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from queue import Empty, Queue
+from threading import Condition, Thread
 import json
 from pathlib import Path
 import subprocess
@@ -19,13 +21,25 @@ from literature_rag.adapters.providers.agent_chat import ChatAgentAdapter
 from literature_rag.config import Settings
 from literature_rag.application.context import DISCONTINUOUS_SEPARATOR
 from literature_rag.application.tool_feedback import executor_failure
-from literature_rag.application.tools import MAX_PARALLEL_SEARCHES, SHARED_SEARCH_HITS_PER_DOCUMENT, ToolTraceStore
+from literature_rag.application.tools import (
+    MAX_PARALLEL_SEARCHES, QUESTION_WORKER_LIMIT, SHARED_SEARCH_HITS_PER_DOCUMENT, ToolTraceStore,
+)
 from literature_rag.diagnostics import (
     TOOL_WORKER_ERROR_PREFIX, sanitize_worker_exception_details, worker_exception_details,
 )
 from literature_rag.stage_trace import StageTrace, stage
 from literature_rag.application.paper_directory import load_paper_directory
 from literature_rag.state_io import save_state
+
+
+def _stderr_signatures(stderr):
+    stderr = stderr.lower()
+    return [name for name, markers in (
+        ('memory_allocation', (b'out of memory', b'failed to allocate', b'paging file is too small')),
+        ('native_panic', (b'panicked at',)),
+        ('python_fatal_error', (b'fatal python error',)),
+        ('sqlite_lock', (b'database is locked',)),
+    ) if any(marker in stderr for marker in markers)]
 
 
 def run_tool_worker(body, timeout):
@@ -61,15 +75,8 @@ def run_tool_worker(body, timeout):
                     except (ValueError, RecursionError):
                         pass
                 break
-        stderr = result.stderr.lower()
-        signatures = [name for name, markers in (
-            ('memory_allocation', (b'out of memory', b'failed to allocate', b'paging file is too small')),
-            ('native_panic', (b'panicked at',)),
-            ('python_fatal_error', (b'fatal python error',)),
-            ('sqlite_lock', (b'database is locked',)),
-        ) if any(marker in stderr for marker in markers)]
         return failure('nonzero_exit', returncode=result.returncode,
-                       exceptions=exceptions, stderr_signatures=signatures, **sizes)
+                       exceptions=exceptions, stderr_signatures=_stderr_signatures(result.stderr), **sizes)
     try:
         output = json.loads(result.stdout.decode('utf-8'))
     except json.JSONDecodeError as error:
@@ -79,6 +86,162 @@ def run_tool_worker(body, timeout):
     if not isinstance(output, dict):
         return failure('invalid_response_type', response_type=type(output).__name__, **sizes)
     return output
+
+
+class _ToolWorker:
+    """One lazy request/reply stream. The pool grants exclusive access during a call."""
+
+    def __init__(self, worker_path=None):
+        self.path = worker_path or ROOT / 'backend/literature_worker.py'
+        self.process = None
+        self.stderr_signatures = set()
+
+    def _start(self):
+        self.process = subprocess.Popen(
+            [sys.executable, '-I', '-X', 'utf8', str(self.path), '--server'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        self.stderr_reader = Thread(target=self._drain_stderr, args=(self.process.stderr,), daemon=True)
+        self.stderr_reader.start()
+
+    def _drain_stderr(self, pipe):
+        # Drain even very large native diagnostics without storing raw provider text.
+        tail = b''
+        while data := pipe.read1(8192):
+            self.stderr_signatures.update(_stderr_signatures(tail + data))
+            tail = data[-32:]
+
+    @staticmethod
+    def _exchange(proc, payload, responses):
+        # Both writes (large shared-search seeds) and reads must respect the deadline.
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            responses.put(proc.stdout.readline())
+        except (OSError, ValueError) as error:
+            responses.put(error)
+
+    def call(self, body, timeout):
+        operation = body.get('tool_call', {}).get('tool', 'assemble_scoped_search')
+
+        def failure(kind, *, code='worker_failed', **details):
+            return dict(status='failed', error_code=code,
+                        worker_diagnostic=dict(kind=kind, operation=operation, **details))
+
+        if timeout <= 0:
+            return failure('deadline_exhausted', code='tool_timeout')
+        try:
+            deadline = monotonic() + timeout
+            request_id = uuid4().hex
+            payload = json.dumps(dict(request_id=request_id, body=body), ensure_ascii=False).encode('utf-8') + b'\n'
+            if self.process is None or self.process.poll() is not None:
+                self.close()
+                self._start()
+            self.stderr_signatures.clear()
+            if monotonic() >= deadline:
+                return failure('deadline_exhausted', code='tool_timeout')
+            responses = Queue(maxsize=1)
+            io = Thread(target=self._exchange, args=(self.process, payload, responses), daemon=True)
+            io.start()
+            try:
+                raw = responses.get(timeout=max(0, deadline - monotonic()))
+            except Empty:
+                self.close(abort=True)
+                return failure('timeout', code='tool_timeout', timeout_seconds=timeout)
+            if isinstance(raw, Exception):
+                raise raw
+            if not raw:
+                proc = self.process
+                self.close(abort=True)
+                return failure('worker_exited', returncode=proc.returncode,
+                               stderr_signatures=sorted(self.stderr_signatures))
+            reply = json.loads(raw)
+            if not isinstance(reply, dict) or reply.get('request_id') != request_id:
+                self.close(abort=True)
+                return failure('invalid_response_id')
+            if 'error' in reply:
+                return failure('request_error', exceptions=sanitize_worker_exception_details(reply['error']))
+            result = reply.get('result')
+            if not isinstance(result, dict):
+                self.close(abort=True)
+                return failure('invalid_response_type')
+            return result
+        except (OSError, ValueError, RecursionError) as error:
+            self.close(abort=True)
+            return failure('process_io_error' if isinstance(error, OSError) else 'invalid_response',
+                           exceptions=worker_exception_details(error))
+
+    def close(self, *, abort=False):
+        proc, self.process = self.process, None
+        if proc is None:
+            return
+        # EOF normally lets the worker release its own resources. On timeout kill
+        # before touching buffered stdin, which the exchange thread may still hold.
+        try:
+            if not abort:
+                proc.stdin.close()
+                proc.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            proc.wait()
+            self.stderr_reader.join()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+class QuestionWorkerPool:
+    """Bound active processes per question, including SQL and shared context assembly."""
+
+    def __init__(self, run_id, *, max_workers=QUESTION_WORKER_LIMIT, worker_path=None):
+        if not 1 <= max_workers <= MAX_PARALLEL_SEARCHES:
+            raise ValueError('invalid tool worker limit')
+        self.run_id = run_id
+        self._condition = Condition()
+        self._closed = False
+        # Only start a process on first use. Prefer the last returned worker so
+        # a sequential question pays for one interpreter, even across tool types.
+        self._workers = [_ToolWorker(worker_path) for _ in range(max_workers)]
+        self._idle = self._workers.copy()
+
+    def call(self, body, timeout):
+        if body.get('run_id') != self.run_id:
+            raise ValueError('tool request belongs to another question')
+        deadline = monotonic() + timeout
+        with self._condition:
+            self._condition.wait_for(lambda: self._idle or self._closed, timeout=timeout)
+            if self._closed:
+                raise RuntimeError('question worker pool closed')
+            if not self._idle or monotonic() >= deadline:
+                operation = body.get('tool_call', {}).get('tool', 'assemble_scoped_search')
+                return dict(status='failed', error_code='tool_timeout',
+                            worker_diagnostic=dict(kind='pool_deadline_exhausted', operation=operation))
+            worker = self._idle.pop()
+        try:
+            # A timed-out/crashed worker retires its process. The next caller
+            # starts a replacement without replaying a possibly completed request.
+            return worker.call(body, deadline - monotonic())
+        finally:
+            with self._condition:
+                self._idle.append(worker)
+                self._condition.notify_all()
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+            self._condition.wait_for(lambda: len(self._idle) == len(self._workers))
+        for worker in self._workers:
+            worker.close()
 
 
 def finalize_shared_search(records, run_id, timeout, *, assemble, context_limits=None):
@@ -163,28 +326,26 @@ def finalize_shared_search(records, run_id, timeout, *, assemble, context_limits
         })
 
 
-def execute_parallel_searches(executions, run_id, timeout, *, execute, trace_store, tool_context,
+def execute_parallel_searches(executions, run_id, timeout, *, execute, trace_store,
                               assemble=None, context_limits=None):
     # Each subprocess has its own retriever. Register final evidence in request order.
     deadline = monotonic() + timeout
-    contexts = [tool_context(index=index) for _, index in executions]
     document_counts = Counter(request.get('document_id') for request, _ in executions)
 
-    def search(request, context):
+    def search(request):
         remaining = deadline - monotonic()
         if remaining <= 0:
             return dict(status='failed', error_code='tool_timeout')
         document = request.get('document_id')
         shared = assemble is not None and document and document_counts[document] > 1
         try:
-            return execute(request, run_id, remaining, context=context, defer_search_registration=True,
+            return execute(request, run_id, remaining, defer_search_registration=True,
                            **({'rank_search_only': True} if shared else {}))
         except Exception as error:
             return executor_failure(error)
 
     with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_SEARCHES, len(executions))) as pool:
-        futures = [pool.submit(search, request, context)
-                   for (request, _), context in zip(executions, contexts, strict=True)]
+        futures = [pool.submit(search, request) for request, _ in executions]
         results = [future.result() for future in futures]
         batches = defaultdict(list)
         for (request, _), result in zip(executions, results, strict=True):
@@ -473,16 +634,17 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
                 pass  # Optional remote link must never fail the local answer.
     store=ToolTraceStore(ROOT/'.rag-data/tool-traces.sqlite3')
 
-    def worker(body, timeout, context=None):
-        body['data_dir'] = str(a.library.resolve())
-        if context:
-            body['trace_context'] = context
-        return run_tool_worker(body, timeout)
+    telemetry.tool_steps = store.internal_steps
+    tool_pool = QuestionWorkerPool(run_id)
 
-    def execute(request, rid, timeout, *, context=None, defer_search_registration=False, rank_search_only=False):
+    def worker(body, timeout):
+        body['data_dir'] = str(a.library.resolve())
+        return tool_pool.call(body, timeout)
+
+    def execute(request, rid, timeout, *, defer_search_registration=False, rank_search_only=False):
         body = dict(tool_call=request, run_id=rid, defer_search_registration=defer_search_registration,
                     rank_search_only=rank_search_only)
-        return worker(body, timeout, context if defer_search_registration else telemetry.active_tool_context())
+        return worker(body, timeout)
 
     def assemble(seeds, query, rid, timeout):
         return worker(dict(assemble_scoped_search=dict(seeds=seeds, query=query), run_id=rid), timeout)
@@ -490,7 +652,7 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
     def parallel_search(executions, rid, timeout):
         context_limits = (settings.context_max_evidence_chars, settings.context_max_total_chars)
         return execute_parallel_searches(executions, rid, timeout, execute=execute,
-                                         trace_store=store, tool_context=telemetry.active_tool_context, assemble=assemble,
+                                         trace_store=store, assemble=assemble,
                                          context_limits=context_limits if settings.context_expansion_enabled else None)
 
     unified = a.architecture == 'single' and not a.prompt_file
@@ -526,6 +688,7 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
         if journal and result['status'] not in ('paused', 'handoff'):
             journal.mark('finished', state_path)
     finally:
+        tool_pool.close()
         telemetry.close()
         telemetry.flush()
     (out/'evidence.json').write_text(json.dumps(store.evidence(run_id),ensure_ascii=False,indent=2),encoding='utf-8')

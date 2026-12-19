@@ -68,6 +68,21 @@ def verified_image_path(root, asset):
         raise InfrastructureError('source image is missing, changed or outside its asset directory') from None
 
 
+def _validate_asset_sources(assets, manifest, metadata):
+    """Verify source attribution and crop bounds even on the vector-free image path."""
+    chunks={c.id:c for c in metadata.get_chunks(list({a.parent_chunk_id for a in assets}))}
+    for a in assets:
+        c=chunks.get(a.parent_chunk_id)
+        if (not c or c.document_id!=a.document_id or not c.page_start<=a.page<=c.page_end or
+            c.kind not in {'figure_caption','table'} or
+            sha256(c.text.encode()).hexdigest()!=manifest['parent_text_sha256'][c.id]):
+            raise InfrastructureError('visual image has an invalid source parent')
+        if (len(a.bbox)!=4 or any(type(x) not in (int,float) or not isfinite(x) for x in a.bbox)
+                or not 0<=a.bbox[0]<a.bbox[2]<=1000 or not 0<=a.bbox[1]<a.bbox[3]<=1000
+                or a.width<1 or a.height<1 or not 0<a.byte_size<=10*1024*1024):
+            raise InfrastructureError('invalid image geometry or size')
+
+
 class VisualCatalog:
     def __init__(self,root,manifest,vectors,metadata):
         self.root=Path(root).resolve();self.manifest=manifest;self.vectors=vectors
@@ -77,22 +92,13 @@ class VisualCatalog:
         if not self.assets or len({a.id for a in self.assets})!=len(self.assets):
             raise InfrastructureError('invalid visual asset identities')
         self.by_parent={}
-        chunks={c.id:c for c in metadata.get_chunks(list({a.parent_chunk_id for a in self.assets}))}
+        _validate_asset_sources(self.assets, manifest, metadata)
         if set(vectors)!={a.id for a in self.assets}:raise InfrastructureError('visual vectors do not match assets')
         dims=manifest['embedding']['dimensions']
         for a in self.assets:
-            c=chunks.get(a.parent_chunk_id)
-            if (not c or c.document_id!=a.document_id or not c.page_start<=a.page<=c.page_end or
-                c.kind not in {'figure_caption','table'} or
-                sha256(c.text.encode()).hexdigest()!=manifest['parent_text_sha256'][c.id]):
-                raise InfrastructureError('visual image has an invalid source parent')
             v=vectors[a.id]
             if (len(v)!=dims or any(type(x) not in (int,float) or not isfinite(x) for x in v)
                     or fsum(x*x for x in v)<=0):raise InfrastructureError('invalid visual embedding')
-            if (len(a.bbox)!=4 or any(type(x) not in (int,float) or not isfinite(x) for x in a.bbox)
-                    or not 0<=a.bbox[0]<a.bbox[2]<=1000 or not 0<=a.bbox[1]<a.bbox[3]<=1000
-                    or a.width<1 or a.height<1 or not 0<a.byte_size<=10*1024*1024):
-                raise InfrastructureError('invalid image geometry or size')
             verified_image_path(self.root,a)
             self.by_parent.setdefault(a.parent_chunk_id,[]).append(a)
 
@@ -173,17 +179,17 @@ class VisualVectorSearch:
 
 
 class VisualAssetDirectory:
-    """Asset handles only, for tools that list crops without reading pixels or vectors.
+    """Read asset handles without scanning image vectors or unrelated PNG files.
 
-    It skips the PNG and vector hashing that VisualCatalog performs; any tool that
-    returns image bytes must still go through verified_image_path().
+    Image lookups supply metadata to validate attribution. Before returning any
+    pixels the tool must also call verified_image_path() for the selected asset.
     """
 
     def __init__(self, assets):
         self.assets = assets
 
     @classmethod
-    def load(cls, root):
+    def load(cls, root, metadata=None):
         root = Path(root)
         try:
             manifest = json.loads((root/'visual-retrieval.json').read_text(encoding='utf-8'))
@@ -192,6 +198,8 @@ class VisualAssetDirectory:
             if sha256((root/'structure.json').read_bytes()).hexdigest() != manifest['structure_sha256']:
                 raise ValueError('source organization changed')
             assets = [VisualAsset(**{**row, 'bbox': tuple(row['bbox'])}) for row in manifest['assets']]
+            if metadata is not None:
+                _validate_asset_sources(assets, manifest, metadata)
         except InfrastructureError:
             raise
         except (OSError, ValueError, KeyError, TypeError):

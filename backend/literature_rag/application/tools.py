@@ -1,6 +1,6 @@
 """Read-only literature tools and durable per-call provenance. No agent policy."""
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime, UTC
 from hashlib import sha256
@@ -35,6 +35,7 @@ SEARCH_HITS_PER_DOCUMENT = 3
 SHARED_SEARCH_HITS_PER_DOCUMENT = 8
 MAX_SCOPED_QUERIES_PER_PAPER = 5
 MAX_PARALLEL_SEARCHES = 5
+QUESTION_WORKER_LIMIT = 3
 SEARCH_DECOMPOSITION_GUIDANCE = """
 Scope searches to exact document_id when the paper is known. Leave it out for a full-library search.
 """
@@ -43,7 +44,7 @@ Search one connected fact or procedure with one query. For different required ev
 paper, such as methods and validation results, use separate focused queries for that paper.
 Use at most {MAX_SCOPED_QUERIES_PER_PAPER} distinct scoped queries per paper for the question.
 Do not split by synonyms or optional details. Submit independent scoped queries together.
-At most {MAX_PARALLEL_SEARCHES} scoped searches execute concurrently in a round.
+Up to {QUESTION_WORKER_LIMIT} tools run concurrently. Additional requests wait for a free worker.
 Same-paper queries in a round share up to {SHARED_SEARCH_HITS_PER_DOCUMENT} main hits after reranking.
 """
 
@@ -217,6 +218,13 @@ class ToolTraceStore:
         with self.connect() as db:
             return [json.loads(r[0]) for r in db.execute(
                 'SELECT record FROM tool_calls WHERE run_id=? ORDER BY rowid', (run_id,))]
+
+    def internal_steps(self, run_id, call_id):
+        """Read only this tool's timings. Optional telemetry must not wait on busy writers."""
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
+            row = db.execute("SELECT json_extract(record, '$.internal_steps') FROM tool_calls "
+                             "WHERE run_id=? AND id=?", (run_id, call_id)).fetchone()
+        return json.loads(row[0]) if row and row[0] else []
 
     def complete(self, record):
         from .evidence_ledger import register_result

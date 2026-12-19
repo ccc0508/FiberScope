@@ -5,7 +5,6 @@ import json
 from time import monotonic, time_ns
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Annotated, Literal
-from ..observability import current_tool_index
 from .agent_loop import AgentLoop, AgentBudget, REVIEW_PROMPT, trace_messages, unwrap_json
 from .tools import SCHEMAS
 from .citation_policy import citation_records, invalid_references
@@ -459,14 +458,11 @@ class SpecialistCoordinator:
                             counters['tools']+=1
                             if request['tool']=='search_literature':counters['search']+=1
                             event=dict(child_id=child['id'],request=deepcopy(request),status='started')
-                            index=len(state['tool_calls'])
                             state['tool_calls'].append(event);save()
-                        token=current_tool_index.set(index)
                         try:
                             result=outer.executor(request,run_id,min(timeout,max(.01,deadline-outer.clock()-b.reserve_seconds)))
                         except Exception as error:
                             event.update(status='failed',error_type=type(error).__name__);save();raise
-                        finally:current_tool_index.reset(token)
                         event.update(status=result['status'],result={k:v for k,v in result.items() if k!='image'});save()
                         return result
                     def checkpoint(s):

@@ -3,7 +3,25 @@ from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 
-import chromadb
+import asyncio
+import importlib
+import inspect
+
+def _load_chromadb():
+    """Import Chroma without leaking its Python 3.14 compatibility shim."""
+    original = asyncio.iscoroutinefunction
+    try:
+        if original is not inspect.iscoroutinefunction:
+            asyncio.iscoroutinefunction = inspect.iscoroutinefunction
+        return importlib.import_module("chromadb")
+    finally:
+        asyncio.iscoroutinefunction = original
+
+
+# ChromaDB 1.5.9 checks this alias while importing on Python 3.14.
+# Scope the compatibility substitution to the import and restore asyncio
+# immediately so unrelated libraries observe the standard global behavior.
+chromadb = _load_chromadb()
 
 from literature_rag.domain.errors import InfrastructureError
 from literature_rag.domain.models import VectorMatch, VectorRecord

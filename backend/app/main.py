@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
 from math import ceil
-from pathlib import Path
 import re
 import threading
 import time
@@ -15,12 +14,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from psycopg import DataError, Error, sql
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout
 from starlette.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from .settings import Settings
 from .catalog import INDICATORS, NOTES, VIEWS
 from .literature import router as literature_router
 from .prediction import router as prediction_router
@@ -91,28 +90,6 @@ def _format_validation_errors(exc: RequestValidationError) -> tuple[str, list[di
         return '请求参数无效，请检查输入内容、筛选条件或分页设置。', []
     hints = [f"{item['field']} {item['message']}" if 'field' in item else item['message'] for item in details]
     return '请求参数无效：' + '；'.join(hints) + '。', details
-
-
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=Path(__file__).resolve().parents[1] / '.env', extra='ignore')
-    pghost: str = '127.0.0.1'
-    pgport: int = 5432
-    pgdatabase: str = 'plant_fiber_db'
-    pguser: Literal['fiber_app','fiber_reader'] = 'fiber_app'
-    pgpassword: str = Field(default='', repr=False)
-    cors_origins: list[str] = ['http://localhost:5173','http://127.0.0.1:5173']
-    metadata_cache_seconds: float = Field(60, ge=0, le=3600)
-
-    @field_validator('cors_origins')
-    @classmethod
-    def reject_wildcard_origins(cls, value: list[str]):
-        # allow_credentials=True plus '*' would make Starlette reflect any Origin.
-        for origin in value:
-            if '*' in origin:
-                raise ValueError('CORS_ORIGINS 不允许使用通配符 *，请列出明确的来源')
-            if not origin.strip():
-                raise ValueError('CORS_ORIGINS 不允许空来源')
-        return value
 
 
 class Params(BaseModel):

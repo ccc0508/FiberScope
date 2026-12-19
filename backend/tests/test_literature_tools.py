@@ -348,12 +348,10 @@ def test_five_parallel_scoped_searches_register_in_request_order(tmp_path):
     executions_started = Barrier(5, timeout=5)
     last_finished = Event()
     indices = dict(zip('abcde', (2, 5, 6, 7, 8), strict=True))
-    contexts = []
 
-    def execute(request, run_id, timeout, *, context, defer_search_registration):
+    def execute(request, run_id, timeout, *, defer_search_registration):
         assert defer_search_registration
         document_id = request['document_id']
-        assert context == {'index': indices[document_id]}
         executions_started.wait()
         chunk = Chunk(document_id, document_id, document_id + '.pdf', 1, 1, 0, 'text', 1, 'test')
         evidence = Evidence('[1]', chunk.id, chunk.document_id, chunk.filename, 1, 1, chunk.text, .9)
@@ -371,16 +369,11 @@ def test_five_parallel_scoped_searches_register_in_request_order(tmp_path):
             last_finished.set()
         return result
 
-    def tool_context(*, index):
-        contexts.append(index)
-        return {'index': index}
-
     base = dict(tool='search_literature', query='unit', reason='target')
     executions = [(dict(base, document_id=doc), index) for doc, index in indices.items()]
     results = list(execute_parallel_searches(
-        executions, 'run', 10, execute=execute, trace_store=store, tool_context=tool_context,
+        executions, 'run', 10, execute=execute, trace_store=store,
     ))
-    assert contexts == list(indices.values())
     assert [(e['document_id'], e['ref']) for r in results for e in r['result']['evidence']] == [
         (doc, f'[{i}]') for i, doc in enumerate(indices, 1)
     ]
@@ -399,7 +392,7 @@ def test_same_paper_queries_share_eight_distinct_anchors_and_expand_once(tmp_pat
         'validation': ['common', 'validation', 'validation-2', 'validation-3', 'validation-4'],
     }
 
-    def execute(request, run_id, timeout, *, context, defer_search_registration, rank_search_only):
+    def execute(request, run_id, timeout, *, defer_search_registration, rank_search_only):
         assert rank_search_only and defer_search_registration
         overlap.wait()
         chunks = [
@@ -430,7 +423,7 @@ def test_same_paper_queries_share_eight_distinct_anchors_and_expand_once(tmp_pat
     executions = [(dict(tool='search_literature', document_id=doc, query=query, reason='target'), i)
                   for i, query in enumerate(rankings)]
     results = list(execute_parallel_searches(executions, 'run', 10, execute=execute, trace_store=store,
-                                             tool_context=lambda **kw: kw, assemble=assemble))
+                                             assemble=assemble))
     assert assembled == [[
         'common', 'validation', 'methods', 'validation-2', 'methods-2', 'validation-3', 'methods-3', 'validation-4',
     ]]
@@ -788,3 +781,13 @@ def test_dsml_tail_stripping_and_repair_mixed_channel_fallback():
         '{"answer":"premature","coverage":[]}'
     )
     assert workflow_tool_output(concat_with_answer, native=False)[1] is not None
+
+
+def test_chroma_compatibility_shim_does_not_leak_global_asyncio_state():
+    import asyncio
+    import importlib
+
+    original = asyncio.iscoroutinefunction
+    module = importlib.import_module("literature_rag.adapters.chroma.vector_store")
+    assert module.chromadb is not None
+    assert asyncio.iscoroutinefunction is original
