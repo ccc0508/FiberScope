@@ -1,16 +1,28 @@
 """Offline system regression suite. Use the same pytest assertions locally and in CI."""
 import argparse
 import json
+import os
+import platform
+import subprocess
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[2]
 SUITE = "system-closure-v1"
 MANIFEST = ROOT / "data/system-eval" / SUITE / "scenarios.json"
+
+
+def run_metadata():
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                                         stderr=subprocess.DEVNULL, timeout=3).decode("ascii").strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        commit = None
+    return dict(commit=commit, started_at=datetime.now(timezone.utc).isoformat(),
+                environment=dict(runner="CI" if os.getenv("CI") else "local", os=platform.system(),
+                                 arch=platform.machine(), python=platform.python_version()))
 
 
 def load_scenarios():
@@ -39,6 +51,7 @@ class ClosureReport:
         self.scenarios = scenarios
         self.path = Path(path)
         self.run_id = uuid4().hex
+        self.metadata = run_metadata()
         self.tests = {name for case in scenarios for name in case["tests"]}
         self.reports = defaultdict(dict)
 
@@ -65,11 +78,15 @@ class ClosureReport:
                     report = phases.get(phase)
                     if report is None or not report.passed:
                         outcome = report.outcome if report else "not run"
-                        failures.append(f"{node} {phase} {outcome}")
+                        crash = getattr(getattr(report, "longrepr", None), "reprcrash", None)
+                        # Preserve the assertion location without the traceback or its values.
+                        location = f" ({Path(crash.path).name}:{crash.lineno})" if crash else ""
+                        failures.append(f"{node} {phase} {outcome}{location}")
                         break
                 # Only export explicit measurements, never tracebacks, prompts or fixture data.
                 metrics[node] = dict(getattr(phases.get("call"), "user_properties", ())).get("closure", {})
-        return dict(suite=SUITE, run_id=self.run_id, scenario_id=case["id"], category=case["category"],
+        return dict(suite=SUITE, run_id=self.run_id, metadata=self.metadata,
+                    scenario_id=case["id"], category=case["category"],
                     title=case["title"], status="failed" if failures else "passed",
                     duration_ms=round(duration * 1000, 2), test_count=len(metrics),
                     metrics=metrics, failures=failures)
@@ -88,6 +105,7 @@ class ClosureReport:
                 for failure in row["failures"]:
                     reporter.write_line(f"{row['scenario_id']} {failure}")
         if passed != len(rows) and exitstatus == 0:
+            import pytest
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
@@ -102,6 +120,7 @@ def pytest_configure(config):
 
 
 def main():
+    import pytest
     parser = argparse.ArgumentParser(description=__doc__)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     parser.add_argument("--output", type=Path, default=ROOT / "output" / SUITE / f"{stamp}.jsonl")

@@ -5,7 +5,7 @@
 
 ## 现役接口总览
 
-全站现役 OpenAPI 共 **40 个操作**（38 个路径模板），分为 5 组：10 个实验数据只读接口、10 个文献与科研问答接口、9 个文献提取与审核接口、3 个性能预测接口和 8 个私有评测工作台接口。
+全站现役 OpenAPI 共 **42 个操作**（39 个路径模板），分为 5 组，含 10 个实验数据只读接口、10 个文献与科研问答接口、9 个文献提取与审核接口、3 个性能预测接口和 10 个私有评测工作台接口。
 
 ### 1. 实验数据只读接口（10 个）
 
@@ -83,13 +83,15 @@
 | POST | `/api/v1/prediction/fiber` | 基于实测纤维指标直接预测 9 项纸张性能 |
 | POST | `/api/v1/prediction/degree` | 基于打浆度（°SR）整链预测 12 项中间纤维与 9 项纸张性能 |
 
-### 5. 评测工作台接口（8 个，私有）
+### 5. 评测工作台接口（10 个，私有）
 
 需在服务端启用文献 Agent 且配置 `FIBERSCOPE_EVALUATION_TOKEN`，请求携带 `Authorization: Bearer <token>`（未启用或未配置令牌返回 404，令牌错误返回 401）；详情见[评测工作台说明](evaluation-dashboard.md)。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/api/v1/evaluation/cases` | 获取评测题库、题组、可用题集（`regression`/`holdout`）与当前运行时指纹 |
+| GET | `/api/v1/evaluation/system-runs` | 读取系统闭环场景清单，自动归档本地报告，返回最近 50 批的状态、版本、环境及逐场景结果 |
+| POST | `/api/v1/evaluation/system-runs` | 提交固定系统评测，`category` 取 `all`、`multi_turn`、`streaming`、`pause_recovery` 或 `cache_performance`，返回 202 和批次 ID。已有排队或运行中批次返回 409 |
 | GET | `/api/v1/evaluation/runs` | 列出指定题集最近评测批次摘要（`suite=regression|holdout`，最多 100 批） |
 | POST | `/api/v1/evaluation/runs` | 创建并入队新评测批次（`suite`、`run_mode=full|first_round`、`ids`），返回 202 与批次 ID |
 | GET | `/api/v1/evaluation/runs/{batch}` | 获取评测批次详情、逐题摘要、DeepSeek Token 用量与遥测统计 |

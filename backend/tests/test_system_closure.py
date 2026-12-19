@@ -113,13 +113,17 @@ def test_turns_across_restart(app_factory, monkeypatch, record_property):
     assert [t["turn_index"] for t in thread] == [1, 2, 3]
     assert [t["parent_id"] for t in thread] == [None, *ids[:2]]
     assert len(prompts) == 4
+    matches = []
     for i, messages in enumerate(prompts):
         prior = turns[:i] if i < 3 else []
         expected = [pair for q, a in prior for pair in (("user", q), ("assistant", a))]
         assert messages[-1] == ("user", turns[i][0])
         # Historical turns include a label and instructions on citation scope.
-        assert [(role, text.rsplit("\n", 1)[-1]) for role, text in messages[:-1]] == expected
-    record_property("closure", dict(history_turns=[len(m) // 2 for m in prompts], saved_turns=len(thread)))
+        matches.append([(role, text.rsplit("\n", 1)[-1]) for role, text in messages[:-1]] == expected)
+    record_property("closure", dict(history_turns=[len(m) // 2 for m in prompts], saved_turns=len(thread),
+                                    context_matches=sum(matches[1:3]), context_checks=2,
+                                    isolated_sessions=int(matches[3]), session_checks=1))
+    assert all(matches)
 
 
 @pytest.fixture
@@ -315,6 +319,11 @@ def test_pause_at_dependency_boundary(tmp_path, app_factory, monkeypatch, record
         assert done["status"] == "answered"
         assert [c["ref"] for c in done["result"]["citations"]] == ["[1]", "[2]"]
     assert runs == [runs[0], runs[0]]
+    after = tools[len(before):]
+    record_property("closure", dict(stage=snapshot.stage, before=before, after=after,
+                                    repeated_tools=sum(tool in before for tool in after),
+                                    model_calls=len(states[1][0]["model_calls"]),
+                                    citations=len(done["result"]["citations"])))
     assert tools == before + ["search_literature"]
     assert not checkpoint.exists()
     state, prompts = states[1]
@@ -323,8 +332,6 @@ def test_pause_at_dependency_boundary(tmp_path, app_factory, monkeypatch, record
     assert [item["stage"] for item in state["resumptions"]] == [snapshot.stage]
     assert state["tool_calls"][-1]["workflow_inputs"]["sample"]["beating_revolutions"]["value"] == 8000
     assert '"value": 8000' in str(prompts[0]["messages"])
-    record_property("closure", dict(stage=snapshot.stage, before=before, after=tools[len(before):],
-                                    model_calls=len(state["model_calls"]), citations=len(done["result"]["citations"])))
 
 
 def test_worker_cold_warm(tmp_path, monkeypatch, record_property):
