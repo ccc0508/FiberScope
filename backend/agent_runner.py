@@ -657,7 +657,7 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
 
     unified = a.architecture == 'single' and not a.prompt_file
     directory = ([] if unified and not (a.library / 'metadata.sqlite3').is_file()
-                 else load_paper_directory(a.library))
+                 else load_paper_directory(a.library, os.environ.get('FIBERSCOPE_PAPER_CATALOG')))
     loop=AgentLoop
     if a.architecture=='specialists':
         from literature_rag.application.specialist_agent import ResultDrivenCoordinator

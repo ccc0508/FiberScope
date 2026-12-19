@@ -11,6 +11,7 @@ FastAPI后端（10个实验数据只读接口、8个文献与科研问答接口�
 | [后端运行说明](backend/README.md) | 安装、配置、启动与测试 |
 | [前端运行说明](frontend/README.md) | 偏光/花园双模式、启动地址、页面功能与数据口径说明 |
 | [文献问答](docs/LITERATURE_QA.md) | 文献快照、默认单Agent问答配置、引用原文、接口与验收 |
+| [文献管理](docs/PAPER_INTAKE.md) | 可选的 PDF 上传、MinerU 解析与元数据人工确认 |
 | [性能预测](docs/PREDICTION.md) | 实测纤维与打浆度整链性能预测、科学口径与接口 |
 | [植物纤维术语](docs/GLOSSARY.md) | 平台术语词典与指标口径说明 |
 | [评测工作台](docs/evaluation-dashboard.md) | 私有评测队列、回归/Holdout题集、Jev评分与遥测指标 |

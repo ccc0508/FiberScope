@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 class LiteratureSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=BACKEND / '.env.literature', env_prefix='LITERATURE_', extra='ignore')
     enabled: bool = False
+    intake_token: str = Field(default='', repr=False, exclude=True)
     data_dir: Path = BACKEND.parent / '.rag-data'
     library_dir: Path | None = None
     timeout_seconds: int = Field(370, ge=5, le=600)
@@ -49,6 +50,10 @@ class LiteratureSettings(BaseSettings):
     @property
     def root(self) -> Path:
         return (BACKEND / self.data_dir).resolve()
+
+    @property
+    def catalog_path(self) -> Path:
+        return self.root / 'paper-intake' / 'catalog.sqlite3'
 
     @property
     def library_root(self) -> Path:
@@ -597,7 +602,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
             message = ('科研问题使用平台文献和实验数据，支持连续追问与新开对话。' if supports_general
                        else '仅依据当前文献库回答，每次提问独立处理。')
             return {'enabled': True, 'documents': items, 'message': message,
-                    'supports_general_questions': supports_general}
+                    'supports_general_questions': supports_general, 'intake_enabled': bool(config.intake_token)}
         except sqlite3.Error:
             raise HTTPException(503, '文献库读取失败，请联系管理员。') from None
 
@@ -802,6 +807,9 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         return dict(document_id=document_id, filename=document['filename'], page_start=first,
                     page_end=last, regions=regions)
 
+    if config.enabled and config.intake_token:
+        from .paper_intake import router as intake_router
+        routes.include_router(intake_router(config, check_origin))
     from .extraction import router as extraction_router
     routes.include_router(extraction_router(config, check_origin))
     return routes
