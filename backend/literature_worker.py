@@ -9,11 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ['ANONYMIZED_TELEMETRY'] = 'False'
 
 
-# Tools that never touch retrieval vectors: skip loading heavy sidecars for them.
-# list/read/find directory tools use only the body-section catalog; read_table also
-# lists asset handles, which come from a light manifest read (no PNG hashing).
+# Direct reads resolve existing IDs. Only semantic search needs vector clients.
 CATALOG_ONLY_TOOLS = frozenset({'list_sections', 'read_section', 'find_documents', 'find_table'})
-ASSET_HANDLE_TOOLS = frozenset({'read_table'})
+IMAGE_TOOLS = frozenset({'find_figure', 'view_image'})
 REQUEST_TIMEOUT_DEFAULT = 370
 REQUEST_TIMEOUT_MAX = 600  # Matches LiteratureSettings.timeout_seconds (5..600).
 
@@ -26,7 +24,7 @@ def sidecar_needs(body):
         return True, 'full'
     if tool in CATALOG_ONLY_TOOLS:
         return False, None
-    if tool in ASSET_HANDLE_TOOLS:
+    if tool == 'read_table' or tool in IMAGE_TOOLS:
         return False, 'assets'
     return True, 'full'
 
@@ -36,75 +34,24 @@ def request_budget(body):
     return budget if type(budget) is int and 5 <= budget <= REQUEST_TIMEOUT_MAX else REQUEST_TIMEOUT_DEFAULT
 
 
-def main(body):
-    from time import perf_counter
-    worker_started=perf_counter()
-    # SQL workers never need vector stores, embedding clients or generation providers.
-    if body.get('tool_call', {}).get('tool') in ('describe_experiment_data', 'query_experiment_data'):
-        from app.experiment_sql import execute
-        from literature_rag.application.tools import ToolTraceStore
-        store = ToolTraceStore(Path(__file__).resolve().parents[1]/'.rag-data/tool-traces.sqlite3')
-        print(json.dumps(execute(body['tool_call'], body['run_id'], store), ensure_ascii=False))
-        return
-
-    import sqlite3
-    from dataclasses import asdict
-    from literature_rag.config import Settings
-    from literature_rag.adapters.sqlite.metadata_store import SqliteMetadataStore
+def _search_clients(settings, root):
     from literature_rag.adapters.chroma.vector_store import ChromaVectorStore
-    from literature_rag.adapters.providers.openai import OpenAIEmbedder, OpenAIGenerator
-    from literature_rag.adapters.providers.deepseek import DeepSeekGenerator
-    from literature_rag.application.retrieve import RetrievalService
-    from literature_rag.application.context import ContextOptions
-    from literature_rag.application.answer_question import AnswerService
-    from literature_rag.application.citations import RecordingCitationValidator
-    from literature_rag.diagnostics import configuration_snapshot, combined_usage
-    from literature_rag.domain.errors import ProviderError, InfrastructureError
-
-    root = Path(body['data_dir']).resolve()
-    if not (root / 'chroma/chroma.sqlite3').is_file():
-        raise FileNotFoundError('missing vector index')
-    settings = Settings(_env_file=Path(__file__).resolve().parent / '.env.literature')
-    if 'tool_call' in body or 'assemble_scoped_search' in body:
-        # The Agent already constructs its search query. Do not rewrite it again.
-        settings = settings.model_copy(update={'query_rewrite_enabled': False, 'query_rewrite_mode': 'dual'})
-    if settings.embedding_provider not in ('openai', 'dashscope') or settings.llm_provider not in ('openai', 'deepseek'):
-        raise ValueError('unsupported provider')
-    if not all((settings.embedding_api_key, settings.embedding_model, settings.embedding_dimensions, settings.llm_api_key, settings.llm_model)):
-        raise ValueError('missing configuration')
-
-    class ReadOnlyMetadata(SqliteMetadataStore):
-        def _connect(self):
-            conn = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)
-            conn.row_factory = sqlite3.Row
-            return conn
-
-    metadata = ReadOnlyMetadata(root / 'metadata.sqlite3')
-    embedder_type = OpenAIEmbedder
     if settings.embedding_provider == 'dashscope':
-        from literature_rag.adapters.providers.dashscope import DashScopeEmbedder
-        embedder_type = DashScopeEmbedder
+        from literature_rag.adapters.providers.dashscope import DashScopeEmbedder as embedder_type
+    else:
+        from literature_rag.adapters.providers.openai import OpenAIEmbedder as embedder_type
     embedder = embedder_type(settings.embedding_model, settings.embedding_dimensions,
                              settings.embedding_api_key.get_secret_value(), settings.embedding_base_url)
     vectors = ChromaVectorStore(root / 'chroma', settings.embedding_provider,
                                 settings.embedding_model, settings.embedding_dimensions)
-    need_tables, need_visual = sidecar_needs(body)
-    table_relations = None
-    if settings.table_retrieval_enabled and need_tables:
-        from literature_rag.application.table_evidence import TableRelations, TableVectorSearch
-        table_relations = TableRelations.load(root, metadata, settings.embedding_provider,
-                                             settings.embedding_model, settings.embedding_dimensions)
-        vectors = TableVectorSearch(vectors, table_relations)
-    visual_catalog=None
-    if settings.visual_retrieval_enabled and need_visual == 'full':
-        from literature_rag.application.visual_evidence import VisualCatalog,VisualVectorSearch
-        visual_catalog=VisualCatalog.load(root,metadata,settings.embedding_provider,
-            settings.embedding_model,settings.embedding_dimensions)
-        vectors=VisualVectorSearch(vectors,visual_catalog)
-    elif settings.visual_retrieval_enabled and need_visual == 'assets':
-        from literature_rag.application.visual_evidence import VisualAssetDirectory
-        visual_catalog=VisualAssetDirectory.load(root)
-    generator_type = DeepSeekGenerator if settings.llm_provider == 'deepseek' else OpenAIGenerator
+    return embedder, vectors
+
+
+def _answer_clients(settings, root, body, worker_started):
+    if settings.llm_provider == 'deepseek':
+        from literature_rag.adapters.providers.deepseek import DeepSeekGenerator as generator_type
+    else:
+        from literature_rag.adapters.providers.openai import OpenAIGenerator as generator_type
     generation_options = ({'thinking_enabled': settings.llm_thinking_enabled,
                            'reasoning_effort': settings.llm_reasoning_effort}
                           if settings.llm_provider == 'deepseek' else {
@@ -132,15 +79,84 @@ def main(body):
         budget=request_budget(body)
         evidence_reviewer=EvidenceReviewService(review_provider,visual_root=root if settings.visual_retrieval_enabled else None,
             deadline=worker_started+budget-5)
+    return generator, evidence_reviewer
+
+
+def main(body):
+    from time import perf_counter
+    worker_started=perf_counter()
+    # SQL workers never need vector stores, embedding clients or generation providers.
+    tool = body.get('tool_call', {}).get('tool')
+    if tool in ('describe_experiment_data', 'query_experiment_data'):
+        from app.experiment_sql import execute
+        from literature_rag.application.tools import ToolTraceStore
+        store = ToolTraceStore(Path(__file__).resolve().parents[1]/'.rag-data/tool-traces.sqlite3')
+        print(json.dumps(execute(body['tool_call'], body['run_id'], store), ensure_ascii=False))
+        return
+
+    import sqlite3
+    from dataclasses import asdict
+    from literature_rag.config import Settings
+    from literature_rag.adapters.sqlite.metadata_store import SqliteMetadataStore
+    from literature_rag.application.retrieve import RetrievalService
+    from literature_rag.application.context import ContextOptions
+    from literature_rag.diagnostics import configuration_snapshot, combined_usage
+    from literature_rag.domain.errors import ProviderError, InfrastructureError
+
+    root = Path(body['data_dir']).resolve()
+    assembling = 'assemble_scoped_search' in body
+    answering = 'tool_call' not in body and not assembling
+    needs_search = answering or (not assembling and tool == 'search_literature')
+    if needs_search and not (root / 'chroma/chroma.sqlite3').is_file():
+        raise FileNotFoundError('missing vector index')
+    settings = Settings(_env_file=Path(__file__).resolve().parent / '.env.literature')
+    if not answering:
+        # The Agent already constructs its search query. Do not rewrite it again.
+        settings = settings.model_copy(update={'query_rewrite_enabled': False, 'query_rewrite_mode': 'dual'})
+    if needs_search and (settings.embedding_provider not in ('openai', 'dashscope') or
+                         not all((settings.embedding_api_key, settings.embedding_model, settings.embedding_dimensions))):
+        raise ValueError('missing or unsupported embedding configuration')
+    if answering and (settings.llm_provider not in ('openai', 'deepseek') or
+                      not all((settings.llm_api_key, settings.llm_model))):
+        raise ValueError('missing or unsupported generation configuration')
+
+    class ReadOnlyMetadata(SqliteMetadataStore):
+        def _connect(self):
+            conn = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+    metadata = ReadOnlyMetadata(root / 'metadata.sqlite3')
+    embedder = vectors = None
+    if needs_search:
+        embedder, vectors = _search_clients(settings, root)
+    need_tables, need_visual = sidecar_needs(body)
+    table_relations = None
+    if settings.table_retrieval_enabled and need_tables:
+        from literature_rag.application.table_evidence import TableRelations, TableVectorSearch
+        table_relations = TableRelations.load(root, metadata, settings.embedding_provider,
+                                             settings.embedding_model, settings.embedding_dimensions)
+        if needs_search:
+            vectors = TableVectorSearch(vectors, table_relations)
+    visual_catalog=None
+    if settings.visual_retrieval_enabled and need_visual == 'full':
+        from literature_rag.application.visual_evidence import VisualCatalog,VisualVectorSearch
+        visual_catalog=VisualCatalog.load(root,metadata,settings.embedding_provider,
+            settings.embedding_model,settings.embedding_dimensions)
+        if needs_search:
+            vectors = VisualVectorSearch(vectors, visual_catalog)
+    elif settings.visual_retrieval_enabled and need_visual == 'assets':
+        from literature_rag.application.visual_evidence import VisualAssetDirectory
+        visual_catalog = VisualAssetDirectory.load(root, metadata if tool in IMAGE_TOOLS else None)
     query_rewriter=None
-    if settings.query_rewrite_enabled:
+    if answering and settings.query_rewrite_enabled:
         from literature_rag.adapters.providers.query_rewrite import DeepSeekQueryRewriter
         query_rewriter=DeepSeekQueryRewriter(settings.query_rewrite_model or settings.llm_model,
             (settings.query_rewrite_api_key or settings.llm_api_key).get_secret_value(),
             settings.query_rewrite_base_url or settings.llm_base_url,settings.query_rewrite_timeout_seconds)
     reranker=None
     rerank_calls=[]
-    if settings.rerank_enabled:
+    if needs_search and settings.rerank_enabled:
         from literature_rag.adapters.providers.rerank import build_reranker
         provider_reranker = build_reranker(settings)
 
@@ -156,7 +172,28 @@ def main(body):
     evidence_by_chunk = {}
     generation_calls = []
     generated_answers = []
-    citation_validator = RecordingCitationValidator(attempt_number=lambda: len(generation_calls))
+    evidence_reviewer = None
+    if answering:
+        from literature_rag.application.answer_question import AnswerService
+        from literature_rag.application.citations import RecordingCitationValidator
+        generator, evidence_reviewer = _answer_clients(settings, root, body, worker_started)
+        citation_validator = RecordingCitationValidator(attempt_number=lambda: len(generation_calls))
+
+        class CapturedGenerator:
+            model_name = generator.model_name
+
+            def generate(self, *args):
+                call = {'attempt': len(generation_calls) + 1, 'usage': None, 'outcome': 'failed'}
+                generation_calls.append(call)
+                try:
+                    result = generator.generate(*args)
+                    generated_answers.append(result)
+                    call['outcome'] = 'generated'
+                    return result
+                finally:
+                    call['usage'] = getattr(generator, 'last_usage', None)
+                    call['model_info'] = getattr(generator, 'last_model_info', None)
+
     configuration = configuration_snapshot(Path(__file__).resolve().parent / '.env.literature', settings=settings)
     if 'tool_call' in body:
         configuration['query_rewrite'] = dict(enabled=False, reason='agent_supplies_query')
@@ -171,21 +208,6 @@ def main(body):
     seed_evidence=[]
     context_diagnostics={}
     query_embedding_calls=[]
-
-    class CapturedGenerator:
-        model_name = generator.model_name
-
-        def generate(self, *args):
-            call = {'attempt': len(generation_calls) + 1, 'usage': None, 'outcome': 'failed'}
-            generation_calls.append(call)
-            try:
-                result = generator.generate(*args)
-                generated_answers.append(result)
-                call['outcome'] = 'generated'
-                return result
-            finally:
-                call['usage'] = getattr(generator, 'last_usage', None)
-                call['model_info'] = getattr(generator, 'last_model_info', None)
 
     class CapturedRetriever(RetrievalService):
         def retrieve(self, *args, **kwargs):
@@ -206,15 +228,16 @@ def main(body):
         context_options=ContextOptions(settings.context_expansion_enabled,settings.context_neighbor_radius,
                                       settings.context_max_evidence_chars,settings.context_max_total_chars)
         body_context_catalog=None
-        if settings.context_expansion_strategy=='body_section':
+        if settings.context_expansion_strategy == 'body_section' and (assembling or tool not in IMAGE_TOOLS):
             from literature_rag.application.body_context import BodySectionCatalog
             body_context_catalog=BodySectionCatalog.load(root,metadata)
-        retriever = CapturedRetriever(metadata, vectors, embedder,context_options,table_relations,reranker,
+        service_type = CapturedRetriever if answering else RetrievalService
+        retriever = service_type(metadata, vectors, embedder,context_options,table_relations,reranker,
             body_context_catalog=body_context_catalog,query_rewriter=query_rewriter,
             query_rewrite_mode=settings.query_rewrite_mode if settings.query_rewrite_enabled else 'dual',
             visual_catalog=visual_catalog,visual_max_images=settings.visual_max_images,
             visual_max_total_bytes=settings.visual_max_total_bytes)
-        if 'assemble_scoped_search' in body:
+        if assembling:
             from literature_rag.application.tools import LiteratureTools, SHARED_SEARCH_HITS_PER_DOCUMENT
             from literature_rag.domain.models import Evidence
             from literature_rag.stage_trace import records
@@ -249,8 +272,8 @@ def main(body):
         if settings.corrective_review_enabled:
             query_embedding_calls.extend(evidence_reviewer.last_trace.get('supplement',{}).get('query_embedding_calls',[]))
     except (ProviderError, InfrastructureError) as error:
-        if 'assemble_scoped_search' in body:
-            raise  # Use the tool worker's structured failure protocol for shared assembly.
+        if not answering:
+            raise  # Tool failures use the structured worker protocol.
         print(json.dumps({'status': 'failed', 'answer': '', 'citations': [],
                           'reason_code': 'provider_error' if isinstance(error, ProviderError) else 'retrieval_error',
                           'error_status': 503, 'configuration': configuration,

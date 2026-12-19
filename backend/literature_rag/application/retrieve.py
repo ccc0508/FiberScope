@@ -25,8 +25,8 @@ class RetrievalService:
     def __init__(
         self,
         metadata: MetadataStore,
-        vectors: VectorStore,
-        embedder: Embedder,
+        vectors: VectorStore | None,
+        embedder: Embedder | None,
         context_options: ContextOptions | None = None,
         table_relations=None,
         reranker: Reranker | None = None,
@@ -67,6 +67,8 @@ class RetrievalService:
         self.last_candidate_evidences: list[Evidence] = []
 
     def _search(self, question, min_score, branch, document_ids=None):
+        if self.embedder is None or self.vectors is None:
+            raise InfrastructureError('semantic search requires an embedder and vector store')
         started = perf_counter()
         call = dict(branch=branch, status='failed', usage=None)
         self.last_query_embedding_calls.append(call)
