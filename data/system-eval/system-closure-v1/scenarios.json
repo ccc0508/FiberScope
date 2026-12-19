@@ -1,0 +1,100 @@
+[
+  {
+    "id": "SC-MULTI-001",
+    "category": "multi_turn",
+    "title": "同一对话修改筛选条件，重启后新对话隔离",
+    "tests": [
+      "test_system_closure.py::test_turns_across_restart"
+    ]
+  },
+  {
+    "id": "SC-MULTI-002",
+    "category": "multi_turn",
+    "title": "失败轮次跳过、引用清理和重复提交",
+    "tests": [
+      "test_qa_conversations.py::test_multi_turn_api_chaining_context_passing_and_conversation_endpoint"
+    ]
+  },
+  {
+    "id": "SC-MULTI-003",
+    "category": "multi_turn",
+    "title": "追问改写和补充澄清后查询 SQL",
+    "tests": [
+      "test_qa_conversations.py::test_multi_turn_preserves_turn1_kv_prefix_and_handles_followup_routing"
+    ]
+  },
+  {
+    "id": "SC-STREAM-001",
+    "category": "streaming",
+    "title": "真实 HTTP 首帧、工具进度、终态与历史一致",
+    "tests": [
+      "test_system_closure.py::test_stream_over_http"
+    ]
+  },
+  {
+    "id": "SC-STREAM-002",
+    "category": "streaming",
+    "title": "中途断开后重连，原任务只执行一次",
+    "tests": [
+      "test_system_closure.py::test_stream_reconnect"
+    ]
+  },
+  {
+    "id": "SC-STREAM-003",
+    "category": "streaming",
+    "title": "失败终态可回查，内部错误信息不外泄",
+    "tests": [
+      "test_system_closure.py::test_stream_failure"
+    ]
+  },
+  {
+    "id": "SC-PAUSE-001",
+    "category": "pause_recovery",
+    "title": "在 SQL 与文献检索之间暂停，跨重启继续且不重放",
+    "tests": [
+      "test_system_closure.py::test_pause_at_dependency_boundary"
+    ]
+  },
+  {
+    "id": "SC-PAUSE-002",
+    "category": "pause_recovery",
+    "title": "恢复启动失败、取消与重复恢复请求",
+    "tests": [
+      "test_literature_api.py::test_durable_pause_across_restart"
+    ]
+  },
+  {
+    "id": "SC-PAUSE-003",
+    "category": "pause_recovery",
+    "title": "异常中断按提交边界恢复，未确认操作不重放",
+    "tests": [
+      "test_qa_recovery.py::test_recovery_is_automatic_and_bounded",
+      "test_qa_recovery.py::test_live_worker_failure_only_resumes_once"
+    ]
+  },
+  {
+    "id": "SC-CACHE-001",
+    "category": "cache_performance",
+    "title": "真实进程读表，冷暖耗时、证据一致性和跨问答隔离",
+    "tests": [
+      "test_system_closure.py::test_worker_cold_warm"
+    ]
+  },
+  {
+    "id": "SC-CACHE-002",
+    "category": "cache_performance",
+    "title": "资源按需初始化与图片校验升级",
+    "tests": [
+      "test_worker_session.py::test_literature_runtime_caches_immutable_resources_without_sharing_tool_state"
+    ]
+  },
+  {
+    "id": "SC-CACHE-003",
+    "category": "cache_performance",
+    "title": "进程故障回收、并发上限和下一批复用",
+    "tests": [
+      "test_worker_session.py::test_broken_worker_is_retired_without_replaying_request",
+      "test_worker_session.py::test_pool_bounds_parallel_streams_and_reuses_them"
+    ]
+  }
+]

@@ -53,6 +53,28 @@ Set-Location backend
 测试包含全部视图逐行逐字段对照、基线数量、稳定分页、筛选、搜索通配符转义、参数注入、
 错误编号、CORS、只读权限、空值、两端样本复用、4条质量异常、单位和数据块未知状态。
 
+## 系统闭环评测
+
+在项目根目录运行[场景清单](../data/system-eval/system-closure-v1/scenarios.json)中的全部 12 个场景，或用 `--category` 单独运行一类。每次运行使用临时数据，默认写入 `output/system-closure-v1/<UTC时间>.jsonl`。可通过 `--output` 指定报告文件。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 backend/eval_runtime/system_closure.py
+.\.venv\Scripts\python.exe -X utf8 backend/eval_runtime/system_closure.py --category streaming
+```
+
+| 类别 | 检查内容 |
+| --- | --- |
+| `multi_turn` | 检查送达模型的历史轮次、角色与顺序，验证更改条件、重建服务、新会话隔离、失败轮次跳过、澄清后查库和重复提交 |
+| `streaming` | 通过本机 HTTP 接收 SSE，检查首帧、阶段顺序、断线重连、成功与失败终态、历史一致性，检查同一请求只启动一次 |
+| `pause_recovery` | 在 SQL 执行中请求暂停，重建服务后继续文献检索，验证上游结果、引用和预算保留。覆盖取消、重复恢复和异常中断 |
+| `cache_performance` | 对比独立进程和问答内常驻进程的读表结果与证据，检查跨问答隔离、资源加载次数、故障回收与并发上限 |
+
+每行对应一个场景。`test_count` 包含参数化用例，`duration_ms` 汇总测试准备、执行和清理时间。`metrics` 按用例记录实测数据，`failures` 列出失败位置。任一用例失败、跳过或清单中的测试函数未被收集，场景即失败，命令返回非零退出码。CI 在后端全量测试中同步生成报告，可下载 `system-closure-v1` 构件查看。
+
+流式场景从提交问题开始计时，`first_progress_ms` 截止首个完整进度事件，`complete_ms` 截止流结束。缓存场景在两个独立问答中各读同一张测试表 11 次，分别统计首次调用的 2 个冷样本和后续的 20 个热样本。热调用 P95 取升序第 19 个值，`median_speedup` 为冷调用中位耗时除以热调用中位耗时。独立进程的单次读表另记为 `one_shot_ms`。耗时用于同环境比较，CI 以进程复用、加载次数和结果一致性作为通过条件。
+
+这套评测固定模型响应和 SQL 查询数据，流式测试按收到的事件推进模拟工作进度。它不调用外部模型，不读取生产问答库。回答质量、浏览器渲染及真实模型端到端延迟需另行验证。
+
 ## 原数据库首次接入
 
 `scripts/connect_original_database.py`用于本机5432端口原数据库首次接入；在项目根目录运行：
