@@ -26,6 +26,7 @@ from .evaluation_catalog import (
     read_json, runtime_manifest, runtime_matches,
 )
 from .evaluation_telemetry import TELEMETRY_VERSION, breakdown, observations
+from .evaluation_system import SystemRuns, SystemSelection
 from .literature import LiteratureSettings
 from literature_rag.application.tools import encode
 
@@ -187,6 +188,7 @@ class EvaluationQueue:
         self._active_procs = set()
         self._pending_interrupts_lock = Lock()
         self._pending_interrupts = {}
+        self.system = SystemRuns(self)
 
     @contextmanager
     def db(self, *, immediate=False):
@@ -235,6 +237,7 @@ class EvaluationQueue:
                 );
             """)
             db.execute("BEGIN IMMEDIATE")
+            self.system.initialize(db)
             batch_columns = {row["name"] for row in db.execute("PRAGMA table_info(batches)")}
             if "suite" not in batch_columns:
                 db.execute("ALTER TABLE batches ADD COLUMN suite TEXT NOT NULL DEFAULT 'regression'")
@@ -616,6 +619,7 @@ class EvaluationQueue:
         running = {}
         try:
             with self.db(immediate=True) as db:
+                self.system.recover(db)
                 stuck = db.execute(
                     "SELECT batch, id, status, answer FROM evaluations WHERE status IN ('answering','scoring')"
                 ).fetchall()
@@ -632,6 +636,21 @@ class EvaluationQueue:
                 self.wake.clear()
                 self._flush_pending_interrupts()
                 running = {key: work for key, work in running.items() if not work[1].is_set()}
+                # Run timing probes alone, between question batches. Drain existing
+                # work before measuring and leave pending questions in the queue.
+                try:
+                    if not running and self.system.run_next():
+                        continue
+                    if running:
+                        with self.db() as db:
+                            pending = db.execute("SELECT 1 FROM system_runs WHERE status='queued'").fetchone()
+                        if pending:
+                            self.wake.wait(1)
+                            continue
+                except sqlite3.OperationalError as exc:
+                    logger.warning("System evaluation queue unavailable: %s", exc)
+                    self.wake.wait(2)
+                    continue
                 slots = MAX_CONCURRENT_CASES - len(running)
                 if slots > 0:
                     try:
@@ -848,6 +867,14 @@ def router(config=None, admin_token=None):
             queue.close()
 
     routes = APIRouter(prefix="/api/v1/evaluation", dependencies=[Depends(authorize)], lifespan=lifespan)
+
+    @routes.get("/system-runs")
+    def system_listing():
+        return queue.system.dashboard()
+
+    @routes.post("/system-runs", status_code=202)
+    def system_start(selection: SystemSelection):
+        return queue.system.enqueue(selection.category)
 
     @routes.get("/cases")
     def catalog(suite: Suite = "regression"):

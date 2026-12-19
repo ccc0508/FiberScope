@@ -11,7 +11,7 @@ from literature_rag.application.tools import ToolTraceStore
 from tests.test_body_table_context import source_library
 
 
-def test_multiple_real_reads_match_one_shot_and_preserve_ledger(tmp_path, monkeypatch):
+def isolated_worker(tmp_path, monkeypatch):
     library, chunks = source_library(tmp_path)
     # The temporary launcher isolates the tool ledger and config from the user's library.
     backend = tmp_path / 'backend'
@@ -34,6 +34,11 @@ else:
     monkeypatch.setenv('RAG_CONTEXT_EXPANSION_ENABLED', 'true')
     monkeypatch.setenv('RAG_CONTEXT_EXPANSION_STRATEGY', 'body_section')
     store = ToolTraceStore(tmp_path / '.rag-data/tool-traces.sqlite3')
+    return library, chunks, store
+
+
+def test_multiple_real_reads_match_one_shot_and_preserve_ledger(tmp_path, monkeypatch):
+    library, chunks, store = isolated_worker(tmp_path, monkeypatch)
     table = dict(tool='read_table', document_id='paper', chunk_id=chunks[2].id, reason='核对表格')
     directory = dict(tool='list_sections', document_id='paper', reason='查看目录')
     session = QuestionWorkerPool('run')
@@ -69,7 +74,7 @@ else:
     assert proc.poll() is not None
 
 
-def test_literature_runtime_caches_immutable_resources_without_sharing_tool_state(tmp_path, monkeypatch):
+def test_literature_runtime_caches_immutable_resources_without_sharing_tool_state(tmp_path, monkeypatch, record_property):
     """P2.3 keeps expensive library clients per worker, not per request."""
     (tmp_path / 'metadata.sqlite3').touch()
     calls = {name: 0 for name in ('search', 'tables', 'visual', 'assets', 'body', 'reranker')}
@@ -108,6 +113,7 @@ def test_literature_runtime_caches_immutable_resources_without_sharing_tool_stat
         assert runtime.reranker_client() is runtime.reranker_client()
     finally:
         runtime.close()
+    record_property('closure', {'loader_calls': calls})
     assert calls == {'search': 1, 'tables': 1, 'visual': 1,
                      'assets': 2, 'body': 1, 'reranker': 1}
 

@@ -61,7 +61,8 @@ class NativeCall:
 
 
 def run(question, *responses, executor=None, budget=None, first_round_only=False,
-        paper_directory=None, parallel_search_executor=None, pause_controller=None, clock=None):
+        paper_directory=None, parallel_search_executor=None, pause_controller=None, clock=None,
+        run_id="workflow-test", conversation_history=None):
     pending = iter(responses)
     prompts = []
     executed = []
@@ -109,7 +110,7 @@ def run(question, *responses, executor=None, budget=None, first_round_only=False
                      evidence_supplement_enabled=False, paper_directory=directory_entries,
                      parallel_search_executor=parallel, pause_controller=pause_controller,
                      **({'clock': clock} if clock else {}))
-    state = loop.run(question, "workflow-test", first_round_only=first_round_only)
+    state = loop.run(question, run_id, first_round_only=first_round_only, conversation_history=conversation_history)
     return state, prompts, executed
 
 

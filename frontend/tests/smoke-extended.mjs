@@ -772,6 +772,20 @@ async function testEvaluationRoute(context) {
       );
     }
 
+    if (rel === "evaluation/system-runs") {
+      if (route.request().method() === "POST") {
+        assert.deepEqual(route.request().postDataJSON(), { category: "streaming" });
+        return fulfillJson(route, { id: "system-a" }, 202);
+      }
+      const example = { id: "SC-STREAM-001", category: "streaming", title: "检查进度顺序" };
+      return fulfillJson(route, { ignored: 0, scenarios: [example], runs: ["system-a", "system-b"].map((id, i) => ({
+        id, category: "streaming", status: i ? "failed" : "passed", source: i ? "ci" : "workbench",
+        created_at: "2026-10-10T09:00:00Z", metadata: {}, results: [{
+          ...example, scenario_id: example.id, test_count: 1, status: i ? "failed" : "passed", duration_ms: 720,
+          metrics: { stream: { first_progress_ms: 46 } }, failures: i ? ["stream call failed"] : [],
+        }],
+      })) });
+    }
     if (rel === "evaluation/cases") {
       return fulfillJson(route, {
         cases: [
@@ -861,6 +875,22 @@ async function testEvaluationRoute(context) {
       0,
       "Expected 只重跑评分 absent when can_rescore=false",
     );
+
+    await page.getByRole("button", { name: "系统闭环评测" }).click();
+    await page.locator(".system .summary").getByText("首个进度").waitFor();
+    await page.locator(".system label select").selectOption("system-b");
+    await page.getByText(/共同场景 1 项，修复 1 项/).waitFor();
+    await page.locator(".system .history button").nth(1).click();
+    await page.getByText("stream call failed").waitFor();
+    await page.getByLabel("场景范围").selectOption("streaming");
+    const [posted] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("/evaluation/system-runs") && r.request().method() === "POST"),
+      page.getByRole("button", { name: "开始运行" }).click(),
+    ]);
+    assert.equal(posted.status(), 202);
+    await page.locator(".system .summary").getByText("首个进度").waitFor();
+    await page.getByRole("button", { name: "问答质量评测" }).click();
+    await page.locator(".case-detail h2").filter({ hasText: "S-01 逐题详情" }).waitFor();
 
     // Click logout -> clears sessionStorage and returns to lock screen
     await page.getByRole("button", { name: /退出.*清除令牌/ }).click();

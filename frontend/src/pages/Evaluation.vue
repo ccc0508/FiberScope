@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { Activity, AlertTriangle, ArrowLeft, BookOpen, Compass, Database, FlaskConical, History, Languages, Layers, LogOut, MessageSquare, Play, Search, ShieldAlert, ShieldCheck } from "lucide-vue-next";
 import { useAbortablePolling } from "../composables/useAbortablePolling";
+import SystemEvaluation from "./SystemEvaluation.vue";
 import {
   canRescoreCase,
   canRetryRun,
@@ -122,6 +123,7 @@ function readSavedToken(): string {
 
 const token = ref(readSavedToken());
 const unlocked = ref(false);
+const systemMode = ref(false);
 const manifest = ref<Manifest>();
 const maxConcurrentCases = ref<number>();
 const suite = ref<Suite>("regression");
@@ -299,6 +301,7 @@ function clearSession(nextError = "") {
   }
   token.value = "";
   unlocked.value = false;
+  systemMode.value = false;
   manifest.value = undefined;
   maxConcurrentCases.value = undefined;
   availableSuites.value = ["regression"];
@@ -779,16 +782,21 @@ onBeforeUnmount(() => {
         <div>
           <p class="intro-label"><Activity :size="16" /> Agent 回归评测</p>
           <h1>评测工作台</h1>
-          <p>运行固定题库，检查答案、证据和 Jev 评分。</p>
+          <p>{{ systemMode ? "验证对话、进度推送、断点恢复与工具缓存，跟踪版本间的变化。" : "运行固定题库，检查答案、证据和 Jev 评分。" }}</p>
         </div>
         <div v-if="manifest && unlocked" class="runtime">
           <span>当前执行版本</span>
           <strong>{{ manifest.commit?.slice(0, 7) ?? "部署版本" }}</strong>
-          <small>{{ manifest.configuration.RAG_LLM_MODEL ?? manifest.architecture }} · {{ catalog.length }} 道题</small>
+          <small v-if="systemMode">离线运行 · 不调用外部模型</small>
+          <small v-else>{{ manifest.configuration.RAG_LLM_MODEL ?? manifest.architecture }} · {{ catalog.length }} 道题</small>
         </div>
       </section>
 
       <p v-if="error" class="notice" role="alert">{{ error }}</p>
+      <nav v-if="unlocked" class="modes" aria-label="评测类型">
+        <button :aria-pressed="!systemMode" @click="systemMode = false">问答质量评测</button>
+        <button :aria-pressed="systemMode" @click="systemMode = true">系统闭环评测</button>
+      </nav>
       <form v-if="!unlocked" class="unlock panel" @submit.prevent="unlock">
         <h2>进入工作台</h2>
         <label for="eval-token">访问令牌</label>
@@ -798,6 +806,7 @@ onBeforeUnmount(() => {
         </div>
       </form>
 
+      <SystemEvaluation v-else-if="systemMode" :request="request" />
       <template v-else>
         <div v-if="availableSuites.length > 1" class="tabs" aria-label="评测题库">
           <button v-for="item in availableSuites" :key="item" :aria-pressed="suite === item"
@@ -1056,6 +1065,9 @@ onBeforeUnmount(() => {
 .intro h1 { font-size:clamp(33px, 5vw, 52px); line-height:1.18; letter-spacing:-.035em; margin:8px 0; }
 .intro p { color:var(--muted); margin:0; }
 .intro .intro-label { color:var(--accent); font-weight:700; font-size:13px; }
+.modes { background:#dce7ea; padding:4px; border-radius:8px; display:inline-flex; margin-bottom:18px; }
+.modes button { border:0; padding:7px 14px; background:none; border-radius:6px; color:var(--muted); }
+.modes button[aria-pressed="true"] { background:white; color:var(--accent); font-weight:700; }
 .runtime { border-left:3px solid #6aa89c; min-width:160px; padding:0 0 0 14px; display:grid; gap:1px; }
 .runtime strong { font-family:ui-monospace,monospace; font-size:22px; line-height:1.2; }
 .runtime :is(span,small), .hint { color:var(--muted); font-size:12px; }
@@ -1132,4 +1144,10 @@ pre { white-space:pre-wrap; word-break:break-word; overflow:auto; max-height:400
 .notice { background:#fff0ef; border:1px solid #ecc3bc; color:#94382a; padding:8px 11px; border-radius:5px; }
 @media(max-width:830px) { .workspace { padding-inline:15px; } .setup,.history-layout { grid-template-columns:minmax(0,1fr); } .launch { grid-row:1; } .archive { max-height:200px; overflow:auto; } }
 @media(max-width:520px) { .suites { grid-template-columns:repeat(2,minmax(0,1fr)); } .intro { align-items:start; flex-direction:column; gap:9px; padding-top:22px; } .runtime { min-width:0; } .top { padding-inline:13px; } .identity { gap:5px; font-size:12px; } .separator { margin:0 2px; } .panel { padding:12px; } }
+@media(max-width:600px) {
+  .top { flex-wrap:wrap; }
+  .identity { white-space:nowrap; }
+  .top-actions { flex-wrap:wrap; gap:8px 14px; }
+  .modes button { padding-inline:10px; }
+}
 </style>
