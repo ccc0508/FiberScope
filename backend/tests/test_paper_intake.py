@@ -163,6 +163,42 @@ def test_failure_redaction_busy_recovery_and_retry(config, client, pdf, monkeypa
     assert client.get(url, headers=AUTH).json()["status"] == "review"
 
 
+@pytest.mark.parametrize("status", [404, 410, 403, 429, 503])
+def test_batch_retry_only_reuploads_after_missing_batch(tmp_path, pdf, monkeypatch, status):
+    calls, saved = [], ["old"]
+
+    def handle(request):
+        calls.append(request.method)
+        if len(calls) == 1:
+            return httpx.Response(status)
+        if request.method == "POST":
+            data = dict(batch_id="new", file_urls=["https://files.example/upload"])
+        elif request.method == "PUT":
+            assert request.content == pdf
+            return httpx.Response(200)
+        elif request.url.host == "mineru.net":
+            assert request.url.path.endswith("/" + saved[-1])
+            data = dict(extract_result=[dict(state="done", full_zip_url="https://files.example/result")])
+        else:
+            return httpx.Response(200, content=archive())
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    client_type = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client_type(transport=httpx.MockTransport(handle), **kw))
+    (tmp_path / "paper.pdf").write_bytes(pdf)
+    settings = intake_mineru.MinerUSettings(_env_file=None, api_token="fake")
+    with pytest.raises(intake_mineru.ParseError):
+        intake_mineru.fetch_archive(settings, tmp_path, saved[-1], saved.append)
+    assert calls == ["GET"]
+    intake_mineru.fetch_archive(settings, tmp_path, saved[-1], saved.append)
+    if status in (404, 410):
+        assert saved == ["old", None, "new"]
+        assert calls == ["GET", "POST", "PUT", "GET", "GET"]
+    else:
+        assert saved == ["old"]
+        assert calls == ["GET", "GET", "GET"]
+
+
 def test_mineru_protocol_and_resume(tmp_path, pdf, monkeypatch):
     calls = []
     batch_ids = []

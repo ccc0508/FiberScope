@@ -59,7 +59,13 @@ def fetch_archive(settings, folder, batch_id, save_batch):
             save_batch(batch_id)
         deadline = time.monotonic() + 900
         while time.monotonic() < deadline:
-            data = api_data(client.get(base + "extract-results/batch/" + batch_id, headers=headers))
+            response = client.get(base + "extract-results/batch/" + batch_id, headers=headers)
+            # Only the batch endpoint can invalidate the batch. A signed download
+            # URL can expire independently; never resend the PDF automatically.
+            if response.status_code in (404, 410):
+                save_batch(None)
+                raise ParseError("MinerU 批次不存在或已过期。重试将重新上传 PDF，可能消耗额度。")
+            data = api_data(response)
             items = data["extract_result"]
             if items and items[0]["state"] == "failed":
                 save_batch(None)

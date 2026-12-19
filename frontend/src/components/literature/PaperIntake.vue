@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref } from "vue";
 import { BookOpen, Download, FilePlus2, X } from "lucide-vue-next";
 import { apiPath } from "../../urls";
+import { intakeRetryDelay } from "../../pollingBackoff";
 import { downloadBlob, httpJson, type HttpRequestOptions } from "../../http";
 
 const labels = { parsing: "解析中", review: "待确认", confirmed: "待建索引", failed: "解析失败" };
@@ -54,20 +55,33 @@ function request<T>(path: string, options: HttpRequestOptions = {}) {
   });
 }
 
-async function run(action: () => Promise<void>) {
+async function run(action: () => Promise<void | "refresh">, retries = 0) {
   if (busy.value) return;
   const current = session;
+  const wasParsing = parsing.value;
+  let failed = false;
+  let needsRefresh = false;
   busy.value = true;
   error.value = "";
   window.clearTimeout(timer);
   try {
-    await action();
+    needsRefresh = (await action()) === "refresh";
+    if (needsRefresh && !current.signal.aborted) await refresh();
   } catch (e) {
-    if (!current.signal.aborted) error.value = e instanceof Error ? e.message : "请刷新后再试。";
+    failed = true;
+    if (current.signal.aborted) return;
+    error.value = e instanceof Error ? e.message : "请刷新后再试。";
+    if (needsRefresh || wasParsing || parsing.value || retries > 0) {
+      const delay = intakeRetryDelay(e, retries + 1);
+      if (delay !== undefined) {
+        error.value += " 将自动刷新解析状态。";
+        timer = window.setTimeout(() => run(refresh, retries + 1), delay);
+      }
+    }
   } finally {
     if (!current.signal.aborted) {
       busy.value = false;
-      if (parsing.value && !error.value) timer = window.setTimeout(() => run(refresh), 3000);
+      if (parsing.value && !failed) timer = window.setTimeout(() => run(refresh), 3000);
     }
   }
 }
@@ -103,7 +117,7 @@ async function upload() {
     });
     selected.value = result.id;
     review.value = undefined;
-    await refresh();
+    return "refresh" as const;
   });
 }
 
@@ -113,12 +127,12 @@ async function confirm() {
   const authors = authorLines.value.split("\n").map(s => s.trim()).filter(Boolean);
   if (!title.trim() || !authors.length || !year) throw new Error("请填写论文标题、作者和出版年份。");
   await request("/" + selected.value + "/confirm", { json: { title, authors, year, doi, abstract } });
-  await refresh();
+  return "refresh" as const;
 }
 
 async function retry() {
   await request("/" + selected.value + "/retry", { method: "POST" });
-  await refresh();
+  return "refresh" as const;
 }
 
 async function download() {

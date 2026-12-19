@@ -48,12 +48,26 @@ const pollingSource = ts.transpile(
 );
 const {
   DEFAULT_POLL_MAX_RETRIES,
+  intakeRetryDelay,
   classifyPollingError,
   computeBackoffDelay,
   formatErrorWithRequestId,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(pollingSource).toString("base64")}`
 );
+
+test("intake status retries transient failures with bounded backoff", () => {
+  for (const error of [new TypeError("network"), { transient: true }, { status: 408 }, { status: 429 }, { status: 503 }]) {
+    assert.deepEqual([1, 2, 3, 4, 5].map(n => intakeRetryDelay(error, n)),
+      [3000, 6000, 12000, 15000, undefined]);
+  }
+});
+
+test("intake polling stops on abort, auth or invalid requests", () => {
+  for (const error of [{ name: "AbortError" }, { status: 401 }, { status: 403 }, { status: 422 }]) {
+    assert.equal(intakeRetryDelay(error, 1), undefined);
+  }
+});
 
 test("literatureRequest preserves HTTP 503/404 status, message and requestId", async () => {
   const originalFetch = globalThis.fetch;
