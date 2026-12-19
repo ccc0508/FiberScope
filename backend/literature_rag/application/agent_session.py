@@ -104,13 +104,16 @@ class AgentRunSession:
         return self.model_calls_used() >= self.model_limit - self.closing_calls or self.tool_count >= self.tool_limit
 
     # ------------------------------------------------------------------ model call
-    def model(self, stage, schemas, *, context=None, initial=False, json_mode=True):
+    def model(self, stage, schemas, *, context=None, initial=False, json_mode=True, quote_repair=None):
         loop, b, state = self.loop, self.b, self.state
         context = self.messages if context is None else context
         decide = loop.adapter.decide
         call_kwargs = {}
         if initial and hasattr(loop.adapter, 'decide_initial'):
-            context = loop.adapter.initial_context(context, schemas)
+            if quote_repair is None:
+                context = loop.adapter.initial_context(context, schemas)
+            else:
+                call_kwargs['quote_repair'] = quote_repair
             decide = loop.adapter.decide_initial
             if not json_mode and getattr(loop.adapter, 'supports_initial_json_mode_fallback', False):
                 call_kwargs['json_mode'] = False
@@ -144,7 +147,7 @@ class AgentRunSession:
                     call_entry['arguments_error'] = issue
             if getattr(d, 'normalizations', ()):
                 entry['format_normalizations'] = list(d.normalizations)
-            if self.first_round_only and initial:
+            if (self.first_round_only and initial) or quote_repair is not None:
                 entry['raw_message'] = getattr(d, 'raw_message', None)
             if loop.clock() >= self.deadline:
                 raise TimeoutError()

@@ -41,7 +41,7 @@ def _unique_keys(pairs):
     return result
 
 
-def decode_initial_decision(raw, usage, finish_reason):
+def decode_initial_decision(raw, usage, finish_reason, *, quote_repair=None):
     """Decode only the first response's declared JSON protocol."""
     normalizations = []
 
@@ -52,6 +52,8 @@ def decode_initial_decision(raw, usage, finish_reason):
         fields = {}
         for key, value in pairs:
             if key in fields:
+                if quote_repair is not None:
+                    raise ValueError('Duplicate JSON field')
                 if type(value) is not type(fields[key]) or value != fields[key]:
                     raise ValueError('Conflicting JSON field')
                 normalizations.append('identical_duplicate_field')
@@ -77,6 +79,12 @@ def decode_initial_decision(raw, usage, finish_reason):
     body = wrapped[1] if wrapped else raw
     try:
         payload = load_initial_payload(body)
+        if quote_repair is not None:
+            try:
+                payload = quote_repair.merge(payload)
+            except ValueError as error:
+                fail(str(error))
+            normalizations.append('merged_source_quote_repair')
         if isinstance(payload, dict) and payload.get('type') == 'answer':
             dropped = False
             for key in ('tasks', 'actions'):
@@ -183,7 +191,7 @@ class ChatAgentAdapter:
         system = dict(messages[0], content=insert_before_runtime_clock(messages[0]['content'], contract))
         return [system, *messages[1:]]
 
-    def decide_initial(self, messages, schemas, timeout, max_tokens, *, json_mode=True):
+    def decide_initial(self, messages, schemas, timeout, max_tokens, *, json_mode=True, quote_repair=None):
         """Return intent and executable first lookups in one structured response."""
         params = dict(
             model=self.settings.llm_model, messages=messages,
@@ -193,7 +201,8 @@ class ChatAgentAdapter:
             params['response_format'] = {'type': 'json_object'}
         response = self.client.chat.completions.create(**params)
         choice = response.choices[0]
-        return decode_initial_decision(choice.message.content or '', provider_usage(response), choice.finish_reason)
+        return decode_initial_decision(choice.message.content or '', provider_usage(response), choice.finish_reason,
+                                       quote_repair=quote_repair)
 
     def decide(self,messages,schemas,timeout,max_tokens):
         tools=[]

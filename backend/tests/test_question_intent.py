@@ -343,6 +343,78 @@ def test_daily_item_is_answered_when_all_research_waits_for_the_user():
     assert "门槛是多少转？" in state["answer"]
 
 
+def test_whitespace_only_quote_difference_restores_exact_source_without_retry():
+    original = "针叶木\t28\r\n阔叶木　 24"
+    state, prompts, executed = run(
+        "请核实：" + original, decision(task("stats", "sql", "针叶木 28 阔叶木 24")),
+        first_round_only=True,
+    )
+    assert len(prompts) == 1 and not executed
+    assert state["question_intent"]["tasks"][0]["source_quote"] == original
+    assert state["task_contract"]["requirements"][0]["source_quote"] == original
+
+
+@pytest.mark.parametrize("resend_plan", [False, True])
+def test_repair_locks_valid_tasks_and_original_actions(resend_plan):
+    stats, note = "针叶木\t28\n阔叶木\t24", "复配组样本量小"
+    original = decision(
+        task("stats", "sql", "针叶木 28；阔叶木 24"), task("note", "direct", note),
+        actions=[propose("stats", directory())],
+    )
+    repair = {"stats": "针叶木 28 阔叶木 24"}
+    if resend_plan:
+        repair = decision(
+            task("note", "direct", "捏造的内容"), task("stats", "literature", stats),
+            actions=[propose("stats", table())],
+        )
+    state, prompts, executed = run(
+        f"核实分组：{stats}。{note}", original, repair,
+        [action("query_experiment_data", task_id="stats", reason="Read value", sql=SQL)],
+        finish("样本为 8000 转 [1]。"),
+    )
+    recovery = state["first_decision_recovery"]
+    assert recovery["status"] == "repaired"
+    assert recovery["source_quote_errors"] == {"stats": "not found"}
+    assert prompts[1]["response_format"] == {"type": "json_object"}
+    assert "tools" not in prompts[1]
+    context = prompts[1]["messages"]
+    assert [t["id"] for t in json.loads(context[-1]["content"])["tasks"]] == ["stats"]
+    assert "First decision JSON protocol" not in context[0]["content"]
+    assert [request["tool"] for request in executed] == ["describe_experiment_data", "query_experiment_data"]
+    locked = state["question_intent"]["tasks"]
+    assert [(t["kind"], t["source_quote"]) for t in locked] == [("sql", stats), ("direct", note)]
+    assert locked[0]["goal"] == original["tasks"][0]["goal"]
+    assert state["model_calls"][0]["calls"][0]["arguments"]["tasks"][0]["source_quote"] == original["tasks"][0]["source_quote"]
+
+
+def test_quote_repair_batches_missing_spans_and_ambiguous_whitespace_matches():
+    state, prompts, executed = run(
+        "甲组 12\t转，乙组 12 转。日期是什么？",
+        decision(task("stats", "sql", "12 转"), task("daily", "direct", "今天几号"),
+                 actions=[propose("stats", directory())]),
+        {"stats": "甲组 12 转", "daily": "日期是什么"},
+        [action("query_experiment_data", task_id="stats", reason="Read value", sql=SQL)],
+        finish("暂无实测结果。"),
+    )
+    assert state["first_decision_recovery"]["source_quote_errors"] == {"stats": "ambiguous", "daily": "not found"}
+    assert state["first_decision_recovery"]["status"] == "repaired"
+    assert [c["stage"] for c in state["model_calls"]].count("initial_format_repair") == 1
+    assert state["question_intent"]["tasks"][0]["source_quote"] == "甲组 12\t转"
+
+
+@pytest.mark.parametrize("patch", [
+    {"other": "查样本"}, {"stats": "查样本", "other": "查样本"}, {"stats": "改写原文"},
+    {"stats": "查样本 12"}, '{"stats":"查样本","stats":"查样本"}', {"stats": "查样本；1 2"},
+])
+def test_quote_repair_rejects_bad_ids_edits_and_number_joins_before_dispatch(patch):
+    state, prompts, executed = run(
+        "查样本 1 2", decision(task("stats", "sql", "查样本 12"), actions=[propose("stats", directory())]), patch,
+    )
+    assert len(prompts) == 2 and not executed
+    assert state["first_decision_recovery"]["status"] == "failed"
+    assert state["stop_reason"] == "initial_decision_format_failed"
+
+
 def test_cycle_is_repaired_once_before_tools_run():
     sql, paper = "查本地数据库", "查论文"
     state, prompts, executed = run(
@@ -1461,3 +1533,19 @@ def test_paused_time_is_free_but_spent_budget_and_duplicate_guard_survive(tmp_pa
     assert state["resumptions"][0]["remaining"] == AgentBudget().total_seconds - 15
     assert not calls
     assert state["tool_calls"][-1]["result"]["error_code"] == "duplicate_call"
+
+
+def test_source_quote_repair_accepts_fenced_json_and_rejects_empty_values():
+    from literature_rag.application.agent_workflow import SourceQuoteRepair
+    repair = SourceQuoteRepair('```json\n{"type":"workflow","tasks":[{"id":"t1","goal":"查数据","source_quote":"旧"}]}\n```', {'t1': 'bad'})
+    merged = repair.merge({'t1': '查数据'})
+    assert merged['tasks'][0]['source_quote'] == '查数据'
+    with pytest.raises(ValueError, match='non-empty'):
+        repair.merge({'t1': None})
+
+
+def test_empty_source_quote_is_reported_as_validation_problem():
+    from literature_rag.application.question_intent import _ground_source_quotes
+    from types import SimpleNamespace
+    with pytest.raises(Exception, match='empty'):
+        _ground_source_quotes([SimpleNamespace(id='t1', source_quote='')], '用户问题')
