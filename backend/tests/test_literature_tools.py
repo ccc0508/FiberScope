@@ -781,3 +781,13 @@ def test_dsml_tail_stripping_and_repair_mixed_channel_fallback():
         '{"answer":"premature","coverage":[]}'
     )
     assert workflow_tool_output(concat_with_answer, native=False)[1] is not None
+
+
+def test_chroma_compatibility_shim_does_not_leak_global_asyncio_state():
+    import asyncio
+    import importlib
+
+    original = asyncio.iscoroutinefunction
+    module = importlib.import_module("literature_rag.adapters.chroma.vector_store")
+    assert module.chromadb is not None
+    assert asyncio.iscoroutinefunction is original
