@@ -1,10 +1,10 @@
 """Read the active library's compact paper directory without a model/tool call."""
-from contextlib import closing
 import json
 import re
-import sqlite3
 import unicodedata
 from pathlib import Path
+
+from .paper_catalog import active_papers, verified_identities
 
 
 def routing_catalog(directory):
@@ -445,12 +445,10 @@ def find_referenced_papers(directory, question):
     return hits
 
 
-def load_paper_directory(root):
+def load_paper_directory(root, catalog=None):
     root = Path(root)
-    identities = json.loads(Path(__file__).with_name('paper_identities.json').read_text('utf8'))
-    with closing(sqlite3.connect((root/'metadata.sqlite3').resolve().as_uri()+'?mode=ro', uri=True)) as db:
-        rows = db.execute('SELECT id, filename, file_hash FROM documents WHERE EXISTS '
-            '(SELECT 1 FROM chunks WHERE chunks.document_id=documents.id) ORDER BY id').fetchall()
+    rows = active_papers(root)
+    identities = verified_identities(catalog, rows)
     documents = []
     for did, filename, file_hash in rows:
         title = ''

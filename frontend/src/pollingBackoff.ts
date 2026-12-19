@@ -2,6 +2,17 @@ export const DEFAULT_POLL_BASE_MS = 1500;
 export const DEFAULT_POLL_MAX_MS = 15000;
 export const DEFAULT_POLL_MAX_RETRIES = 4;
 
+export function intakeRetryDelay(error: unknown, attempt: number): number | undefined {
+  if (attempt > DEFAULT_POLL_MAX_RETRIES || isAbortError(error)) return;
+  const status = (error as HttpStatusErrorLike | null)?.status;
+  if (status !== undefined) {
+    if (status !== 408 && status !== 429 && (status < 500 || status >= 600)) return;
+  } else if (!(error instanceof TypeError || (error as HttpStatusErrorLike | null)?.transient)) {
+    return;
+  }
+  return computeBackoffDelay(attempt, { baseMs: 3000 });
+}
+
 export interface BackoffOptions {
   baseMs?: number;
   factor?: number;

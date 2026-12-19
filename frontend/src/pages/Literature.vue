@@ -6,6 +6,7 @@ import { get } from "../api";
 import { isGarden, reducedMotion } from "../mode";
 import PageHeader from "../components/PageHeader.vue";
 import LiteratureHistory from "../components/LiteratureHistory.vue";
+import PaperIntake from "../components/literature/PaperIntake.vue";
 import LiteratureLibrary, { type LibraryDocument } from "../components/literature/LiteratureLibrary.vue";
 import LiteratureProgress from "../components/literature/LiteratureProgress.vue";
 import LiteratureTurn from "../components/literature/LiteratureTurn.vue";
@@ -27,6 +28,7 @@ import {
 } from "../pollingBackoff";
 import { createUuid } from "../uuid";
 
+const intakeEnabled = ref(false);
 const documents = ref<LibraryDocument[]>([]);
 const enabled = ref(false);
 const generalQuestions = ref(false);
@@ -147,12 +149,13 @@ async function load() {
   loading.value = true;
   loadError.value = "";
   try {
-    const result = await get<{ enabled: boolean; documents: LibraryDocument[]; supports_general_questions?: boolean }>(
+    const result = await get<{ enabled: boolean; documents: LibraryDocument[]; intake_enabled?: boolean; supports_general_questions?: boolean }>(
       "literature/documents",
       {},
       current.signal,
     );
     if (!current.signal.aborted) {
+      intakeEnabled.value = !!result.intake_enabled;
       documents.value = result.documents;
       enabled.value = result.enabled;
       generalQuestions.value = result.supports_general_questions ?? false;
@@ -530,6 +533,7 @@ load();
         ><button class="button" :disabled="loading || asking" @click="load">
           <RefreshCw :size="15" :class="{ spinning: loading }" />刷新文献库
         </button>
+        <PaperIntake v-if="intakeEnabled" />
       </template>
       <template v-if="isGarden && (loading || sig)" #visual>
         <figure class="lit-sig">
