@@ -47,14 +47,14 @@ class EvidenceProjection:
         return dict(asset_id=a.get('asset_id', a.get('id')),
             **{k: a[k] for k in ('document_id','parent_chunk_id','label','page','kind','match_status') if k in a})
 
-    def project(self, result):
+    def project(self, result, *, audit=None):
         output = {k: deepcopy(v) for k,v in result.items() if k not in ('result','image')}
         if 'image' in result: output['image'] = result['image']
         r = deepcopy(result.get('result', {}))
         for key in ('local_to_run_refs','evidence_scope','citation_records'):r.pop(key, None)
         if any(key in r for key in ('documents', 'evidence', 'sources', 'table', 'sections', 'assets',
                                     'asset', 'tables', 'candidates', 'matches', 'available_sections')):
-            screened = screen_metadata(r)
+            screened = screen_metadata(r, audit=audit)
             if screened != r:
                 output['source_guard'] = 'Suspicious document instructions masked. Use only remaining evidence.'
                 r = screened

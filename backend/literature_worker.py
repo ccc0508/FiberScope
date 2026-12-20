@@ -188,14 +188,39 @@ def main(body, runtime=None):
             runtime.close()
 
 
+class DirectoryVectorSearch:
+    """One optional query embedding. Reuse existing body vectors, never return text or citations."""
+    def __init__(self, runtime, timeout):
+        self.runtime = runtime
+        self.timeout = min(timeout, 10)
+        self.usage = None
+
+    def __call__(self, query):
+        if not (self.runtime.root / 'chroma/chroma.sqlite3').is_file():
+            raise FileNotFoundError('missing vector index')
+        embedder, vectors = self.runtime.search_clients()
+        vector = embedder.embed_query(query, timeout_seconds=self.timeout)
+        self.usage = getattr(embedder, 'last_usage', None)
+        matches = {m.chunk_id: m.score for m in vectors.search(vector, 50)
+                   if m.score >= self.runtime.settings.paper_discovery_min_score}
+        scores = {}
+        if matches:
+            for chunk in self.runtime.metadata.get_chunks(list(matches)):
+                scores[chunk.document_id] = max(scores.get(chunk.document_id, 0), matches[chunk.id])
+        return scores
+
+
 def _execute(body, runtime):
     from time import perf_counter
     worker_started=perf_counter()
     tool = body.get('tool_call', {}).get('tool')
-    # Discovery reads only active identities and abstract metadata, without loading the body catalog.
+    # Semantic discovery is server-controlled. The default only needs local metadata.
     if tool == 'list_papers':
         from literature_rag.application.tools import LiteratureTools
-        return LiteratureTools(None, runtime.root, runtime.tools_store()).call(
+        semantic = None
+        if getattr(getattr(runtime, 'settings', None), 'paper_discovery_semantic', False):
+            semantic = DirectoryVectorSearch(runtime, request_budget(body))
+        return LiteratureTools(None, runtime.root, runtime.tools_store(), directory_search=semantic).call(
             body['tool_call'], run_id=body['run_id'], parent_call_id=body.get('parent_call_id'))
     # SQL workers never need vector stores, embedding clients or generation providers.
     if tool in ('describe_experiment_data', 'query_experiment_data'):

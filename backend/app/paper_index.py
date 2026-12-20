@@ -283,6 +283,14 @@ def publish(config, version, parent, job, lock):
         if output.exists():
             shutil.rmtree(output, ignore_errors=True)
     else:
+        # FTS is a derived cache. Its failure must not invalidate a verified publication.
+        try:
+            from literature_rag.application.paper_discovery import discovery_index_health
+            health = discovery_index_health(output, config.catalog_path, rebuild=True)
+            if health['stale']:
+                logger.warning("Directory cache not ready for published snapshot %s", version)
+        except Exception as error:
+            logger.warning("Directory warmup failed for %s (%s)", version, type(error).__name__)
         # Publication is committed. Retention failures must never invalidate the new head.
         try:
             _prune_locked(config)
@@ -381,6 +389,8 @@ def _retire(config, row, baseline, history, apply):
             db.execute("INSERT INTO index_retirements(version) VALUES(?)", (version,))
     if not apply:
         return "retry"
+    from literature_rag.application.paper_discovery import remove_discovery_cache
+    remove_discovery_cache(library, config.catalog_path)
     if library.exists():
         shutil.rmtree(library)
     (root / "progress.json").unlink(missing_ok=True)

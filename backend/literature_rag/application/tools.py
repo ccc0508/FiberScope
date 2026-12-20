@@ -249,7 +249,8 @@ class ToolTraceStore:
 
 
 class LiteratureTools:
-    def __init__(self, retriever, root, trace_store, *, min_score=.35, provenance=None):
+    def __init__(self, retriever, root, trace_store, *, min_score=.35, provenance=None, directory_search=None):
+        self.directory_search = directory_search
         self.retriever = retriever
         self.root = Path(root)
         self.store = trace_store
@@ -295,6 +296,8 @@ class LiteratureTools:
             record.update(status='failed', error_code=type(error).__name__)
             # Do not persist raw provider exceptions or credentials.
         finally:
+            if isinstance(parsed, ListPapers) and self.directory_search is not None:
+                record['provider_calls'] = dict(embedding=getattr(self.directory_search, 'usage', None))
             if isinstance(parsed, Search):
                 r = self.retriever
                 record['diagnostics'] = {k: getattr(r, k, None) for k in (
@@ -358,7 +361,7 @@ class LiteratureTools:
             return self.list_section_batch(p.document_ids), None
         if isinstance(p, ListPapers):
             from .paper_discovery import list_papers
-            return list_papers(self.root, p.query, p.offset), None
+            return list_papers(self.root, p.query, p.offset, semantic_lookup=self.directory_search), None
         if isinstance(p, FindDocuments):
             if self.catalog is None: raise LookupError('Catalog unavailable')
             rows = {}

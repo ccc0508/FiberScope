@@ -67,6 +67,27 @@ def test_documents_and_pdf_do_not_expose_local_paths(configured):
     assert client.get('/api/v1/literature/documents/doc1/pdf').status_code == 404
 
 
+def test_discovery_health_reports_aggregate_index_state(configured):
+    with sqlite3.connect(configured.root / 'metadata.sqlite3') as conn:
+        conn.execute("ALTER TABLE documents ADD COLUMN file_hash TEXT DEFAULT 'fixture-hash'")
+        conn.execute('CREATE TABLE chunks (document_id TEXT)')
+        conn.execute("INSERT INTO chunks VALUES ('doc1')")
+    from literature_rag.application.paper_discovery import discovery_index_health
+    client = client_for(configured)
+    path = '/api/v1/literature/discovery/health'
+    assert client.get(path).json()['status'] == 'pending'
+    assert not discovery_index_health(configured.root)['index_exists']
+    discovery_index_health(configured.root, rebuild=True)
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.json() == {
+        'status': 'ok', 'active_papers': 1, 'indexed_papers': 1,
+        'missing_count': 0, 'fts5_available': True, 'stale': False, 'version': '',
+        'missing_document_ids': [], 'unverified_count': 1, 'missing_abstract_count': 1,
+        'index_exists': True,
+    }
+
+
 @pytest.mark.parametrize('stored_path', ['papers/paper.pdf', r'papers\paper.pdf'])
 def test_pdf_accepts_portable_imported_paths(configured, stored_path):
     with sqlite3.connect(configured.root / 'metadata.sqlite3') as conn:

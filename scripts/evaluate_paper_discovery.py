@@ -28,7 +28,7 @@ def evaluate(library, cases, *, catalog_path=None):
             recall = None
         rows.append(dict(id=case['id'], query=case['query'], expected=sorted(expected), returned=ids,
                          top1=top1, hit_at_5=hit, precision_at_5=precision, recall_at_5=recall,
-                         retrieval_method=result.get('retrieval_method')))
+                         selection=result.get('selection'), retrieval_method=result.get('retrieval_method')))
     positive = [r for r in rows if r['expected']]
     no_match = [r for r in rows if not r['expected']]
     return dict(

@@ -284,6 +284,10 @@ def test_publish_version_chain_pin_and_rollback(publishable, config, client, pdf
     assert client.get(publishable).json()["status"] == "indexed"
     assert client.get(URL).json()["items"][0]["summary"]["chunks"] == 1
     assert len(client.get(docs).json()["documents"]) == len(before) + 1
+    health_url = "/api/v1/literature/discovery/health"
+    health = client.get(health_url).json()
+    assert health["status"] == "ok" and health["version"] == v1
+    assert health["active_papers"] == health["indexed_papers"] == len(before) + 1
     pinned = paper_index.snapshot(config, v1)
     assert any(p["title"] == FIELDS["title"] for p in load_paper_directory(pinned.library_root, config.catalog_path))
     other = URL + "/" + upload(client, pdf + b"\n%other").json()["id"]
@@ -298,6 +302,7 @@ def test_publish_version_chain_pin_and_rollback(publishable, config, client, pdf
     assert paper_index.rollback(config, v1) == ""
     assert client.get(publishable).json()["status"] == "confirmed"
     assert client.get(docs).json()["documents"] == before
+    assert client.get(health_url).json()["version"] == ""
     assert client.get(docs + "/doc_" + sha256(pdf).hexdigest()[:16] + "/pdf").content == pdf
     assert baseline.read_bytes() == original
 

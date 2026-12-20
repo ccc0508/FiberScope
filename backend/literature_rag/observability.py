@@ -155,6 +155,7 @@ class LangfuseTrace:
                              call['request']['tool'], 'tool', call['request'])
             node.update(output=redact(call.get('result')), metadata=redact({
                 'status':call['status'], 'error_type':call.get('error_type'),
+                'source_guard':call.get('source_guard'),
                 'model_delivery':call.get('model_delivery')}),
                 level='ERROR' if call['status']=='failed' else 'DEFAULT')
             if call['status'] != 'started':
@@ -166,6 +167,7 @@ class LangfuseTrace:
             if child.get('ended_at_ns'):
                 self.end(key,self.nodes[key],child['ended_at_ns'])
         self.root.update(output=redact(state.get('answer')), metadata=redact({
+            'directory_guard': state.get('directory_guard'),
             'status':state['status'], 'budget':state.get('budget_usage'),
             'plan':state.get('plan'), 'question_intent':state.get('question_intent'),
             'first_decision_recovery':state.get('first_decision_recovery'),

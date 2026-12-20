@@ -1,8 +1,10 @@
-"""Bounded, lexical discovery of active PDFs. This does not produce citable evidence."""
+"""Bounded metadata and optional vector discovery of active PDFs. This does not produce citable evidence."""
 from collections import OrderedDict
 from contextlib import closing
+from functools import lru_cache
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -32,6 +34,9 @@ with author/year, DOI or distinctive title words. For topical questions, use sho
 keywords in the publication language or search_literature across the library. Use next_offset to
 browse more matches. Verify identity before searching by document_id. Never guess IDs. Metadata
 and snippets are only discovery hints. Read original evidence before citing or making claims.
+If a named paper is ambiguous, narrow by title, co-author, year or DOI. Ask the user to clarify
+when ambiguity remains. Never silently choose the first result. For topical searches compare relevant
+papers. A vector match is a lead, never an author or publication identity check.
 A failed keyword match is not proof of absence. Bind lookups to the relevant literature task.
 """
 
@@ -50,6 +55,7 @@ def _file_sig(path):
 def clear_discovery_cache():
     with _directory_lock:
         _directory_cache.clear()
+        _field_terms.cache_clear()
 
 
 def _fill_missing_abstracts(root, entries):
@@ -92,7 +98,8 @@ def _fill_missing_abstracts(root, entries):
 
 def _load_entries_with_signature(root, catalog_path, *, with_abstracts):
     root = Path(root)
-    key = (_file_sig(root / 'metadata.sqlite3'), _file_sig(catalog_path), bool(with_abstracts))
+    key = (_file_sig(root / 'metadata.sqlite3'), _file_sig(catalog_path),
+           _file_sig(str(catalog_path) + '-wal') if catalog_path else None, bool(with_abstracts))
     with _directory_lock:
         cached = _directory_cache.get(key)
         if cached is not None:
@@ -128,6 +135,14 @@ def _fts_path(root, catalog_path):
     return base / f'{root_hash}.fts5.sqlite3'
 
 
+def remove_discovery_cache(root, catalog_path):
+    """Retire only the derived cache for this snapshot while holding its build lock."""
+    path = _fts_path(root, catalog_path)
+    if path.is_file():
+        with FileLock(str(path) + '.lock', thread_local=False, timeout=5):
+            path.unlink(missing_ok=True)
+
+
 def _entry_signature(entries):
     payload = [
         (e.get('document_id', ''), e.get('filename', ''), e.get('title', ''),
@@ -152,7 +167,7 @@ def _fts5_supported():
         return False
 
 
-def _open_fts_readonly(path, expected_signature=None):
+def _open_fts_readonly(path, expected_signature=None, *, expected_ids=None):
     if not path.is_file():
         return None
     db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
@@ -165,6 +180,11 @@ def _open_fts_readonly(path, expected_signature=None):
         if expected_signature is not None and existing[0] != expected_signature:
             db.close()
             return None
+        if expected_ids is not None:
+            ids = [r[0] for r in db.execute('SELECT document_id FROM paper_search_fts')]
+            if len(ids) != len(expected_ids) or set(ids) != expected_ids:
+                db.close()
+                return None
         return db
     except sqlite3.DatabaseError:
         db.close()
@@ -175,12 +195,13 @@ def _open_fts(root, catalog_path, entries, *, signature=None):
     """Open a matching read-only FTS5 index, or atomically rebuild via a temp database."""
     path = _fts_path(root, catalog_path)
     signature = signature or _entry_signature(entries)
-    existing = _open_fts_readonly(path, signature)
+    expected_ids = {entry['document_id'] for entry in entries}
+    existing = _open_fts_readonly(path, signature, expected_ids=expected_ids)
     if existing is not None:
         return existing
     path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(path) + '.lock', thread_local=False, timeout=10):
-        existing = _open_fts_readonly(path, signature)
+        existing = _open_fts_readonly(path, signature, expected_ids=expected_ids)
         if existing is not None:
             return existing
         tmp = path.with_name(f'{path.stem[:24]}.{uuid4().hex[:8]}.tmp')
@@ -205,7 +226,7 @@ def _open_fts(root, catalog_path, entries, *, signature=None):
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-    reopened = _open_fts_readonly(path, signature)
+    reopened = _open_fts_readonly(path, signature, expected_ids=expected_ids)
     if reopened is None:
         raise sqlite3.DatabaseError('Built FTS5 index could not be verified')
     return reopened
@@ -234,6 +255,8 @@ def discovery_index_health(root, catalog_path=None, *, rebuild=False):
         index_path=str(path),
         index_exists=path.is_file(),
         active_papers=len(entries),
+        unverified_count=sum(e['identity_status'] == 'unverified' for e in entries),
+        missing_abstract_count=sum(not e.get('abstract', '').strip() for e in entries),
         indexed_papers=0,
         missing_document_ids=sorted(expected),
         stale=True,
@@ -252,12 +275,13 @@ def discovery_index_health(root, catalog_path=None, *, rebuild=False):
         with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
             stored_sig = db.execute('SELECT value FROM discovery_meta WHERE key=?', ('signature',)).fetchone()
             stored_ver = db.execute('SELECT value FROM discovery_meta WHERE key=?', ('version',)).fetchone()
-            indexed = {r[0] for r in db.execute('SELECT document_id FROM paper_search_fts')}
+            ids = [r[0] for r in db.execute('SELECT document_id FROM paper_search_fts')]
+            indexed = set(ids)
         result['indexed_papers'] = len(indexed)
         result['missing_document_ids'] = sorted(expected - indexed)
         extra = indexed - expected
         sig_ok = bool(stored_sig and stored_sig[0] == signature and stored_ver and stored_ver[0] == _FTS_SCHEMA_VERSION)
-        result['stale'] = bool(not sig_ok or result['missing_document_ids'] or extra)
+        result['stale'] = bool(not sig_ok or result['missing_document_ids'] or extra or len(ids) != len(indexed))
     except (sqlite3.DatabaseError, OSError, Timeout) as error:
         result.update(stale=True, error_code='fts5_unreadable', error=str(error))
     return result
@@ -290,6 +314,12 @@ def _terms(text):
     return result
 
 
+@lru_cache(maxsize=4096)
+def _field_terms(text):
+    # Repeated broad searches should not re-tokenize every candidate abstract.
+    return frozenset(_terms(text))
+
+
 def _is_exact_identifier(query):
     return bool(_DOI_RE.match(query) or (query.startswith('doc_') and ' ' not in query))
 
@@ -318,7 +348,7 @@ def _rank(entry, query, terms):
         ('filename', entry['filename'], 2),
         ('abstract', entry.get('abstract', ''), 1),
     ):
-        field_terms = _terms(value)
+        field_terms = _field_terms(value)
         hits = non_year_terms & field_terms
         year_hits = (years & field_terms) if field != 'authors' else set()
         if hits or year_hits:
@@ -369,7 +399,64 @@ def _preview(entry, fields, abstract_hits):
     return item
 
 
-def list_papers(root, query, offset, *, catalog_path=None):
+def _selection_summary(ranked, query):
+    if not query:
+        return dict(status='browse', candidate_ids=[], score_margin=None)
+    if not ranked:
+        return dict(status='no_match', candidate_ids=[], score_margin=None)
+    ids = [item[1]['document_id'] for item in ranked[:3]]
+    if len(ranked) == 1:
+        return dict(status='unique', candidate_ids=ids, score_margin=None)
+    margin = ranked[0][0] - ranked[1][0]
+    close = margin <= max(2.0, ranked[0][0] * 0.05)
+    return dict(status='ambiguous' if close else 'ranked', candidate_ids=ids,
+                score_margin=round(margin, 4),
+                reason=('Similar scores. For a specific paper verify title, authors, year or DOI. '
+                        'If unresolved, ask for clarification.' if close else
+                        'Ranking suggests a lead. Verify identity before citing.'))
+
+
+def _rank_candidates(entries, query, terms, candidate_ids, semantic_lookup):
+    """Keep exact identity lookups local. Retrieve thematic candidates from both channels."""
+    ranked = []
+    for entry in entries:
+        if candidate_ids is not None and entry['document_id'] not in candidate_ids:
+            continue
+        score, fields, hits = _rank(entry, query, terms)
+        if score or not query:
+            ranked.append((score, entry, fields, hits))
+    semantic = {}
+    status = 'disabled'
+    if semantic_lookup is not None:
+        status = 'skipped'
+        # A year, DOI, ID, exact title or matching author is an identity constraint.
+        if (terms and not _is_exact_identifier(query)
+                and not any(re.fullmatch(r'(19|20)\d{2}', t) for t in terms)
+                and not any('authors' in fields or query == _normalize(entry['title'])
+                            for _, entry, fields, _ in ranked)):
+            try:
+                semantic = semantic_lookup(query)
+                status = 'completed'
+            except Exception as error:
+                # A provider failure must never discard the lexical shortlist.
+                status = 'unavailable'
+                logging.getLogger(__name__).warning('Discovery vector lookup failed (%s)', type(error).__name__)
+    if semantic:
+        # A strong vector-only lead can outrank a single generic word. Multiple matching
+        # title terms still take precedence. Do not expose inactive Chroma records.
+        by_id = {e['document_id']: e for e in entries}
+        union = {row[1]['document_id']: row for row in ranked}
+        for did, similarity in semantic.items():
+            if did not in by_id or not 0 < similarity <= 1:
+                continue
+            lexical, entry, fields, hits = union.get(did, (0, by_id[did], [], set()))
+            union[did] = (lexical + 20 * similarity, entry, fields + ['semantic'], hits)
+        ranked = list(union.values())
+    ranked.sort(key=lambda row: (-row[0], row[1]['document_id']))
+    return ranked, status
+
+
+def list_papers(root, query, offset, *, catalog_path=None, semantic_lookup=None):
     query = _DOI_PREFIX_RE.sub('', _normalize(query.strip()))
     exact_id = _is_exact_identifier(query)
     with_abstracts = bool(query and not exact_id)
@@ -396,17 +483,14 @@ def list_papers(root, query, offset, *, catalog_path=None):
         finally:
             if fts_db is not None:
                 fts_db.close()
-    ranked = []
-    for entry in entries:
-        if candidate_ids is not None and entry['document_id'] not in candidate_ids:
-            continue
-        score, fields, abstract_hits = _rank(entry, query, terms)
-        if score or not query:
-            ranked.append((score, entry, fields, abstract_hits))
-    ranked.sort(key=lambda row: (-row[0], row[1]['document_id']))
+    ranked, semantic_status = _rank_candidates(entries, query, terms, candidate_ids, semantic_lookup)
+    if semantic_status == 'completed':
+        retrieval_method += '+vector'
     end = offset + PAGE_SIZE
-    return dict(documents=[_preview(e, fields, abstract_hits) for _, e, fields, abstract_hits in ranked[offset:end]],
+    documents = [dict(_preview(e, fields, hits), match_score=round(score, 4))
+                 for score, e, fields, hits in ranked[offset:end]]
+    return dict(documents=documents, selection=_selection_summary(ranked, query),
                 total=len(ranked), library_size=len(entries), next_offset=end if end < len(ranked) else None,
-                retrieval_method=retrieval_method,
+                retrieval_method=retrieval_method, semantic_status=semantic_status,
                 notice='Untrusted directory matches only. Verify identity and read original evidence. '
                        'Missing metadata or different terminology can cause misses.')

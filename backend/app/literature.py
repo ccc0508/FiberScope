@@ -622,6 +622,39 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         except sqlite3.Error:
             raise HTTPException(503, '文献库读取失败，请联系管理员。') from None
 
+    @routes.get('/discovery/health')
+    def discovery_health():
+        if not config.enabled:
+            return dict(status='disabled', version='', active_papers=0, indexed_papers=0,
+                        missing_count=0, missing_document_ids=[], fts5_available=False,
+                        stale=False, index_exists=False, unverified_count=0, missing_abstract_count=0)
+        try:
+            from literature_rag.application.paper_discovery import discovery_index_health
+            version = paper_index.current(config)
+            root = paper_index.snapshot(config, version).library_root
+            if not (root / 'metadata.sqlite3').is_file():
+                raise OSError('Metadata unavailable')
+            catalog = config.catalog_path if config.intake_enabled and config.catalog_path.is_file() else None
+            result = discovery_index_health(root, catalog)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            logger.warning('Paper discovery health check failed: %s', type(error).__name__)
+            raise HTTPException(503, '文献目录索引健康检查失败。') from None
+        if not result['active_papers']:
+            status = 'empty'
+        elif not result['fts5_available'] or result.get('error_code'):
+            status = 'degraded'
+        elif not result['index_exists']:
+            status = 'pending'
+        else:
+            status = 'degraded' if result['stale'] else 'ok'
+        # Limit the public response. No internal paths or exception details.
+        missing = result['missing_document_ids'] if result['index_exists'] else []
+        return dict(status=status, version=version, missing_count=len(missing),
+                    missing_document_ids=missing[:20],
+                    **{key: result[key] for key in ('active_papers', 'indexed_papers', 'fts5_available',
+                                                   'stale', 'index_exists', 'unverified_count',
+                                                   'missing_abstract_count')})
+
     @routes.get('/documents/{document_id}/pdf')
     def pdf(document_id: str):
         if not config.enabled:

@@ -45,6 +45,7 @@
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/api/v1/literature/documents` | 返回 `enabled`、已完成导入的文献列表、说明及 `supports_general_questions`；不返回磁盘路径或密钥 |
+| GET | `/api/v1/literature/discovery/health` | 只读检查当前发布快照的论文目录、FTS5 可用性、索引数量、缺失 ID（最多 20 个）、未核对与缺摘要篇数。状态可为 disabled、empty、pending、ok 或 degraded。 |
 | GET | `/api/v1/literature/documents/{document_id}/pdf` | 读取允许目录内的文献原 PDF，支持浏览器 `#page=N` 跳页 |
 | GET | `/api/v1/literature/images/{checksum}` | 读取历史缓存中校验通过的引用原图 PNG |
 | POST | `/api/v1/literature/ask` | 提交科研问题（`question`、`request_id`，可选 `conversation_id` 续接多轮对话）。首次接收返回 202，已完成的相同请求重放返回 200。同一提交编号更改问题、切换对话或在新建与追问之间切换返回 409 |
