@@ -15,6 +15,7 @@ sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "scripts")]
 from app.intake_mineru import read_blocks
 from freeze_qa_baseline import backup_database
 from import_paper_collection import digest, prepare_delta, read, save
+from literature_rag.adapters.chroma.evidence_index import EvidenceIndex
 from literature_rag.adapters.chroma.vector_store import ChromaVectorStore
 from literature_rag.adapters.providers.dashscope import DashScopeEmbedder
 from literature_rag.adapters.sqlite.metadata_store import SqliteMetadataStore
@@ -32,9 +33,12 @@ def copy_snapshot(source, output):
                         ignore=shutil.ignore_patterns("*.lock", "*-wal", "*-shm", "chroma.sqlite3"))
     for name in ("metadata.sqlite3", "chroma/chroma.sqlite3"):
         backup_database(source / name, output / name)
-    for name in ("structure.json", "source-pages.json", "table-retrieval.json",
-                 "table-row-vectors.json", "visual-retrieval.json", "visual-vectors.json"):
+    for name in ("structure.json", "source-pages.json", "table-retrieval.json", "visual-retrieval.json"):
         shutil.copyfile(source / name, output / name)
+    for manifest, data in (("table-retrieval.json", "table-row-vectors.json"),
+                           ("visual-retrieval.json", "visual-vectors.json")):
+        if "vector_store" not in read(source / manifest):
+            shutil.copyfile(source / data, output / data)
 
 
 def check_snapshot(root, store, identity, vectors):
@@ -46,7 +50,10 @@ def check_snapshot(root, store, identity, vectors):
     catalog = BodySectionCatalog.load(root, store)
     tables = TableRelations.load(root, store, **identity)
     tables.validate_body_catalog(catalog)
-    VisualCatalog.load(root, store, **identity)
+    images = VisualCatalog.load(root, store, **identity)
+    for resource in (tables, images):
+        if resource.index is not None:
+            resource.index.verify_vectors()
     if set(vectors.collection.get(include=[])["ids"]) != set(catalog.chunks):
         raise ValueError("Inconsistent vector index")
     for doc in store.list_documents():
@@ -54,6 +61,31 @@ def check_snapshot(root, store, identity, vectors):
         if (not path.is_relative_to((root / "papers").resolve()) or digest(path) != doc.file_hash
                 or doc.status != DocumentStatus.COMPLETED):
             raise ValueError("Invalid source document")
+    return tables, images
+
+
+def migrate_collections(root, store, identity, vectors):
+    """Convert only inside an unpublished copy, including the first incremental update."""
+    tables, images = check_snapshot(root, store, identity, vectors)
+    for kind, resource, key, manifest_file, payload_file, checksum_key in (
+        ("table_rows", tables, "rows", "table-retrieval.json", "table-row-vectors.json", "row_vectors_sha256"),
+        ("images", images, "assets", "visual-retrieval.json", "visual-vectors.json", "vectors_sha256"),
+    ):
+        if resource.index is not None:
+            continue
+        manifest = resource.manifest
+        declaration = EvidenceIndex.create(vectors.client, kind, identity)
+        collection = vectors.client.get_collection(declaration["collection"], embedding_function=None)
+        entries = manifest[key]
+        for start in range(0, len(entries), 128):
+            batch = entries[start:start+128]
+            EvidenceIndex.append(collection, batch, [resource.vectors[e["id"]] for e in batch],
+                                 identity["dimensions"])
+        EvidenceIndex(root, kind, identity, entries, declaration).verify_vectors()
+        manifest.pop(checksum_key)
+        manifest["vector_store"] = declaration
+        save(root / manifest_file, manifest)
+        (root / payload_file).unlink()
 
 
 def _valid_vectors(vectors, count, dimensions):
@@ -105,7 +137,7 @@ def build(source, output, folder, filename, pages, settings, embedder, progress)
     copy_snapshot(source, output)
     store = SqliteMetadataStore(output / "metadata.sqlite3")
     vectors = ChromaVectorStore(output / "chroma", **identity)
-    check_snapshot(output, store, identity, vectors)
+    migrate_collections(output, store, identity, vectors)
     progress("organize")
     native_hash = sha256(json.dumps(blocks, sort_keys=True).encode()).hexdigest()
     prepare_delta(source, output, settings, [(pdf, filename, blocks, native_hash)])
@@ -128,26 +160,22 @@ def build(source, output, folder, filename, pages, settings, embedder, progress)
         vectors.upsert([VectorRecord(c.id, c.document_id, c.text, c.page_start, c.page_end, c.filename)
                         for c in batch], values)
 
-    for kind, manifest_name, vector_name, id_key, entries, size in [
-        ("rows", "table-retrieval.json", "table-row-vectors.json", "row_ids", "rows", 20),
-        ("images", "visual-retrieval.json", "visual-vectors.json", "asset_ids", "assets", 5),
+    for kind, manifest_name, id_key, entries, size in [
+        ("rows", "table-retrieval.json", "row_ids", "rows", 20),
+        ("images", "visual-retrieval.json", "asset_ids", "assets", 5),
     ]:
         manifest = read(output / manifest_name)
         ids = set(plan[id_key])
         new = [r for r in manifest[entries] if r["id"] in ids]
-        payload = read(output / vector_name)
+        collection = vectors.client.get_collection(manifest["vector_store"]["collection"],
+                                                   embedding_function=None)
         for i in range(0, len(new), size):
             progress(kind, i, len(new))
             batch = new[i:i + size]
             inputs = [output / a["image_path"] if kind == "images" else a["text"] for a in batch]
             values = cached_batch(cache, kind, inputs, identity, embedder)
-            payload["rows"].extend(dict(id=a["id"], vector=v) for a, v in zip(batch, values, strict=True))
-        save(output / vector_name, payload)
-        checksum = digest(output / vector_name)
-        if kind == "images":
-            manifest.update(vectors_sha256=checksum, structure_sha256=structure_hash)
-        else:
-            manifest.update(row_vectors_sha256=checksum, source_structure_sha256=structure_hash)
+            EvidenceIndex.append(collection, batch, values, identity["dimensions"])
+        manifest["structure_sha256" if kind == "images" else "source_structure_sha256"] = structure_hash
         save(output / manifest_name, manifest)
 
     progress("verify")

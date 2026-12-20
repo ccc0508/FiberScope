@@ -84,7 +84,8 @@ def _validate_asset_sources(assets, manifest, metadata):
 
 
 class VisualCatalog:
-    def __init__(self,root,manifest,vectors,metadata):
+    def __init__(self,root,manifest,vectors,metadata,*,index=None):
+        self.index = index
         self.root=Path(root).resolve();self.manifest=manifest;self.vectors=vectors
         if manifest.get('version')!=VERSION or manifest.get('status')!='ready':
             raise InfrastructureError('visual index is incomplete or unsupported')
@@ -93,12 +94,14 @@ class VisualCatalog:
             raise InfrastructureError('invalid visual asset identities')
         self.by_parent={}
         _validate_asset_sources(self.assets, manifest, metadata)
-        if set(vectors)!={a.id for a in self.assets}:raise InfrastructureError('visual vectors do not match assets')
+        self.by_id = {a.id: a for a in self.assets}
+        if index is None and set(vectors)!={a.id for a in self.assets}:raise InfrastructureError('visual vectors do not match assets')
         dims=manifest['embedding']['dimensions']
         for a in self.assets:
-            v=vectors[a.id]
-            if (len(v)!=dims or any(type(x) not in (int,float) or not isfinite(x) for x in v)
-                    or fsum(x*x for x in v)<=0):raise InfrastructureError('invalid visual embedding')
+            if index is None:
+                v=vectors[a.id]
+                if (len(v)!=dims or any(type(x) not in (int,float) or not isfinite(x) for x in v)
+                        or fsum(x*x for x in v)<=0):raise InfrastructureError('invalid visual embedding')
             verified_image_path(self.root,a)
             self.by_parent.setdefault(a.parent_chunk_id,[]).append(a)
 
@@ -111,6 +114,13 @@ class VisualCatalog:
                 raise ValueError('visual and query embedding models differ')
             if sha256((root/'structure.json').read_bytes()).hexdigest()!=manifest['structure_sha256']:
                 raise ValueError('source organization changed')
+            if 'vector_store' in manifest:
+                if manifest.get('vectors_sha256') is not None:
+                    raise InfrastructureError('conflicting visual vector store and json checksum')
+                from literature_rag.adapters.chroma.evidence_index import EvidenceIndex
+                index = EvidenceIndex(root, 'images', manifest['embedding'], manifest['assets'],
+                                      manifest['vector_store'])
+                return cls(root, manifest, {}, metadata, index=index)
             payload=(root/'visual-vectors.json').read_bytes()
             if sha256(payload).hexdigest()!=manifest['vectors_sha256']:raise ValueError('visual vectors changed')
             rows=json.loads(payload)['rows'];vectors={r['id']:r['vector'] for r in rows}
@@ -152,9 +162,16 @@ class VisualCatalog:
 
 
 class VisualVectorSearch:
-    """Same Qwen query vector, exact image cosine, full-source parent deduplication."""
+    """Search PDF crops and fuse by the maximum score per source chunk."""
     def __init__(self,base,catalog):
         self.base=base;self.catalog=catalog;self.last_diagnostics={};self.last_visual_diagnostics={}
+
+    def _legacy_scores(self, query_embedding, norm, document_ids):
+        for a in self.catalog.assets:
+            if document_ids is not None and a.document_id not in document_ids:continue
+            v=self.catalog.vectors[a.id]
+            score=max(0.,min(1.,fsum(x*y for x,y in zip(query_embedding,v,strict=True))/(norm*sqrt(fsum(y*y for y in v)))))
+            yield a.id, score
 
     def search(self,query_embedding,top_k,*,document_ids=None):
         dims=self.catalog.manifest['embedding']['dimensions']
@@ -164,15 +181,18 @@ class VisualVectorSearch:
         if not norm:raise InfrastructureError('zero visual query vector')
         base=self.base.search(query_embedding,top_k,**({'document_ids':document_ids} if document_ids is not None else {}))
         parents={m.chunk_id:m.score for m in base};hits=[]
-        for a in self.catalog.assets:
-            if document_ids is not None and a.document_id not in document_ids:continue
-            v=self.catalog.vectors[a.id]
-            score=max(0.,min(1.,fsum(x*y for x,y in zip(query_embedding,v,strict=True))/(norm*sqrt(fsum(y*y for y in v)))))
+        if self.catalog.index is not None:
+            scores = self.catalog.index.search(query_embedding, top_k, document_ids)
+        else:
+            scores = self._legacy_scores(query_embedding, norm, document_ids)
+        for key, score in scores:
+            a = self.catalog.by_id[key]
             parents[a.parent_chunk_id]=max(score,parents.get(a.parent_chunk_id,0.))
             hits.append(dict(asset_id=a.id,parent_chunk_id=a.parent_chunk_id,label=a.label,score=score))
         matches=sorted(parents.items(),key=lambda item:(-item[1],item[0]))[:top_k]
         self.last_visual_diagnostics=dict(enabled=True,version=VERSION,image_candidates=len(hits),
-            image_hits=sorted(hits,key=lambda h:-h['score']),parent_candidates=len(matches),
+            image_backend='chroma' if self.catalog.index is not None else 'json',
+            image_hits=sorted(hits,key=lambda h:(-h['score'], h['asset_id'])),parent_candidates=len(matches),
             fusion='maximum cosine per authoritative caption/table parent',rerank_input='caption_or_full_table_text')
         self.last_diagnostics={**getattr(self.base,'last_diagnostics',{}),'visual_retrieval':self.last_visual_diagnostics}
         return [VectorMatch(cid,score) for cid,score in matches]

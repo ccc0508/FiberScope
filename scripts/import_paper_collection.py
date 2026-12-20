@@ -26,7 +26,7 @@ CACHE=ROOT/'.rag-data/import-collection-20261105'
 def digest(p):return sha256(Path(p).read_bytes()).hexdigest()
 def read(p):return json.loads(Path(p).read_text(encoding='utf-8'))
 def save(p,x):
-    p=Path(p);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_name(f'{p.name}.{uuid4().hex}.tmp')
+    p=Path(p);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_name(f'{p.stem[:32]}.{uuid4().hex[:8]}.tmp')
     try:
         tmp.write_text(json.dumps(x,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
     except BaseException:
