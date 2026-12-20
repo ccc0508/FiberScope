@@ -15,7 +15,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from threading import BoundedSemaphore, Lock, Event
 from time import perf_counter
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from urllib.parse import urlsplit
 
@@ -28,7 +28,7 @@ from .qa_history import HistoryStore
 from . import paper_index
 from .agent_answer import pause_signal, web_run_folder
 from .qa_progress import read_live_progress
-from .citation_reader import citation_regions
+from .citation_reader import capture_locations, resolve_location
 from literature_rag.diagnostics import configuration_snapshot
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -40,6 +40,8 @@ class LiteratureSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=BACKEND / '.env.literature', env_prefix='LITERATURE_', extra='ignore')
     enabled: bool = False
     intake_enabled: bool = False
+    index_keep_versions: int = Field(3, ge=1)
+    index_pinned_versions: list[Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]] = Field(default_factory=list)
     data_dir: Path = BACKEND.parent / '.rag-data'
     library_dir: Path | None = None
     timeout_seconds: int = Field(370, ge=5, le=600)
@@ -361,6 +363,7 @@ class QuestionRunner:
 
     def _perform(self, record_id, question, configuration, started, run_id=None, conversation_history=None):
         result = None
+        locations = None
         reason, status = 'worker_error', 503
         try:
             with self.lock:
@@ -386,6 +389,12 @@ class QuestionRunner:
             result.setdefault('configuration', configuration)
             if "paper_index_version" in configuration:
                 result['configuration']['paper_index_version'] = configuration["paper_index_version"]
+                if configuration["paper_index_version"] or (pinned.library_root / "structure.json").is_file():
+                    try:
+                        locations = capture_locations(pinned.library_root, result.get('citations', []))
+                    except Exception as error:
+                        # Preserve the answer. Retirement retries capture before removing an index.
+                        logger.warning('Deferred citation archive for %s (%s)', record_id, type(error).__name__)
             result['configuration'].update({"observability": configuration.get("observability")})
         except HTTPException as error:
             result = None
@@ -444,7 +453,7 @@ class QuestionRunner:
                         if job.resume_digest:
                             result['latency_ms'] = elapsed
                         with step('qa.save_result', record_id=record_id):
-                            self.store.complete(record_id, result, elapsed)
+                            self.store.complete(record_id, result, elapsed, locations)
                 except Exception as error:
                     logger.error('Failed to save question %s: %s', record_id, type(error).__name__)
                     self._mark_save_error_locked(record_id)
@@ -484,11 +493,11 @@ class QuestionRunner:
                     configuration = configuration_snapshot(BACKEND / '.env.literature')
                 except Exception:
                     configuration = {'pipeline_version': 'literature-history-v1', 'configuration_available': False}
-                if self.config.intake_enabled:
-                    configuration['paper_index_version'] = paper_index.current(self.config)
                 if context():configuration['observability']=context()
                 run_id = 'web-' + uuid4().hex
-                with step('qa.create_record'):
+                with step('qa.create_record'), paper_index.pin_submission(self.config) as version:
+                    if version is not None:
+                        configuration['paper_index_version'] = version
                     record = self.store.create(owner, key, body.question, configuration,
                                                run_id=run_id, conversation_id=conv_id)
                 prior_history = (
@@ -617,7 +626,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
     def pdf(document_id: str):
         if not config.enabled:
             raise HTTPException(503, '文献问答尚未启用。')
-        path, name = pdf_path(paper_index.for_document(config, document_id), document_id)
+        path, name = paper_index.original_pdf(config, document_id) or pdf_path(config, document_id)
         return FileResponse(path, media_type='application/pdf', filename=name, content_disposition_type='inline')
 
     @routes.get('/images/{checksum}')
@@ -800,20 +809,24 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         citation = next((c for c in citations if c['ref'] == f'[{reference}]'), None)
         if not citation or not citation.get('document_id'):
             raise HTTPException(404, '没有找到该引用对应的文献。')
-        document_id = citation['document_id']
-        pinned = paper_index.snapshot(config, item.get('configuration', {}).get('paper_index_version', ''))
-        with connect(pinned) as conn:
-            document = conn.execute(
-                "SELECT * FROM documents WHERE id=? AND status='completed'", (document_id,),
-            ).fetchone()
-            if not document or document['page_count'] < 1:
-                raise HTTPException(404, '这篇文献暂不可用。')
-            total = document['page_count']
-            first = min(total, max(1, citation.get('page_start') or 1))
-            last = min(total, max(first, citation.get('page_end') or first))
-            regions = citation_regions(conn, pinned.library_root, document, citation, first, last)
-        return dict(document_id=document_id, filename=document['filename'], page_start=first,
-                    page_end=last, regions=regions)
+        location = runner.store.citation_location(record_id, citation['ref'])
+        if location:
+            return location
+        # Legacy records may be archived concurrently with this request.
+        version = item['configuration'].get('paper_index_version', '')
+        try:
+            pinned = paper_index.snapshot(config, version)
+            with connect(pinned) as conn:
+                location = resolve_location(conn, pinned.library_root, citation)
+        except (HTTPException, sqlite3.Error, OSError):
+            location = runner.store.citation_location(record_id, citation['ref'])
+            if not location:
+                raise
+        if version and (not location or not location['regions']):
+            location = runner.store.citation_location(record_id, citation['ref']) or location
+        if not location:
+            raise HTTPException(404, '这篇文献暂不可用。')
+        return location
 
     if config.enabled and config.intake_enabled:
         from .paper_intake import router as intake_router

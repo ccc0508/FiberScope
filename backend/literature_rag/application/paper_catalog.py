@@ -49,6 +49,10 @@ def initialize(path: Path, root: Path):
                 summary TEXT, error TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS index_builds_base ON index_builds(base,status);
+            CREATE TABLE IF NOT EXISTS index_retirements (
+                version TEXT PRIMARY KEY REFERENCES index_builds(version),
+                retired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, removed_at TEXT
+            );
             CREATE TABLE IF NOT EXISTS intakes (
                 pdf_sha256 TEXT PRIMARY KEY, filename TEXT NOT NULL, pages INTEGER NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('parsing','review','confirmed','failed')),
