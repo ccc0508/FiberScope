@@ -1,5 +1,6 @@
 """Versioned publication for web QA. Benchmark settings keep their original library."""
-from contextlib import closing
+from contextlib import closing, contextmanager
+import hashlib
 import json
 import logging
 import os
@@ -40,8 +41,12 @@ def current(config):
     if not config.intake_enabled or not config.catalog_path.is_file():
         return ""
     with connect(config.catalog_path) as db:
-        row = db.execute("""SELECT version FROM index_builds WHERE base=? AND status='published'
-                            ORDER BY rowid DESC LIMIT 1""", (str(config.library_root),)).fetchone()
+        return _head(config, db)
+
+
+def _head(config, db):
+    row = db.execute("""SELECT version FROM index_builds WHERE base=? AND status='published'
+                        ORDER BY rowid DESC LIMIT 1""", (str(config.library_root),)).fetchone()
     return row[0] if row else ""
 
 
@@ -62,21 +67,45 @@ def snapshot(config, version=None):
     return config.model_copy(update={"library_dir": root})
 
 
-def for_document(config, document_id):
-    """A rollback or disabled intake removes search visibility, not the original PDF behind older citations."""
-    if config.catalog_path.is_file():
-        try:
-            with closing(sqlite3.connect(config.catalog_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
-                row = db.execute("""SELECT version FROM index_builds WHERE base=?
-                    AND status IN ('published','rolled_back') AND 'doc_' || substr(pdf_sha256,1,16)=?
-                    ORDER BY rowid DESC LIMIT 1""", (str(config.library_root), document_id)).fetchone()
-        except sqlite3.OperationalError as exc:
-            if "no such table" not in str(exc).lower():
-                raise
-            row = None
-        if row:
-            return snapshot(config, row[0])
-    return snapshot(config)
+@contextmanager
+def pin_submission(config):
+    """Keep the catalog head fixed until the processing row is visible to retention."""
+    if not config.intake_enabled:
+        yield None
+        return
+    with connect(config.catalog_path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        yield _head(config, db)
+
+
+def _original(config, digest):
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Invalid document digest")
+    path = config.catalog_path.parent / digest / "paper.pdf"
+    if path.resolve() != path:
+        raise ValueError("Unexpected document path")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("Original PDF checksum mismatch")
+    return path
+
+
+def original_pdf(config, document_id):
+    """Serve the durable upload even after rollback or retirement, never unconfirmed PDFs."""
+    if not config.intake_enabled or not config.catalog_path.is_file():
+        return None
+    with connect(config.catalog_path) as db:
+        row = db.execute("""SELECT b.pdf_sha256, i.filename FROM index_builds b
+            JOIN intakes i USING(pdf_sha256)
+            WHERE b.base=? AND b.status IN ('published','rolled_back')
+              AND 'doc_' || substr(b.pdf_sha256,1,16)=? ORDER BY b.rowid DESC LIMIT 1""",
+                         (str(config.library_root), document_id)).fetchone()
+    if not row:
+        return None
+    try:
+        return _original(config, row["pdf_sha256"]), row["filename"]
+    except (ValueError, OSError):
+        raise HTTPException(503, "论文原件缺失或校验失败，请检查上传文件。") from None
 
 
 def lock_for(config):
@@ -244,6 +273,12 @@ def publish(config, version, parent, job, lock):
         shutil.rmtree(folder(config, version), ignore_errors=True)
         if output.exists():
             shutil.rmtree(output, ignore_errors=True)
+    else:
+        # Publication is committed. Retention failures must never invalidate the new head.
+        try:
+            _prune_locked(config)
+        except Exception:
+            logger.exception("Snapshot cleanup deferred after publication %s", version)
     finally:
         lock.release()
 
@@ -283,12 +318,103 @@ def start(config, tasks, digest):
 
 
 def rollback(config, expected):
-    """Local operation only. Keep every snapshot for in-flight and historical questions."""
+    """Only allow a single step to a retained direct parent."""
     with lock_for(config), connect(config.catalog_path) as db:
         if not expected or current(config) != expected:
             raise ValueError("Current version changed or already at baseline")
         parent = db.execute("SELECT parent FROM index_builds WHERE version=?", (expected,)).fetchone()[0]
+        if parent and db.execute("SELECT 1 FROM index_retirements WHERE version=?", (parent,)).fetchone():
+            raise ValueError("Previous snapshot has expired")
         if not (snapshot(config, parent).library_root / "metadata.sqlite3").is_file():
             raise ValueError("Previous snapshot missing")
         db.execute("UPDATE index_builds SET status='rolled_back' WHERE version=?", (expected,))
         return parent
+
+
+def _protected_versions(config, builds):
+    # Follow actual ancestry, not the most recent timestamps (a rollback may fork the chain).
+    keep = set(config.index_pinned_versions)
+    head = current(config)
+    for _ in range(config.index_keep_versions):
+        if not head:
+            break
+        if head not in builds or builds[head]["status"] != "published":
+            raise ValueError("Broken snapshot lineage")
+        keep.add(head)
+        head = builds[head]["parent"]
+    return keep
+
+
+def _retire(config, row, baseline, history, apply):
+    version = row["version"]
+    root = folder(config, version)
+    library = root / "library"
+    if library.resolve() != library or config.library_root.is_relative_to(library):
+        raise ValueError("Unsafe snapshot path")
+    if not row["retired_at"]:
+        if row["status"] != "failed":
+            # A full snapshot contains older uploads too. Never remove the last
+            # accessible copy of an original in case the intake store was damaged.
+            if not (library / "verified.json").is_file() or not (library / "metadata.sqlite3").is_file():
+                raise ValueError("Snapshot not available for archival")
+            for _, _, digest in active_papers(library):
+                if digest not in baseline:
+                    _original(config, digest)
+            if not history.archive_version(version, library, apply=apply):
+                return "in_use"
+        if not apply:
+            return "eligible"
+        # After this commit rollback cannot enter this version, even if the OS
+        # interrupts deletion halfway through. A later sweep can finish the job.
+        with connect(config.catalog_path) as db:
+            db.execute("INSERT INTO index_retirements(version) VALUES(?)", (version,))
+    if not apply:
+        return "retry"
+    if library.exists():
+        shutil.rmtree(library)
+    (root / "progress.json").unlink(missing_ok=True)
+    if root.is_dir() and not any(root.iterdir()):
+        root.rmdir()
+    with connect(config.catalog_path) as db:
+        db.execute("UPDATE index_retirements SET removed_at=CURRENT_TIMESTAMP WHERE version=?", (version,))
+    logger.info("Removed paper index snapshot %s", version)
+    return "removed"
+
+
+def _prune_locked(config, *, apply=True):
+    from .qa_history import HistoryStore
+
+    if not config.intake_enabled or not config.catalog_path.exists():
+        return {}
+    with connect(config.catalog_path) as db:
+        builds = {r['version']: r for r in db.execute("""
+            SELECT b.*, r.retired_at, r.removed_at FROM index_builds b
+            LEFT JOIN index_retirements r USING(version)
+            WHERE base=? AND status IN ('published','rolled_back','failed') ORDER BY b.rowid
+        """, (str(config.library_root),))}
+        # A snapshot configured as the base of another catalog branch is immutable too.
+        bases = {Path(r[0]).resolve() for r in db.execute("SELECT DISTINCT base FROM index_builds")}
+    keep = _protected_versions(config, builds)
+    baseline = {digest for _, _, digest in active_papers(config.library_root)}
+    history = HistoryStore(config.root / "qa_history.sqlite3")
+    report = {}
+    for version, row in builds.items():
+        if row["removed_at"]:
+            continue
+        try:
+            if version in keep or folder(config, version) / 'library' in bases:
+                report[version] = "retained"
+            else:
+                report[version] = _retire(config, row, baseline, history, apply)
+        except Exception as exc:
+            logger.warning("Deferred cleanup of paper snapshot %s (%s)", version, type(exc).__name__)
+            report[version] = "deferred"
+    return report
+
+
+def prune(config, *, apply=False):
+    """Local maintenance only. Publication already holds the same exclusive lock."""
+    if not config.intake_enabled or not config.catalog_path.exists():
+        return {}
+    with lock_for(config):
+        return _prune_locked(config, apply=apply)

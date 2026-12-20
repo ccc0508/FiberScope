@@ -30,6 +30,12 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+_LOCATION_SCHEMA = """CREATE TABLE IF NOT EXISTS qa_citation_locations (
+    question_id TEXT PRIMARY KEY REFERENCES questions(id) ON DELETE CASCADE,
+    locations_json TEXT NOT NULL
+)"""
+
+
 class HistoryStore:
     def __init__(self, path: Path):
         self.path = path
@@ -113,6 +119,7 @@ class HistoryStore:
             conn.execute('''CREATE TRIGGER IF NOT EXISTS clear_qa_recovery
                 AFTER UPDATE OF status ON questions WHEN NEW.status != 'processing'
                 BEGIN DELETE FROM qa_recovery WHERE run_id=NEW.run_id; END''')
+            conn.execute(_LOCATION_SCHEMA)
             conn.execute('PRAGMA user_version=5')
 
     def manage(self, conversation_id: str, action: str, title: str | None = None):
@@ -402,10 +409,54 @@ class HistoryStore:
             item['status'] = 'paused'
         return item
 
-    def complete(self, record_id: str, result: dict, latency_ms: int):
+    def citation_location(self, record_id, reference):
         with self.connection() as conn:
-            conn.execute("UPDATE questions SET status=?,pause_digest=NULL,result_json=?,configuration_json=?,completed_at=?,latency_ms=?,reason_code=?,error_status=? WHERE id=? AND status='processing'",
+            row = conn.execute("SELECT locations_json FROM qa_citation_locations WHERE question_id=?",
+                               (record_id,)).fetchone()
+        return json.loads(row[0]).get(reference) if row else None
+
+    def archive_version(self, version, library, *, apply=True):
+        """Return false while a job can resume. Include soft-deleted, restorable history."""
+        from .citation_reader import capture_locations
+        if not self.path.exists():
+            return True
+        with self.connection() as conn:
+            # Check active pins before reading any result bodies. A paused row may
+            # resume while we inspect it, but it remains protected in either state.
+            if conn.execute("""
+                SELECT 1 FROM questions
+                WHERE json_extract(configuration_json, '$.paper_index_version')=?
+                  AND (status='processing' OR pause_digest IS NOT NULL OR
+                       (status='interrupted' AND reason_code IN
+                        ('user_paused','resume_incompatible','resume_start_failed','recovery_limit')))
+                LIMIT 1
+            """, (version,)).fetchone():
+                return False
+            if apply:
+                conn.execute(_LOCATION_SCHEMA)
+            has_archive = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='qa_citation_locations'"
+            ).fetchone()
+            rows = conn.execute("""
+                SELECT id, result_json FROM questions WHERE result_json IS NOT NULL
+                AND json_extract(configuration_json, '$.paper_index_version')=?
+            """ + (" AND id NOT IN (SELECT question_id FROM qa_citation_locations)" if has_archive else ""),
+                (version,))
+            for row in rows:
+                citations = json.loads(row['result_json']).get('citations', [])
+                locations = capture_locations(library, citations)
+                if apply:
+                    conn.execute('INSERT INTO qa_citation_locations VALUES (?,?)',
+                                 (row['id'], json.dumps(locations, ensure_ascii=False)))
+        return True
+
+    def complete(self, record_id: str, result: dict, latency_ms: int, locations=None):
+        with self.connection() as conn:
+            changed = conn.execute("UPDATE questions SET status=?,pause_digest=NULL,result_json=?,configuration_json=?,completed_at=?,latency_ms=?,reason_code=?,error_status=? WHERE id=? AND status='processing'",
                          (result['status'], json.dumps(result, ensure_ascii=False), json.dumps(result.get('configuration', {}), ensure_ascii=False), now(), latency_ms, result.get('reason_code'), result.get('error_status'), record_id))
+            if changed.rowcount and locations is not None:
+                conn.execute('INSERT INTO qa_citation_locations VALUES (?,?)',
+                             (record_id, json.dumps(locations, ensure_ascii=False)))
 
     def fail(self, record_id: str, reason: str, status: int, latency_ms: int):
         with self.connection() as conn:

@@ -1,8 +1,10 @@
 """Resolve saved citations to normalized PDF page regions."""
 
 from collections import OrderedDict
+from contextlib import closing
 from hashlib import sha256
 import json
+import sqlite3
 import threading
 
 _STRUCTURE_CACHE_SIZE = 4
@@ -135,3 +137,37 @@ def citation_regions(connection, library, document, citation, first, last):
         {'page': page, 'bbox': [x0, y0, x1, y1]}
         for page, x0, y0, x1, y1 in sorted(boxes, key=lambda box: (box[0], box[2], box[1], box[4], box[3]))
     ]
+
+
+def resolve_location(connection, library, citation):
+    document_id = citation['document_id']
+    document = connection.execute(
+        "SELECT * FROM documents WHERE id=? AND status='completed'", (document_id,),
+    ).fetchone()
+    if not document or not document['page_count']:
+        return None
+    total = document['page_count']
+    first = min(total, max(1, citation.get('page_start') or 1))
+    last = min(total, max(first, citation.get('page_end') or first))
+    regions = citation_regions(connection, library, document, citation, first, last)
+    return dict(document_id=document_id, filename=document['filename'], page_start=first,
+                page_end=last, regions=regions)
+
+
+def capture_locations(library, citations):
+    """Freeze only the verified page/box response. Never guess boxes for page-only citations."""
+    papers = [c for c in citations if c.get('document_id')]
+    if not papers:
+        return {}
+    if any(c.get('kind') != 'source_image' for c in papers):
+        # The interactive reader tolerates unreadable structure files. A permanent
+        # archive must instead fail closed and keep the original snapshot.
+        if not isinstance(_structure_mapping(library), dict):
+            raise ValueError('Missing paper structure')
+    path = library / 'metadata.sqlite3'
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        locations = {c['ref']: resolve_location(conn, library, c) for c in papers}
+    if len(locations) != len(papers) or not all(locations.values()):
+        raise ValueError('Unresolved paper citation')
+    return locations

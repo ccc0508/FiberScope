@@ -1,3 +1,4 @@
+from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -67,7 +68,7 @@ def config(tmp_path, monkeypatch):
         for did, item in legacy_identities().items():
             db.execute("INSERT INTO documents(id,filename,file_hash) VALUES (?,?,?)",
                        (did, did + ".pdf", item["pdf_sha256"]))
-            db.execute("INSERT INTO chunks VALUES (?)", (did,))
+            db.execute("INSERT INTO chunks(document_id) VALUES (?)", (did,))
     return literature.LiteratureSettings(_env_file=None, enabled=True, intake_enabled=True,
                                          data_dir=tmp_path, library_dir=index)
 
@@ -249,10 +250,10 @@ def fake_build(job):
     path = "papers/" + digest + ".pdf"
     (output / "papers").mkdir(exist_ok=True)
     shutil.copyfile(folder / "paper.pdf", output / path)
-    with sqlite3.connect(output / "metadata.sqlite3") as db:
+    with closing(sqlite3.connect(output / "metadata.sqlite3")) as db, db:
         db.execute("INSERT INTO documents(id,filename,file_hash,file_path,page_count,chunk_count) VALUES(?,?,?,?,1,1)",
                    (did, job["filename"], digest, path))
-        db.execute("INSERT INTO chunks VALUES (?)", (did,))
+        db.execute("INSERT INTO chunks(document_id) VALUES (?)", (did,))
     (output / "verified.json").write_text(json.dumps(dict(sha256=digest, chunks=1, rows=0, images=0, warnings=0)))
 
 
