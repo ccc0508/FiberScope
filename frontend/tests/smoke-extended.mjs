@@ -168,6 +168,7 @@ async function testDiscoveryHealth(page) {
     version: "v1", status: "pending", active_papers: 1, indexed_papers: 0,
     missing_count: 1, missing_document_ids: [paper.id], fts5_available: true, stale: true,
     index_exists: false, unverified_count: 1, missing_abstract_count: 1,
+    paper_vector_status: "missing", paper_vector_count: 0, paper_vector_manifest_count: 0, paper_vector_stale: false,
   };
   let fail = false;
   let checks = 0;
@@ -191,11 +192,14 @@ async function testDiscoveryHealth(page) {
   await panel.getByText(/首次按关键词检索/).waitFor();
   assert.doesNotMatch(await panel.innerText(), /未收录|不同步|需检查/);
   assert.match(await panel.innerText(), /1 篇无摘要/);
+  await panel.getByText("论文向量 未生成").waitFor();
 
-  Object.assign(health, { version: "v2", status: "degraded", index_exists: true });
+  Object.assign(health, { version: "v2", status: "degraded", index_exists: true,
+    paper_vector_status: "stale", paper_vector_manifest_count: 1, paper_vector_stale: true });
   // A changed catalog version refreshes health without a manual refresh.
   await dialog.getByRole("button", { name: "重试解析" }).click();
   await panel.getByText("未收录 1 篇").click();
+  await panel.getByText("论文向量 需检查").waitFor();
   await panel.getByText(paper.title).waitFor();
   health.fts5_available = false;
   await refresh.click();
@@ -206,9 +210,11 @@ async function testDiscoveryHealth(page) {
   await panel.getByText("暂时无法读取索引状态。").waitFor();
   assert.ok(await dialog.getByRole("button", { name: "上传 PDF" }).isEnabled());
   fail = false;
-  Object.assign(health, { status: "ok", indexed_papers: 1, fts5_available: true, stale: false, missing_count: 0, missing_document_ids: [] });
+  Object.assign(health, { status: "ok", indexed_papers: 1, fts5_available: true, stale: false, missing_count: 0,
+    missing_document_ids: [], paper_vector_status: "ok", paper_vector_count: 1, paper_vector_stale: false });
   await panel.getByRole("button", { name: "重试检查" }).click();
   await panel.getByText("已索引 1 / 1 篇").waitFor();
+  await panel.getByText("论文向量 1 篇").waitFor();
   const close = dialog.getByRole("button", { name: "关闭文献管理" });
   await close.click();
   Object.assign(health, { status: "disabled", active_papers: 0, unverified_count: 0, missing_abstract_count: 0 });
