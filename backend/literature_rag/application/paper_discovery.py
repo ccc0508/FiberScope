@@ -1,6 +1,7 @@
 """Bounded, lexical discovery of active PDFs. This does not produce citable evidence."""
 from collections import OrderedDict
 from contextlib import closing
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ _directory_lock = threading.Lock()
 _DOI_PREFIX_RE = re.compile(r'^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)', re.I)
 _DOI_RE = re.compile(r'^10\.\d{4,9}/')
 _ABSTRACT_PREFIX_RE = re.compile(r'^(?:abstract\b|摘要)[\s:：.—-]*', re.I)
+_FTS_SCHEMA_VERSION = 'paper-discovery-fts5-v1'
+_FTS_FILENAME = 'paper-discovery-fts5.sqlite3'
 
 DISCOVERY_GUIDANCE = """
 The active paper directory is on demand. For named papers without known IDs, first use list_papers
@@ -100,6 +103,92 @@ def _load_entries(root, catalog_path, *, with_abstracts):
         while len(_directory_cache) > _CACHE_SIZE:
             _directory_cache.popitem(last=False)
     return entries
+
+
+def _fts_path(root, catalog_path):
+    """Keep the discovery index beside the active snapshot, outside the catalog itself."""
+    if catalog_path:
+        return Path(catalog_path).with_suffix('.fts5.sqlite3')
+    return Path(root) / _FTS_FILENAME
+
+
+def _entry_signature(entries):
+    payload = [
+        (e.get('document_id', ''), e.get('filename', ''), e.get('title', ''),
+         tuple(e.get('authors') or ()), e.get('year'), e.get('doi', ''), e.get('abstract', ''))
+        for e in entries
+    ]
+    return sha256(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def _fts_terms(text):
+    """Prepare English tokens and Chinese overlapping bigrams for SQLite's unicode tokenizer."""
+    return ' '.join(sorted(_terms(text)))
+
+
+def _open_fts(root, catalog_path, entries):
+    """Open or rebuild the persistent FTS5 candidate index for the active metadata snapshot."""
+    path = _fts_path(root, catalog_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    signature = _entry_signature(entries)
+    db = sqlite3.connect(path, timeout=10)
+    db.execute('PRAGMA busy_timeout=10000')
+    try:
+        db.execute('CREATE TABLE IF NOT EXISTS discovery_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        existing = db.execute('SELECT value FROM discovery_meta WHERE key=?', ('signature',)).fetchone()
+        version = db.execute('SELECT value FROM discovery_meta WHERE key=?', ('version',)).fetchone()
+        if existing and existing[0] == signature and version and version[0] == _FTS_SCHEMA_VERSION:
+            return db
+        db.execute('DROP TABLE IF EXISTS paper_search_fts')
+        db.execute("""CREATE VIRTUAL TABLE paper_search_fts USING fts5(
+            document_id UNINDEXED, title, authors, abstract, filename, year, doi,
+            tokenize='unicode61')""")
+        db.executemany(
+            'INSERT INTO paper_search_fts(document_id,title,authors,abstract,filename,year,doi) VALUES (?,?,?,?,?,?,?)',
+            ((e['document_id'], _fts_terms(e.get('title', '')), _fts_terms(' '.join(e.get('authors') or ()) + ' ' + e.get('label', '')),
+              _fts_terms(e.get('abstract', '')), _fts_terms(e.get('filename', '')), str(e.get('year') or ''),
+              _fts_terms(e.get('doi', ''))) for e in entries),
+        )
+        db.execute('INSERT OR REPLACE INTO discovery_meta(key,value) VALUES(?,?)', ('signature', signature))
+        db.execute('INSERT OR REPLACE INTO discovery_meta(key,value) VALUES(?,?)', ('version', _FTS_SCHEMA_VERSION))
+        db.commit()
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def _fts_candidate_ids(db, query):
+    terms = sorted(_terms(query))
+    if not terms:
+        return None
+    expression = ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms)
+    try:
+        return {row[0] for row in db.execute(
+            'SELECT document_id FROM paper_search_fts WHERE paper_search_fts MATCH ?', (expression,)
+        )}
+    except sqlite3.DatabaseError:
+        return None
+
+
+def discovery_index_health(root, catalog_path=None):
+    """Report whether the persistent directory index matches the active metadata."""
+    entries = _load_entries(root, catalog_path or os.getenv('FIBERSCOPE_PAPER_CATALOG'), with_abstracts=True)
+    path = _fts_path(root, catalog_path or os.getenv('FIBERSCOPE_PAPER_CATALOG'))
+    result = dict(index_path=str(path), active_papers=len(entries), indexed_papers=0,
+                  missing_document_ids=[], stale=False, fts5_available=False)
+    try:
+        db = _open_fts(root, catalog_path or os.getenv('FIBERSCOPE_PAPER_CATALOG'), entries)
+        result['fts5_available'] = True
+        result['indexed_papers'] = db.execute('SELECT count(*) FROM paper_search_fts').fetchone()[0]
+        expected = {e['document_id'] for e in entries}
+        indexed = {r[0] for r in db.execute('SELECT document_id FROM paper_search_fts')}
+        result['missing_document_ids'] = sorted(expected - indexed)
+        result['stale'] = bool(result['missing_document_ids'] or indexed - expected)
+        db.close()
+    except (sqlite3.DatabaseError, OSError) as error:
+        result.update(stale=True, error_code='fts5_unavailable', error=str(error))
+    return result
 
 
 def _normalize(text):
@@ -213,8 +302,24 @@ def list_papers(root, query, offset):
     with_abstracts = bool(query and not _is_exact_identifier(query))
     entries = _load_entries(root, os.getenv('FIBERSCOPE_PAPER_CATALOG'), with_abstracts=with_abstracts)
     terms = _terms(query)
+    catalog_path = os.getenv('FIBERSCOPE_PAPER_CATALOG')
+    fts_db = None
+    candidate_ids = None
+    retrieval_method = 'lexical_fallback'
+    try:
+        fts_db = _open_fts(root, catalog_path, entries)
+        candidate_ids = _fts_candidate_ids(fts_db, query)
+        if candidate_ids is not None:
+            retrieval_method = 'fts5+field_rank'
+    except (sqlite3.DatabaseError, OSError):
+        candidate_ids = None
+    finally:
+        if fts_db is not None:
+            fts_db.close()
     ranked = []
     for entry in entries:
+        if candidate_ids is not None and entry['document_id'] not in candidate_ids:
+            continue
         score, fields, abstract_hits = _rank(entry, query, terms)
         if score or not query:
             ranked.append((score, entry, fields, abstract_hits))
@@ -222,5 +327,6 @@ def list_papers(root, query, offset):
     end = offset + PAGE_SIZE
     return dict(documents=[_preview(e, fields, abstract_hits) for _, e, fields, abstract_hits in ranked[offset:end]],
                 total=len(ranked), library_size=len(entries), next_offset=end if end < len(ranked) else None,
+                retrieval_method=retrieval_method,
                 notice='Untrusted directory matches only. Verify identity and read original evidence. '
                        'Missing metadata or different terminology can cause misses.')
