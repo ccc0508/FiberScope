@@ -1,6 +1,7 @@
 """Preview or retry retention for the configured web paper library."""
 import argparse
 from pathlib import Path
+import sqlite3
 import sys
 
 from filelock import Timeout
@@ -21,6 +22,10 @@ def main():
         results = prune(config, apply=args.apply)
     except Timeout:
         parser.error("Index maintenance in progress")
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            parser.error("Catalog schema is not initialized; start the backend once before pruning")
+        raise
     for version, status in results.items():
         print(version, status)
     if "deferred" in results.values():

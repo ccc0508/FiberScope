@@ -73,6 +73,9 @@ def pin_submission(config):
     if not config.intake_enabled:
         yield None
         return
+    if not config.catalog_path.is_file():
+        yield ""
+        return
     with connect(config.catalog_path) as db:
         db.execute("BEGIN IMMEDIATE")
         yield _head(config, db)
@@ -91,15 +94,21 @@ def _original(config, digest):
 
 
 def original_pdf(config, document_id):
-    """Serve the durable upload even after rollback or retirement, never unconfirmed PDFs."""
-    if not config.intake_enabled or not config.catalog_path.is_file():
+    """Serve the durable upload even after rollback, retirement or disabled intake, never unconfirmed PDFs."""
+    if not config.catalog_path.is_file():
         return None
-    with connect(config.catalog_path) as db:
-        row = db.execute("""SELECT b.pdf_sha256, i.filename FROM index_builds b
-            JOIN intakes i USING(pdf_sha256)
-            WHERE b.base=? AND b.status IN ('published','rolled_back')
-              AND 'doc_' || substr(b.pdf_sha256,1,16)=? ORDER BY b.rowid DESC LIMIT 1""",
-                         (str(config.library_root), document_id)).fetchone()
+    try:
+        with closing(sqlite3.connect(config.catalog_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("""SELECT b.pdf_sha256, i.filename FROM index_builds b
+                JOIN intakes i USING(pdf_sha256)
+                WHERE b.base=? AND b.status IN ('published','rolled_back')
+                  AND 'doc_' || substr(b.pdf_sha256,1,16)=? ORDER BY b.rowid DESC LIMIT 1""",
+                             (str(config.library_root), document_id)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+        return None
     if not row:
         return None
     try:
@@ -340,6 +349,8 @@ def _protected_versions(config, builds):
             break
         if head not in builds or builds[head]["status"] != "published":
             raise ValueError("Broken snapshot lineage")
+        if builds[head]["retired_at"]:
+            break
         keep.add(head)
         head = builds[head]["parent"]
     return keep
@@ -352,7 +363,7 @@ def _retire(config, row, baseline, history, apply):
     if library.resolve() != library or config.library_root.is_relative_to(library):
         raise ValueError("Unsafe snapshot path")
     if not row["retired_at"]:
-        if row["status"] != "failed":
+        if row["status"] not in ("failed", "building"):
             # A full snapshot contains older uploads too. Never remove the last
             # accessible copy of an original in case the intake store was damaged.
             if not (library / "verified.json").is_file() or not (library / "metadata.sqlite3").is_file():
@@ -387,10 +398,13 @@ def _prune_locked(config, *, apply=True):
     if not config.intake_enabled or not config.catalog_path.exists():
         return {}
     with connect(config.catalog_path) as db:
+        if apply:
+            db.execute("""UPDATE index_builds SET status='failed',error='上次建索引中断，可重新尝试。'
+                          WHERE base=? AND status='building'""", (str(config.library_root),))
         builds = {r['version']: r for r in db.execute("""
             SELECT b.*, r.retired_at, r.removed_at FROM index_builds b
             LEFT JOIN index_retirements r USING(version)
-            WHERE base=? AND status IN ('published','rolled_back','failed') ORDER BY b.rowid
+            WHERE base=? AND status IN ('published','rolled_back','failed','building') ORDER BY b.rowid
         """, (str(config.library_root),))}
         # A snapshot configured as the base of another catalog branch is immutable too.
         bases = {Path(r[0]).resolve() for r in db.execute("SELECT DISTINCT base FROM index_builds")}
@@ -402,7 +416,7 @@ def _prune_locked(config, *, apply=True):
         if row["removed_at"]:
             continue
         try:
-            if version in keep or folder(config, version) / 'library' in bases:
+            if not row["retired_at"] and (version in keep or folder(config, version) / 'library' in bases):
                 report[version] = "retained"
             else:
                 report[version] = _retire(config, row, baseline, history, apply)

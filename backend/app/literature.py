@@ -389,11 +389,12 @@ class QuestionRunner:
             result.setdefault('configuration', configuration)
             if "paper_index_version" in configuration:
                 result['configuration']['paper_index_version'] = configuration["paper_index_version"]
-                try:
-                    locations = capture_locations(pinned.library_root, result.get('citations', []))
-                except Exception as error:
-                    # Preserve the answer. Retirement retries capture before removing an index.
-                    logger.warning('Deferred citation archive for %s (%s)', record_id, type(error).__name__)
+                if configuration["paper_index_version"] or (pinned.library_root / "structure.json").is_file():
+                    try:
+                        locations = capture_locations(pinned.library_root, result.get('citations', []))
+                    except Exception as error:
+                        # Preserve the answer. Retirement retries capture before removing an index.
+                        logger.warning('Deferred citation archive for %s (%s)', record_id, type(error).__name__)
             result['configuration'].update({"observability": configuration.get("observability")})
         except HTTPException as error:
             result = None

@@ -177,3 +177,150 @@ def test_retention_never_removes_unknown_directories(config, publish):
     unknown.mkdir()
     assert paper_index.prune(config, apply=True) == {version: "retained"}
     assert unknown.exists()
+
+
+def test_half_deleted_retired_ancestor_is_still_retried_after_rollback_or_pin(config, publish, monkeypatch):
+    v1, v2, v3 = (publish() for _ in range(3))
+    v1_lib = paper_index.snapshot(config, v1).library_root
+
+    def fail_v1(path):
+        assert Path(path) == v1_lib
+        (v1_lib / "metadata.sqlite3").unlink()
+        raise PermissionError("busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(paper_index.shutil, "rmtree", fail_v1)
+        v4 = publish()
+    # Roll back to v2 so v1 is now within index_keep_versions=3 ancestry, and also pin v1.
+    assert paper_index.rollback(config, v4) == v3
+    assert paper_index.rollback(config, v3) == v2
+    config.index_pinned_versions = [v1]
+    assert paper_index.prune(config)[v1] == "retry"
+    assert paper_index.prune(config, apply=True)[v1] == "removed"
+    assert not paper_index.folder(config, v1).exists()
+
+
+def test_archived_citations_and_original_pdf_stay_readable_when_intake_disabled(config, pdf, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app import paper_intake
+    from .test_paper_intake import archive
+
+    def offline(settings, folder, batch, save):
+        (folder / "mineru-result.zip").write_bytes(archive())
+
+    monkeypatch.setattr(paper_intake, "fetch_archive", offline)
+    monkeypatch.setattr(paper_index, "run_worker", fake_build)
+    (config.library_root / "structure.json").write_text("{}")
+    with closing(sqlite3.connect(config.library_root / "metadata.sqlite3")) as db, db:
+        db.execute("ALTER TABLE documents ADD COLUMN file_path TEXT")
+
+    app = FastAPI()
+    app.include_router(literature.router(config))
+    with TestClient(app) as active_client:
+        url = URL + "/" + upload(active_client, pdf).json()["id"]
+        assert active_client.post(url + "/confirm", json=FIELDS).status_code == 200
+        version = active_client.post(url + "/index").json()["version"]
+        answer = cited_answer(config, version, pdf)
+        did = answer["citations"][0]["document_id"]
+        monkeypatch.setattr(literature, "run_answer", lambda *_: answer)
+        rid = active_client.post(BASE + "/ask", json={"question": "check archived pdf after disable"}).json()["id"]
+        assert finished(active_client, rid)["status"] == "answered"
+        paper_index.rollback(config, version)
+        assert paper_index.prune(config, apply=True)[version] == "removed"
+        assert not paper_index.folder(config, version).exists()
+
+    disabled = config.model_copy(update={"intake_enabled": False})
+    disabled_app = FastAPI()
+    disabled_app.include_router(literature.router(disabled))
+    with TestClient(disabled_app) as disabled_client:
+        docs = disabled_client.get(BASE + "/documents").json()
+        assert docs["intake_enabled"] is False
+        assert did not in {d["id"] for d in docs["documents"]}
+        loc = disabled_client.get(f"{BASE}/history/{rid}/citations/1/location")
+        assert loc.status_code == 200 and loc.json()["document_id"] == did
+        pdf_resp = disabled_client.get(f"{BASE}/documents/{did}/pdf")
+        assert pdf_resp.status_code == 200 and pdf_resp.content == pdf
+
+
+def test_archive_version_does_not_hold_history_write_lock_during_io(config, publish, pdf, monkeypatch):
+    from app import citation_reader
+
+    version = publish()
+    history, rid = make_history(config, version)
+    history.complete(rid, cited_answer(config, version, pdf), 1)
+    owner, _ = history.session(None)
+    library = paper_index.snapshot(config, version).library_root
+    real_capture = citation_reader.capture_locations
+    concurrent_ids = []
+
+    def capture_with_concurrent_write(lib, citations):
+        created = history.create(owner, "concurrent-req", "live question", {"paper_index_version": "other"})
+        concurrent_ids.append(created["id"])
+        return real_capture(lib, citations)
+
+    monkeypatch.setattr(citation_reader, "capture_locations", capture_with_concurrent_write)
+    assert history.archive_version(version, library, apply=True) is True
+    assert len(concurrent_ids) == 1
+    assert history.citation_location(rid, "[1]") is not None
+
+
+def test_pin_submission_tolerates_uninitialized_catalog(tmp_path):
+    cfg = literature.LiteratureSettings(_env_file=None, enabled=True, intake_enabled=True, data_dir=tmp_path)
+    assert not cfg.catalog_path.exists()
+    with paper_index.pin_submission(cfg) as version:
+        assert version == ""
+    assert not cfg.catalog_path.exists()
+
+
+def test_prune_preview_and_apply_handle_interrupted_building_snapshots(config, publishable):
+    from literature_rag.application.paper_catalog import connect
+
+    abandoned = "d" * 32
+    abandoned_dir = paper_index.folder(config, abandoned)
+    (abandoned_dir / "library").mkdir(parents=True)
+    (abandoned_dir / "progress.json").write_text('{"stage":"text"}', encoding="utf-8")
+    with connect(config.catalog_path) as db:
+        db.execute(
+            "INSERT INTO index_builds(version,base,parent,pdf_sha256,status) VALUES(?,?,?,?,?)",
+            (abandoned, str(config.library_root), "", publishable.split("/")[-1], "building"),
+        )
+    assert paper_index.prune(config, apply=False)[abandoned] == "eligible"
+    assert abandoned_dir.exists()
+    with connect(config.catalog_path) as db:
+        assert db.execute("SELECT status FROM index_builds WHERE version=?", (abandoned,)).fetchone()[0] == "building"
+
+    assert paper_index.prune(config, apply=True)[abandoned] == "removed"
+    assert not abandoned_dir.exists()
+    with connect(config.catalog_path) as db:
+        assert db.execute("SELECT status FROM index_builds WHERE version=?", (abandoned,)).fetchone()[0] == "failed"
+
+
+def test_prune_cli_script_preview_apply_and_uninitialized_schema(config, publish, monkeypatch, capsys):
+    import sys
+    from literature_rag.application.paper_catalog import connect
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import prune_paper_indexes
+
+    config.index_keep_versions = 1
+    v1 = publish()
+    paper_index.rollback(config, v1)
+    monkeypatch.setattr(prune_paper_indexes, "LiteratureSettings", lambda: config)
+
+    monkeypatch.setattr(sys, "argv", ["prune_paper_indexes.py"])
+    prune_paper_indexes.main()
+    assert f"{v1} eligible" in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "argv", ["prune_paper_indexes.py", "--apply"])
+    prune_paper_indexes.main()
+    assert f"{v1} removed" in capsys.readouterr().out
+
+    with connect(config.catalog_path) as db:
+        db.execute("DROP TABLE index_retirements")
+    monkeypatch.setattr(sys, "argv", ["prune_paper_indexes.py"])
+    with pytest.raises(SystemExit) as exc:
+        prune_paper_indexes.main()
+    assert exc.value.code == 2

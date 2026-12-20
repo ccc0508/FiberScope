@@ -165,7 +165,7 @@ def capture_locations(library, citations):
         if not isinstance(_structure_mapping(library), dict):
             raise ValueError('Missing paper structure')
     path = library / 'metadata.sqlite3'
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         locations = {c['ref']: resolve_location(conn, library, c) for c in papers}
     if len(locations) != len(papers) or not all(locations.values()):

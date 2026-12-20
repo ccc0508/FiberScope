@@ -542,7 +542,10 @@ def test_historical_citation_location_and_pdf_survive_rollback_and_disable(confi
     (config.library_root / "papers" / f"{first_baseline}.pdf").write_bytes(pdf)
     with sqlite3.connect(config.library_root / "metadata.sqlite3") as db:
         db.execute("UPDATE documents SET file_path=? WHERE id=?", (f"papers/{first_baseline}.pdf", first_baseline))
-    assert paper_index.for_document(disabled_config, first_baseline) == disabled_config
+    assert paper_index.original_pdf(disabled_config, first_baseline) is None
+    with TestClient(disabled_app) as disabled_client:
+        baseline_pdf = disabled_client.get(f"/api/v1/literature/documents/{first_baseline}/pdf")
+        assert baseline_pdf.status_code == 200 and baseline_pdf.content == pdf
 
 
 def test_cached_batch_reuses_recovers_corrupt_and_rejects_invalid_embeddings(tmp_path):

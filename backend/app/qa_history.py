@@ -415,25 +415,25 @@ class HistoryStore:
                                (record_id,)).fetchone()
         return json.loads(row[0]).get(reference) if row else None
 
+    _ACTIVE_VERSION_SQL = """
+        SELECT 1 FROM questions
+        WHERE json_extract(configuration_json, '$.paper_index_version')=?
+          AND (status='processing' OR pause_digest IS NOT NULL OR
+               (status='interrupted' AND reason_code IN
+                ('user_paused','resume_incompatible','resume_start_failed','recovery_limit')))
+        LIMIT 1
+    """
+
     def archive_version(self, version, library, *, apply=True):
         """Return false while a job can resume. Include soft-deleted, restorable history."""
         from .citation_reader import capture_locations
         if not self.path.exists():
             return True
+        # Read candidate rows and compute citation locations outside any write lock
+        # so live Q&A submissions are never blocked by disk or snapshot SQLite I/O.
         with self.connection() as conn:
-            # Check active pins before reading any result bodies. A paused row may
-            # resume while we inspect it, but it remains protected in either state.
-            if conn.execute("""
-                SELECT 1 FROM questions
-                WHERE json_extract(configuration_json, '$.paper_index_version')=?
-                  AND (status='processing' OR pause_digest IS NOT NULL OR
-                       (status='interrupted' AND reason_code IN
-                        ('user_paused','resume_incompatible','resume_start_failed','recovery_limit')))
-                LIMIT 1
-            """, (version,)).fetchone():
+            if conn.execute(self._ACTIVE_VERSION_SQL, (version,)).fetchone():
                 return False
-            if apply:
-                conn.execute(_LOCATION_SCHEMA)
             has_archive = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='qa_citation_locations'"
             ).fetchone()
@@ -441,13 +441,30 @@ class HistoryStore:
                 SELECT id, result_json FROM questions WHERE result_json IS NOT NULL
                 AND json_extract(configuration_json, '$.paper_index_version')=?
             """ + (" AND id NOT IN (SELECT question_id FROM qa_citation_locations)" if has_archive else ""),
-                (version,))
-            for row in rows:
-                citations = json.loads(row['result_json']).get('citations', [])
-                locations = capture_locations(library, citations)
-                if apply:
-                    conn.execute('INSERT INTO qa_citation_locations VALUES (?,?)',
-                                 (row['id'], json.dumps(locations, ensure_ascii=False)))
+                (version,)).fetchall()
+        archived = []
+        for row in rows:
+            citations = json.loads(row['result_json']).get('citations', [])
+            locations = capture_locations(library, citations)
+            if apply:
+                archived.append((row['id'], json.dumps(locations, ensure_ascii=False)))
+        if not apply:
+            return True
+        with self.connection() as conn:
+            if not has_archive:
+                conn.execute(_LOCATION_SCHEMA)
+            conn.execute('BEGIN IMMEDIATE')
+            if conn.execute(self._ACTIVE_VERSION_SQL, (version,)).fetchone():
+                return False
+            if archived:
+                conn.executemany('INSERT OR IGNORE INTO qa_citation_locations VALUES (?,?)', archived)
+            if conn.execute("""
+                SELECT 1 FROM questions WHERE result_json IS NOT NULL
+                AND json_extract(configuration_json, '$.paper_index_version')=?
+                AND id NOT IN (SELECT question_id FROM qa_citation_locations)
+                LIMIT 1
+            """, (version,)).fetchone():
+                return False
         return True
 
     def complete(self, record_id: str, result: dict, latency_ms: int, locations=None):
