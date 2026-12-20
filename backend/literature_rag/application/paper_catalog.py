@@ -42,6 +42,13 @@ def initialize(path: Path, root: Path):
                 abstract TEXT NOT NULL DEFAULT '', confirmed_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(document_id, pdf_sha256)
             );
+            CREATE TABLE IF NOT EXISTS index_builds (
+                version TEXT PRIMARY KEY, base TEXT NOT NULL, parent TEXT NOT NULL,
+                pdf_sha256 TEXT NOT NULL, status TEXT NOT NULL
+                    CHECK(status IN ('building','published','failed','rolled_back')),
+                summary TEXT, error TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS index_builds_base ON index_builds(base,status);
             CREATE TABLE IF NOT EXISTS intakes (
                 pdf_sha256 TEXT PRIMARY KEY, filename TEXT NOT NULL, pages INTEGER NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('parsing','review','confirmed','failed')),

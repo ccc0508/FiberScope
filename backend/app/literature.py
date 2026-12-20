@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from filelock import FileLock, Timeout as LockTimeout
 from .qa_history import HistoryStore
+from . import paper_index
 from .agent_answer import pause_signal, web_run_folder
 from .qa_progress import read_live_progress
 from .citation_reader import citation_regions
@@ -320,7 +321,7 @@ class QuestionRunner:
             self._perform(record_id, question, configuration, started, run_id=run_id,
                           conversation_history=conversation_history)
 
-    def _run_with_recovery(self, job, question, history):
+    def _run_with_recovery(self, job, question, history, pinned):
         from .agent_answer import bind_agent_run_id, bind_conversation_history, track_agent_processes
         from .qa_recovery import reconcile
         from literature_rag.application.agent_recovery import RecoveryJournal
@@ -344,7 +345,7 @@ class QuestionRunner:
                 with (bind_agent_run_id(job.run_id, job.resume_digest),
                       bind_conversation_history(history),
                       track_agent_processes(self._register_process, self._unregister_process)):
-                    return run_answer(self.config, question)
+                    return run_answer(pinned, question)
             except (HTTPException, OSError, subprocess.SubprocessError) as error:
                 if isinstance(error, HTTPException) and error.status_code not in (503, 504):
                     raise
@@ -366,9 +367,10 @@ class QuestionRunner:
                 if self.active.cancelling:
                     return
             with step('qa.library_check'):
-                ready = self.config.supports_general_questions or bool(documents(self.config))
+                pinned = paper_index.snapshot(self.config, configuration.get("paper_index_version", ""))
+                ready = pinned.supports_general_questions or bool(documents(pinned))
             if ready:
-                result = self._run_with_recovery(self.active, question, conversation_history)
+                result = self._run_with_recovery(self.active, question, conversation_history, pinned)
             else:
                 result = {'status': 'refused', 'answer': '文献库中暂无已完成导入的文献，请先补充文献。',
                           'citations': [], 'latency_ms': 0, 'reason_code': 'empty_library',
@@ -378,10 +380,12 @@ class QuestionRunner:
             from .qa_images import cache_answer_images
             try:
                 with step("qa.cache_images"):
-                    cache_answer_images(result, self.config.library_root, self.config.root)
+                    cache_answer_images(result, pinned.library_root, self.config.root)
             except Exception as error:
                 logger.warning('Failed to cache answer images for record %s: %s', record_id, type(error).__name__)
             result.setdefault('configuration', configuration)
+            if "paper_index_version" in configuration:
+                result['configuration']['paper_index_version'] = configuration["paper_index_version"]
             result['configuration'].update({"observability": configuration.get("observability")})
         except HTTPException as error:
             result = None
@@ -480,6 +484,8 @@ class QuestionRunner:
                     configuration = configuration_snapshot(BACKEND / '.env.literature')
                 except Exception:
                     configuration = {'pipeline_version': 'literature-history-v1', 'configuration_available': False}
+                if self.config.intake_enabled:
+                    configuration['paper_index_version'] = paper_index.current(self.config)
                 if context():configuration['observability']=context()
                 run_id = 'web-' + uuid4().hex
                 with step('qa.create_record'):
@@ -596,9 +602,10 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         if not config.enabled:
             return {'enabled': False, 'documents': [], 'message': '文献问答尚未启用。'}
         try:
+            pinned = paper_index.snapshot(config)
             supports_general = config.supports_general_questions
-            items = ([] if supports_general and not (config.library_root / 'metadata.sqlite3').is_file()
-                     else documents(config))
+            items = ([] if supports_general and not (pinned.library_root / 'metadata.sqlite3').is_file()
+                     else documents(pinned))
             message = ('科研问题使用平台文献和实验数据，支持连续追问与新开对话。' if supports_general
                        else '仅依据当前文献库回答，每次提问独立处理。')
             return {'enabled': True, 'documents': items, 'message': message,
@@ -610,7 +617,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
     def pdf(document_id: str):
         if not config.enabled:
             raise HTTPException(503, '文献问答尚未启用。')
-        path, name = pdf_path(config, document_id)
+        path, name = pdf_path(paper_index.for_document(config, document_id), document_id)
         return FileResponse(path, media_type='application/pdf', filename=name, content_disposition_type='inline')
 
     @routes.get('/images/{checksum}')
@@ -794,7 +801,8 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         if not citation or not citation.get('document_id'):
             raise HTTPException(404, '没有找到该引用对应的文献。')
         document_id = citation['document_id']
-        with connect(config) as conn:
+        pinned = paper_index.snapshot(config, item.get('configuration', {}).get('paper_index_version', ''))
+        with connect(pinned) as conn:
             document = conn.execute(
                 "SELECT * FROM documents WHERE id=? AND status='completed'", (document_id,),
             ).fetchone()
@@ -803,7 +811,7 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
             total = document['page_count']
             first = min(total, max(1, citation.get('page_start') or 1))
             last = min(total, max(first, citation.get('page_end') or first))
-            regions = citation_regions(conn, config.library_root, document, citation, first, last)
+            regions = citation_regions(conn, pinned.library_root, document, citation, first, last)
         return dict(document_id=document_id, filename=document['filename'], page_start=first,
                     page_end=last, regions=regions)
 

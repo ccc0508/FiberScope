@@ -106,7 +106,7 @@ def publication_year(header, text):
     return None
 
 
-def propose(archive, pages):
+def read_blocks(archive, pages):
     with ZipFile(archive) as z:
         members = z.infolist()
         files = [f for f in members if f.filename.endswith("_content_list.json")]
@@ -119,6 +119,11 @@ def propose(archive, pages):
         for b in blocks
     ):
         raise ParseError("内容清单为空或页码超出 PDF 范围，请检查解析结果。")
+    return blocks
+
+
+def propose(archive, pages):
+    blocks = read_blocks(archive, pages)
     counts = Counter(b.get("type") for b in blocks)
     front = [b for b in blocks if b["page_idx"] < 2 and b.get("type") == "text" and b.get("text")]
     text = [clean(b["text"]) for b in front]

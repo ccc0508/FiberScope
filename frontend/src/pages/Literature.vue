@@ -533,7 +533,7 @@ load();
         ><button class="button" :disabled="loading || asking" @click="load">
           <RefreshCw :size="15" :class="{ spinning: loading }" />刷新文献库
         </button>
-        <PaperIntake v-if="intakeEnabled" />
+        <PaperIntake v-if="intakeEnabled" :indexed-count="documents.length" @published="load" />
       </template>
       <template v-if="isGarden && (loading || sig)" #visual>
         <figure class="lit-sig">
