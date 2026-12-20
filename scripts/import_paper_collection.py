@@ -33,30 +33,47 @@ def prepare():
     settings=Settings(_env_file=ROOT/'backend/.env.literature')
     shutil.copytree(SOURCE,OUT,ignore=shutil.ignore_patterns('*.lock','*-wal','*-shm'))
     for db in ['metadata.sqlite3','chroma/chroma.sqlite3']:backup_database(SOURCE/db,OUT/db)
-    store=SqliteMetadataStore(OUT/'metadata.sqlite3');structure=read(OUT/'structure.json')
-    tables=read(OUT/'table-retrieval.json');visual=read(OUT/'visual-retrieval.json')
-    pages=read(OUT/'source-pages.json');docs=[];newchunks=[];newrows=[];assets=[];warnings=[]
+    def inputs():
+        known={d.file_hash for d in SqliteMetadataStore(OUT/'metadata.sqlite3').list_documents()}
+        for pdf in sorted((ROOT/'论文合集').glob('*.pdf')):
+            checksum=digest(pdf)
+            parsed=CACHE/checksum[:16]
+            files=list((parsed/'mineru').rglob('*_content_list.json'))
+            if checksum not in known:
+                known.add(checksum)
+                if len(files)!=1:raise ValueError('Expected one MinerU content list')
+                yield pdf, pdf.name, read(files[0]), digest(files[0])
+    prepare_delta(SOURCE, OUT, settings, inputs())
+
+
+def prepare_delta(source, output, settings, inputs):
+    """Append native documents to a private snapshot without touching the active index."""
+    store=SqliteMetadataStore(output/'metadata.sqlite3');structure=read(output/'structure.json')
+    tables=read(output/'table-retrieval.json');visual=read(output/'visual-retrieval.json')
+    pages=read(output/'source-pages.json');docs=[];newchunks=[];newrows=[];assets=[];warnings=[]
     known={d.file_hash for d in store.list_documents()}
-    for pdf in sorted((ROOT/'论文合集').glob('*.pdf')):
+    for pdf,filename,original,native_hash in inputs:
         checksum=digest(pdf)
-        if checksum in known:continue
-        parsed=CACHE/checksum[:16];files=list((parsed/'mineru').rglob('*_content_list.json'));assert len(files)==1
-        original=read(files[0]);blocks,extra=collection_blocks(original)
+        if checksum in known:
+            raise ValueError("Duplicate PDF")
+        known.add(checksum)
+        blocks,extra=collection_blocks(original)
         with fitz.open(pdf) as document:count=len(document)
-        assert max(b['page_idx'] for b in blocks)<count
+        if not blocks or max(b['page_idx'] for b in blocks)>=count:raise ValueError("Bad paper pages")
         units,excluded=native_units(blocks,count,max_chars=1000000)
         did='doc_'+checksum[:16];result=organize_roles(units,did,blocks)
-        relative=Path('papers')/(checksum+'.pdf');shutil.copyfile(pdf,OUT/relative)
-        doc=Document(did,pdf.name,relative,checksum,pdf.stat().st_size,DocumentStatus.PENDING,page_count=count)
+        relative=Path('papers')/(checksum+'.pdf');shutil.copyfile(pdf,output/relative)
+        doc=Document(did,filename,relative,checksum,pdf.stat().st_size,DocumentStatus.PENDING,page_count=count)
         store.upsert_document(doc);chunks=[]
         for i,u in enumerate(result['chunks']):
             cid='chk_'+sha256((did+'|'+str(i)+'|'+u['text']).encode()).hexdigest()[:20]
-            c=Chunk(cid,did,pdf.name,u['page_start'],u['page_end'],i,u['text'],(len(u['text'])+3)//4,settings.embedding_model,kind=u['kind'])
+            c=Chunk(cid,did,filename,u['page_start'],u['page_end'],i,u['text'],(len(u['text'])+3)//4,settings.embedding_model,kind=u['kind'])
             mapping={k:v for k,v in u.items() if k!='text'};mapping['text_sha256']=sha256(c.text.encode()).hexdigest()
             mapping['quality_status']='native_parser_not_visually_reviewed'
             if any(int(s['source_id'].split('_')[-1]) in extra for s in u['source_spans']):
                 mapping.update(content_role='unknown',role_status='uncertain',role_signals=['native_footnote_or_aside'])
             structure['mapping'][cid]=mapping;chunks.append(c)
+        if not chunks:raise ValueError("No indexable content")
         store.complete_document(did,count,chunks);newchunks.extend(chunks)
         structure['sections'].extend(result['sections'])
         with fitz.open(pdf) as document:
@@ -69,9 +86,11 @@ def prepare():
             if c.kind!='table':continue
             try:
                 rows=table_rows(c)
-                assert structure['mapping'][c.id]['content_role']=='table' and structure['mapping'][c.id]['role_status']=='identified'
+                info=structure['mapping'][c.id]
+                if info['content_role']!='table' or info['role_status']!='identified':
+                    raise ValueError("Unconfirmed table role")
             except (ValueError,AssertionError):
-                warnings.append(dict(document=pdf.name,chunk_id=c.id,reason='table_row_representation_skipped_full_table_retained'));continue
+                warnings.append(dict(document=filename,chunk_id=c.id,reason='table_row_representation_skipped_full_table_retained'));continue
             newrows.extend(rows);tables['parent_text_sha256'][c.id]=digest_text(c.text);rowcount+=len(rows)
         # Every source figure/table with text gets its own original-PDF crop, including Chinese captions.
         with fitz.open(pdf) as document:
@@ -79,13 +98,15 @@ def prepare():
                 if b['type'] not in {'image','chart','table'}:continue
                 parents=[c for c in chunks if c.kind in {'figure_caption','table'} and any(s['source_id']==f'mineru_block_{i:04}' for s in structure['mapping'][c.id]['source_spans'])]
                 if len(parents)!=1:
-                    warnings.append(dict(document=pdf.name,block=i,reason='image_no_unique_text_parent'));continue
+                    warnings.append(dict(document=filename,block=i,reason='image_no_unique_text_parent'));continue
                 c=parents[0];box=b['bbox'];bbox=[max(0,box[0]-5),max(0,box[1]-5),min(1000,box[2]+5),min(1000,box[3]+5)]
                 page=document[b['page_idx']];rect=page.rect
                 clip=fitz.Rect(bbox[0]*rect.width/1000,bbox[1]*rect.height/1000,bbox[2]*rect.width/1000,bbox[3]*rect.height/1000)
                 if clip.is_empty:continue
+                if clip.width*clip.height*4 > 25_000_000:
+                    raise ValueError("Image crop exceeds pixel limit")
                 pix=page.get_pixmap(matrix=fitz.Matrix(2,2),clip=clip,alpha=False);payload=pix.tobytes('png');h=sha256(payload).hexdigest()
-                path=f'visual-assets/{h}.png';(OUT/path).write_bytes(payload)
+                path=f'visual-assets/{h}.png';(output/path).write_bytes(payload)
                 captions=b.get('table_caption',[]) or b.get('image_caption',[]) or b.get('chart_caption',[])
                 label=(' '.join(captions)[:180] or f'{b["type"]} page {b["page_idx"]+1} block {i}')
                 aid='img_'+digest_text(did+'|'+str(i)+'|'+h)[:20]
@@ -93,14 +114,14 @@ def prepare():
                 assets.append(a);visual['parent_text_sha256'][c.id]=digest_text(c.text)
                 visual['source_regions'][aid]=[f'mineru_block_{i:04}']
         for page in range(1,count+1):pages.append(dict(document_id=did,page_start=page,page_end=page,text='\n\n'.join(u['text'] for u in units if u['page']==page),native_blocks=[dict(source_id=f'mineru_block_{i:04}',**b) for i,b in enumerate(original) if b['page_idx']==page-1]))
-        save(OUT/'imports'/(did+'.json'),dict(filename=pdf.name,pdf_sha256=checksum,native_sha256=digest(files[0]),native_blocks=original,excluded=excluded,organization=result,quality='unreviewed_native'))
-        docs.append(dict(id=did,filename=pdf.name,sha256=checksum,pages=count,chunks=len(chunks),table_rows=rowcount,table_links=len(links),source_coverage=result['source_coverage']))
-    structure.update(status='building',chunks=len(structure['mapping']),source_documents=[dict(id=d.id,filename=d.filename,file_hash=d.file_hash) for d in store.list_documents()],collection_import=dict(source=str(SOURCE),documents=docs),metadata_sha256=digest(OUT/'metadata.sqlite3'))
+        save(output/'imports'/(did+'.json'),dict(filename=filename,pdf_sha256=checksum,native_sha256=native_hash,native_blocks=original,excluded=excluded,organization=result,quality='unreviewed_native'))
+        docs.append(dict(id=did,filename=filename,sha256=checksum,pages=count,chunks=len(chunks),table_rows=rowcount,table_links=len(links),source_coverage=result['source_coverage']))
+    structure.update(status='building',chunks=len(structure['mapping']),source_documents=[dict(id=d.id,filename=d.filename,file_hash=d.file_hash) for d in store.list_documents()],collection_import=dict(source=source.name,documents=docs),metadata_sha256=digest(output/'metadata.sqlite3'))
     structure['chunk_kinds']=dict(Counter(m['kind'] for m in structure['mapping'].values()))
     tables['rows'].extend(newrows);visual['assets'].extend(assets)
-    save(OUT/'source-pages.json',pages);structure['source_pages_sha256']=digest(OUT/'source-pages.json')
-    save(OUT/'structure.json',structure);save(OUT/'table-retrieval.json',tables);save(OUT/'visual-retrieval.json',visual)
-    save(OUT/'import-plan.json',dict(documents=docs,chunk_ids=[c.id for c in newchunks],row_ids=[r['id'] for r in newrows],asset_ids=[a['id'] for a in assets],warnings=warnings))
+    save(output/'source-pages.json',pages);structure['source_pages_sha256']=digest(output/'source-pages.json')
+    save(output/'structure.json',structure);save(output/'table-retrieval.json',tables);save(output/'visual-retrieval.json',visual)
+    save(output/'import-plan.json',dict(documents=docs,chunk_ids=[c.id for c in newchunks],row_ids=[r['id'] for r in newrows],asset_ids=[a['id'] for a in assets],warnings=warnings))
     print(json.dumps(dict(documents=len(docs),chunks=len(newchunks),rows=len(newrows),images=len(assets),warnings=len(warnings))))
 
 def digest_text(t):return sha256(t.encode()).hexdigest()

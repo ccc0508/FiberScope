@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
 from literature_rag.application.paper_catalog import active_papers, connect, initialize, verified_identities
+from . import paper_index
 from .intake_mineru import MinerUSettings, ParseError, fetch_archive, propose
 
 logger = logging.getLogger(__name__)
@@ -127,14 +128,16 @@ def router(config, check_origin):
                               WHERE status='parsing'""")
         except Timeout:
             pass
-        active = active_papers(config.library_root)
+        version = paper_index.current(config)
+        active = active_papers(paper_index.snapshot(config, version).library_root)
         identities = verified_identities(path, active)
         indexed = [dict(id=did, filename=name, **identities.get(did, {})) for did, name, _ in active]
         with connect(path) as db:
             items = [dict(row) for row in db.execute("""
                 SELECT pdf_sha256 AS id,filename,pages,status,error,updated_at
                 FROM intakes ORDER BY updated_at DESC, rowid DESC""")]
-        return dict(parser_ready=settings.ready, indexed=indexed, items=items)
+        paper_index.annotate(config, items, active)
+        return dict(parser_ready=settings.ready, indexed=indexed, items=items, version=version)
 
     @routes.post("", status_code=202)
     async def submit(request: Request, tasks: BackgroundTasks, filename: str = Query(min_length=1, max_length=200)):
@@ -151,10 +154,14 @@ def router(config, check_origin):
         if not payload.startswith(b"%PDF-"):
             raise HTTPException(422, "PDF 文件头无效。")
         digest = sha256(payload).hexdigest()
-        if any(digest == h for _, _, h in active_papers(config.library_root)):
+        if any(digest == h for _, _, h in active_papers(paper_index.snapshot(config).library_root)):
             raise HTTPException(409, "这份 PDF 已在问答库中。")
         name = filename.replace("\\", "/").split("/")[-1]
         return await run_in_threadpool(begin, path, settings, tasks, digest, upload=(name, payload))
+
+    @routes.post("/{digest}/index", status_code=202)
+    def build_index(digest: Digest, tasks: BackgroundTasks):
+        return paper_index.start(config, tasks, digest)
 
     @routes.post("/{digest}/retry", status_code=202)
     def retry(digest: Digest, tasks: BackgroundTasks):
@@ -174,7 +181,10 @@ def router(config, check_origin):
                     WHERE document_id=? AND pdf_sha256=?""", ("doc_" + digest[:16], digest)).fetchone()
                 data.update(confirmed)
                 data["authors"] = json.loads(confirmed["authors"])
-        return dict(status=row["status"], **data)
+        result = dict(id=digest, status=row["status"], **data)
+        if row["status"] == "confirmed":
+            paper_index.annotate(config, [result], active_papers(paper_index.snapshot(config).library_root))
+        return result
 
     @routes.get("/{digest}/pdf")
     def pdf(digest: Digest):

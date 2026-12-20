@@ -2,6 +2,8 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import sqlite3
+from pathlib import Path
+import shutil
 from zipfile import ZipFile
 
 from fastapi import FastAPI
@@ -11,7 +13,7 @@ import httpx
 from pypdf import PdfWriter
 import pytest
 
-from app import intake_mineru, literature, paper_intake
+from app import intake_mineru, literature, paper_index, paper_intake
 from literature_rag.application.paper_catalog import connect, initialize, legacy_identities
 from literature_rag.application.paper_directory import load_paper_directory
 
@@ -228,3 +230,99 @@ def test_mineru_protocol_and_resume(tmp_path, pdf, monkeypatch):
     assert intake_mineru.propose(tmp_path / "mineru-result.zip", 1)["year"] == 2023
     with pytest.raises(intake_mineru.ParseError):
         intake_mineru.propose(BytesIO(archive(2)), 1)
+
+
+def fake_build(job):
+    source, output, folder = map(Path, (job["source"], job["output"], job["folder"]))
+    shutil.copytree(source, output)
+    digest = folder.name
+    did = "doc_" + digest[:16]
+    path = "papers/" + digest + ".pdf"
+    (output / "papers").mkdir(exist_ok=True)
+    shutil.copyfile(folder / "paper.pdf", output / path)
+    with sqlite3.connect(output / "metadata.sqlite3") as db:
+        db.execute("INSERT INTO documents(id,filename,file_hash,file_path,page_count,chunk_count) VALUES(?,?,?,?,1,1)",
+                   (did, job["filename"], digest, path))
+        db.execute("INSERT INTO chunks VALUES (?)", (did,))
+    (output / "verified.json").write_text(json.dumps(dict(sha256=digest, chunks=1, rows=0, images=0, warnings=0)))
+
+
+@pytest.fixture
+def publishable(config, client, pdf):
+    url = URL + "/" + upload(client, pdf).json()["id"]
+    assert client.post(url + "/index").status_code == 409
+    assert client.post(url + "/confirm", json=FIELDS).status_code == 200
+    assert client.post(url + "/index").status_code == 409
+    (config.library_root / "structure.json").write_text("{}")
+    with sqlite3.connect(config.library_root / "metadata.sqlite3") as db:
+        db.execute("ALTER TABLE documents ADD COLUMN file_path TEXT")
+    return url
+
+
+def test_publish_version_chain_pin_and_rollback(publishable, config, client, pdf, monkeypatch):
+    docs = "/api/v1/literature/documents"
+    before = client.get(docs).json()["documents"]
+    baseline = config.library_root / "metadata.sqlite3"
+    original = baseline.read_bytes()
+    monkeypatch.setattr(paper_index, "run_worker", fake_build)
+    with paper_index.lock_for(config):
+        assert client.post(publishable + "/index").status_code == 409
+    first = client.post(publishable + "/index")
+    assert first.status_code == 202
+    v1 = first.json()["version"]
+    assert client.post(publishable + "/index").status_code == 409
+    assert client.get(publishable).json()["status"] == "indexed"
+    assert client.get(URL).json()["items"][0]["summary"]["chunks"] == 1
+    assert len(client.get(docs).json()["documents"]) == len(before) + 1
+    pinned = paper_index.snapshot(config, v1)
+    assert any(p["title"] == FIELDS["title"] for p in load_paper_directory(pinned.library_root, config.catalog_path))
+    other = URL + "/" + upload(client, pdf + b"\n%other").json()["id"]
+    assert client.post(other + "/confirm", json=FIELDS).status_code == 200
+    v2 = client.post(other + "/index").json()["version"]
+    assert len(client.get(docs).json()["documents"]) == len(before) + 2
+    assert len(literature.documents(pinned)) == len(before) + 1
+    assert paper_index.snapshot(config, "") == config
+    with pytest.raises(ValueError):
+        paper_index.rollback(config, v1)
+    assert paper_index.rollback(config, v2) == v1
+    assert paper_index.rollback(config, v1) == ""
+    assert client.get(publishable).json()["status"] == "confirmed"
+    assert client.get(docs).json()["documents"] == before
+    assert client.get(docs + "/doc_" + sha256(pdf).hexdigest()[:16] + "/pdf").content == pdf
+    assert baseline.read_bytes() == original
+
+
+@pytest.mark.parametrize("broken", ["provider", "hash", "contents"])
+def test_failed_publication_preserves_previous_version_and_retries(publishable, config, client, monkeypatch, broken):
+    def fail(job):
+        fake_build(job)
+        path = Path(job["output"])
+        observed.append(client.get(URL).json()["items"][0]["status"])
+        if broken == "provider":
+            raise RuntimeError("secret provider detail")
+        if broken == "hash":
+            (path / "verified.json").write_text('{"chunks": 1, "sha256": "bad"}')
+        else:
+            with sqlite3.connect(path / "metadata.sqlite3") as db:
+                db.execute("DELETE FROM chunks")
+
+    observed = []
+    monkeypatch.setattr(paper_index, "run_worker", fail)
+    first = client.post(publishable + "/index")
+    assert first.status_code == 202 and observed == ["indexing"]
+    assert paper_index.current(config) == ""
+    item = client.get(URL).json()["items"][0]
+    assert item["status"] == "index_failed" and "secret" not in item["error"]
+    monkeypatch.setattr(paper_index, "run_worker", fake_build)
+    second = client.post(publishable + "/index")
+    assert first.json()["version"] != second.json()["version"] == paper_index.current(config)
+
+
+def test_interrupted_index_recovery_requires_released_lock(publishable, client, config):
+    with connect(config.catalog_path) as db:
+        db.execute("INSERT INTO index_builds(version,base,parent,pdf_sha256,status) VALUES(?,?,?,?,?)",
+                   ("f"*32, str(config.library_root), "", publishable.split("/")[-1], "building"))
+    with paper_index.lock_for(config):
+        assert client.get(publishable).json()["status"] == "indexing"
+    assert client.get(publishable).json()["status"] == "index_failed"
+    assert paper_index.current(config) == ""

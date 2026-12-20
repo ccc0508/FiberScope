@@ -5,8 +5,20 @@ import { apiPath } from "../../urls";
 import { intakeRetryDelay } from "../../pollingBackoff";
 import { downloadBlob, httpJson, type HttpRequestOptions } from "../../http";
 
-const labels = { parsing: "解析中", review: "待确认", confirmed: "待建索引", failed: "解析失败" };
-type Item = { id: string; filename: string; pages: number; status: keyof typeof labels; error: string | null };
+const props = defineProps<{ indexedCount: number }>();
+const emit = defineEmits<{ published: [] }>();
+const labels = {
+  parsing: "解析中", review: "待确认", confirmed: "待建索引", failed: "解析失败",
+  indexing: "建索引中", indexed: "已发布", index_failed: "建索引失败",
+};
+const stages: Record<string, string> = {
+  copy: "检查原索引", organize: "组织章节与图表", text: "生成文本向量",
+  rows: "生成表格行向量", images: "生成图片向量", verify: "校验并发布索引",
+};
+type Item = { id: string; filename: string; pages: number; status: keyof typeof labels; error: string | null;
+  progress?: { stage?: string; done?: number; total?: number };
+  summary?: { chunks: number; rows: number; images: number; warnings: number };
+};
 type Paper = { title: string; authors: string[]; year: number | null };
 type Catalog = {
   parser_ready: boolean;
@@ -27,6 +39,8 @@ const error = ref("");
 const busy = ref(false);
 const item = computed(() => catalog.value?.items.find(row => row.id === selected.value));
 const parsing = computed(() => catalog.value?.items.some(row => row.status === "parsing"));
+const indexing = computed(() => catalog.value?.items.some(row => row.status === "indexing"));
+const pending = computed(() => parsing.value || indexing.value);
 const root = apiPath("literature/intake");
 let timer: number | undefined;
 let session = new AbortController();
@@ -55,7 +69,7 @@ function request<T>(path: string, options: HttpRequestOptions = {}) {
 async function run(action: () => Promise<void | "refresh">, retries = 0) {
   if (busy.value) return;
   const current = session;
-  const wasParsing = parsing.value;
+  const wasPending = pending.value;
   let failed = false;
   let needsRefresh = false;
   busy.value = true;
@@ -68,17 +82,17 @@ async function run(action: () => Promise<void | "refresh">, retries = 0) {
     failed = true;
     if (current.signal.aborted) return;
     error.value = e instanceof Error ? e.message : "请刷新后再试。";
-    if (needsRefresh || wasParsing || parsing.value || retries > 0) {
+    if (needsRefresh || wasPending || pending.value || retries > 0) {
       const delay = intakeRetryDelay(e, retries + 1);
       if (delay !== undefined) {
-        error.value += " 将自动刷新解析状态。";
+        error.value += " 将自动刷新导入状态。";
         timer = window.setTimeout(() => run(refresh, retries + 1), delay);
       }
     }
   } finally {
     if (!current.signal.aborted) {
       busy.value = false;
-      if (parsing.value && !failed) timer = window.setTimeout(() => run(refresh), 3000);
+      if (pending.value && !failed) timer = window.setTimeout(() => run(refresh), 3000);
     }
   }
 }
@@ -86,7 +100,7 @@ async function run(action: () => Promise<void | "refresh">, retries = 0) {
 async function select(id: string) {
   selected.value = id;
   review.value = undefined;
-  if (item.value && ["review", "confirmed"].includes(item.value.status)) {
+  if (item.value && !["parsing", "failed"].includes(item.value.status)) {
     review.value = await request<Review>("/" + id);
     authorLines.value = review.value.authors.join("\n");
   }
@@ -96,6 +110,7 @@ async function refresh() {
   const initial = !catalog.value;
   const previous = item.value?.status;
   catalog.value = await request<Catalog>("");
+  if (catalog.value.indexed.length !== props.indexedCount) emit("published");
   if (initial) await select(catalog.value.items[0]?.id ?? "");
   else if (selected.value && (!review.value || previous !== item.value?.status)) await select(selected.value);
 }
@@ -132,6 +147,11 @@ async function retry() {
   return "refresh" as const;
 }
 
+async function publish() {
+  await request("/" + selected.value + "/index", { method: "POST" });
+  return "refresh" as const;
+}
+
 async function download() {
   await downloadBlob(root + "/" + selected.value + "/pdf", { signal: session.signal });
 }
@@ -156,7 +176,7 @@ async function download() {
           <button class="button primary" :disabled="busy || parsing || !catalog.parser_ready" @click="picker?.click()">
             <FilePlus2 :size="16" />上传 PDF
           </button>
-          <p v-if="catalog.parser_ready">PDF 会发送至 MinerU 解析，所有访客均可下载和确认。限 25 MB、200 页。</p>
+          <p v-if="catalog.parser_ready">PDF 会发送至 MinerU 解析，所有访客均可下载、确认和发布。限 25 MB、200 页。</p>
           <p v-else>管理端尚未配置 MinerU，暂时无法上传。</p>
           <h3>导入记录 · {{ catalog.items.length }}</h3>
           <button v-for="row in catalog.items" :key="row.id" class="record" :aria-pressed="selected === row.id"
@@ -164,7 +184,7 @@ async function download() {
             <span :class="row.status">{{ labels[row.status] }}</span>{{ row.filename }}
           </button>
           <button class="record" :aria-pressed="!selected" :disabled="busy" @click="run(() => select(''))">
-            <span class="confirmed">可检索</span>问答库 · {{ catalog.indexed.length }} 篇
+            <span class="indexed">可检索</span>问答库 · {{ catalog.indexed.length }} 篇
           </button>
         </aside>
         <section v-if="item" :key="item.id + item.status">
@@ -179,13 +199,29 @@ async function download() {
           </template>
           <template v-else-if="review">
             <p>{{ review.text_blocks }} 个文本块 · {{ review.tables }} 张表 · {{ review.images }} 幅图</p>
-            <p v-if="item.status === 'confirmed'" class="notice" role="status">信息已确认，待建索引。当前问答还不能检索这篇论文。</p>
+            <div v-if="item.status === 'confirmed' || item.status === 'index_failed'" class="publish">
+              <p v-if="item.error" class="failed" role="alert">{{ item.error }}</p>
+              <p>论文文本、表格行和图片将发送至千问生成向量，可能产生费用。校验通过后，所有访客均可在新提问中检索这篇论文。</p>
+              <button class="button primary" :disabled="busy || indexing" @click="run(publish)">
+                {{ indexing ? "等待其他论文发布" : item.status === "index_failed" ? "重试建索引" : "建索引并发布" }}
+              </button>
+            </div>
+            <div v-else-if="item.status === 'indexing'" class="publish" role="status">
+              <strong>{{ stages[item.progress?.stage ?? ""] || "正在准备索引" }}</strong>
+              <span v-if="item.progress?.total"> · {{ item.progress.done }} / {{ item.progress.total }}</span>
+              <p>关闭窗口后仍会继续。发布前，问答库保持原样。</p>
+            </div>
+            <div v-else-if="item.status === 'indexed'" class="publish" role="status">
+              <strong class="notice">已发布到问答库</strong>
+              <p v-if="item.summary">已索引 {{ item.summary.chunks }} 个文献块、{{ item.summary.rows }} 行表格和 {{ item.summary.images }} 张图片。</p>
+              <p v-if="item.summary?.warnings">有 {{ item.summary.warnings }} 项图表未生成独立的行或图片索引，可下载原文核对。</p>
+            </div>
             <details v-if="review.preview">
               <summary>核对前两页文字</summary>
               <p>{{ review.preview }}</p>
             </details>
             <form @submit.prevent="run(confirm)">
-              <fieldset :disabled="busy || item.status === 'confirmed'">
+              <fieldset :disabled="busy || item.status !== 'review'">
                 <label>论文标题<textarea v-model="review.title" rows="2" required maxlength="1000" /></label>
                 <label>作者（每行一位，按原文顺序）<textarea v-model="authorLines" rows="3" required /></label>
                 <div class="pair">
@@ -203,7 +239,7 @@ async function download() {
         </section>
         <section v-else>
           <h3>当前问答库</h3>
-          <p>这里仅列出已有索引的论文。新上传的文件请在导入记录中确认。</p>
+          <p>这里仅列出已有索引的论文。新上传的文件请在导入记录中确认信息并发布。</p>
           <article v-for="doc in catalog.indexed" :key="doc.id">
             <a :href="apiPath('literature/documents/' + encodeURIComponent(doc.id) + '/pdf')" target="_blank" rel="noopener">{{ doc.title || doc.filename }}</a>
             <p>{{ doc.authors?.join(' · ') }} {{ doc.year }}</p>
@@ -226,7 +262,7 @@ header { padding: 16px 22px; border-bottom: 1px solid var(--line); }
 h2, h3 { margin: 0 auto 0 0; font-size: 17px; line-height: 1.5; }
 h3 { font-size: 15px; }
 p { margin: 7px 0 14px; color: var(--text-2); font-size: 13px; line-height: 1.6; }
-.error, .failed { color: var(--bad); }
+.error, .failed, .index_failed { color: var(--bad); }
 .error, .loading { margin: 12px 22px; }
 .workspace { display: grid; grid-template-columns: 270px minmax(0, 1fr); }
 aside, section { padding: 22px; max-height: 73dvh; overflow: auto; }
@@ -241,7 +277,11 @@ aside h3 { margin: 24px 0 10px; }
 .record[aria-pressed="true"] { background: var(--bl-tint); box-shadow: inset 3px 0 var(--bl-ink); }
 .record span { display: block; margin-bottom: 4px; font-size: 12px; font-weight: 600; }
 .review { color: var(--review); }
-.confirmed, .notice { color: var(--ok); }
+.publish { margin: 12px 0; padding: 14px; background: var(--surface-2); border-radius: 8px; }
+.publish > :first-child { margin-top: 0; }
+.publish > :last-child { margin-bottom: 0; }
+.indexing, .confirmed { color: var(--bl-ink); }
+.indexed, .notice { color: var(--ok); }
 article { border-top: 1px solid var(--line); padding-top: 14px; line-height: 1.5; }
 article a, summary { color: var(--bl-ink); cursor: pointer; }
 details { margin-bottom: 16px; }
