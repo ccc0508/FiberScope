@@ -188,14 +188,50 @@ def main(body, runtime=None):
             runtime.close()
 
 
+class DirectoryVectorSearch:
+    """One query embedding. Legacy snapshots use body vectors until the next publication."""
+    def __init__(self, runtime, timeout):
+        from literature_rag.config import PAPER_DISCOVERY_RELAXED_SCORE
+        self.runtime = runtime
+        self.timeout = min(timeout, 10)
+        self.source = 'papers' if (runtime.root / 'paper-vectors.json').is_file() else 'chunks'
+        self.threshold = runtime.settings.paper_discovery_min_score
+        self.relaxed_threshold = getattr(runtime.settings, 'paper_discovery_relaxed_score', PAPER_DISCOVERY_RELAXED_SCORE)
+        self.usage = None
+
+    def __call__(self, query):
+        if not (self.runtime.root / 'chroma/chroma.sqlite3').is_file():
+            raise FileNotFoundError('missing vector index')
+        embedder, vectors = self.runtime.search_clients()
+        vector = embedder.embed_query(query, timeout_seconds=self.timeout)
+        self.usage = getattr(embedder, 'last_usage', None)
+        if self.source == 'papers':
+            from literature_rag.adapters.chroma.paper_index import search_papers
+            # Thresholds apply after identity filtering and lexical lookup. Keep
+            # the same raw shortlist for both passes and offline comparisons.
+            return search_papers(self.runtime.root, vectors, vector, 0.0)
+        matches = {m.chunk_id: m.score for m in vectors.search(vector, 50)}
+        scores = {}
+        if matches:
+            for chunk in self.runtime.metadata.get_chunks(list(matches)):
+                scores[chunk.document_id] = max(scores.get(chunk.document_id, 0), matches[chunk.id])
+        return scores
+
+
 def _execute(body, runtime):
     from time import perf_counter
     worker_started=perf_counter()
     tool = body.get('tool_call', {}).get('tool')
-    # Discovery reads only active identities and abstract metadata, without loading the body catalog.
+    # The server controls semantic discovery. Tool arguments cannot override the setting.
     if tool == 'list_papers':
         from literature_rag.application.tools import LiteratureTools
-        return LiteratureTools(None, runtime.root, runtime.tools_store()).call(
+        semantic = None
+        if runtime.settings.paper_discovery_semantic:
+            semantic = DirectoryVectorSearch(runtime, request_budget(body))
+        from literature_rag.application.directory_page_cache import DirectoryPageCache
+        store = runtime.tools_store()
+        cache = DirectoryPageCache(store.path, body['run_id'], runtime.root, runtime.settings, body['tool_call'])
+        return LiteratureTools(None, runtime.root, store, directory_search=semantic, directory_cache=cache).call(
             body['tool_call'], run_id=body['run_id'], parent_call_id=body.get('parent_call_id'))
     # SQL workers never need vector stores, embedding clients or generation providers.
     if tool in ('describe_experiment_data', 'query_experiment_data'):

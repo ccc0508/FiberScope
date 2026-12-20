@@ -326,6 +326,7 @@ def test_migration_and_incremental_build(tmp_path, monkeypatch):
     summary1 = build_paper_index.build(
         legacy, v1_out, upload1, fname1, 1, settings, embedder, lambda *_: None
     )
+    assert summary1["paper_vectors"] == summary1["paper_embeddings_added"] == 2
     assert summary1["chunks"] >= 1 and summary1["rows"] >= 1 and summary1["images"] >= 1
     assert not (v1_out / "table-row-vectors.json").exists()
     assert not (v1_out / "visual-vectors.json").exists()
@@ -337,6 +338,7 @@ def test_migration_and_incremental_build(tmp_path, monkeypatch):
     summary2 = build_paper_index.build(
         v1_out, v2_out, upload2, fname2, 1, settings, embedder, lambda *_: None
     )
+    assert summary2["paper_vectors"] == 3 and summary2["paper_embeddings_added"] == 1
     assert summary2["chunks"] >= 1 and summary2["rows"] >= 1 and summary2["images"] >= 1
     v2_store = SqliteMetadataStore(v2_out / "metadata.sqlite3")
     assert len(v2_store.list_documents()) == 3

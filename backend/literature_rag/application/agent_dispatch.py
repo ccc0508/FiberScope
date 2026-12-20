@@ -492,9 +492,12 @@ class ToolRound:
                                 if research and research.intent_scopes is not None else ())
             result = add_recovery_guidance(request, result, schedule, ready_sql_scopes)
         event.update(status=result['status'], result={k: v for k, v in result.items() if k != 'image'})
-        s.save()
         trial = deepcopy(s.projection)
-        compact = trial.project({k: v for k, v in result.items() if k != 'worker_diagnostic'})
+        audit = {}
+        compact = trial.project({k: v for k, v in result.items() if k != 'worker_diagnostic'}, audit=audit)
+        if audit:
+            event['source_guard'] = audit
+        s.save()
         coverage = s.coverage_priority.snapshot(state) if should_deliver_coverage_priority(s) else None
         if coverage is not None:
             compact['coverage_priority'] = coverage

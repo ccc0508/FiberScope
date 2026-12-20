@@ -59,7 +59,13 @@ class ListPapers(Request):
     """Find active papers by title, abstract, author, year or DOI. Metadata only, never evidence."""
     tool: Literal['list_papers']
     query: str = Field(default='', max_length=500, description='Short keywords in the paper language, or empty to browse.')
-    offset: int = Field(default=0, ge=0, description='Use next_offset from the previous page with the same query.')
+    authors: list[Annotated[str, Field(min_length=1, max_length=200, pattern=r'\S')]] | None = Field(
+        default=None, min_length=1, max_length=20, description='Required authors on ONE paper. Supply each surname or full name separately.')
+    year: int | None = Field(default=None, ge=1000, le=2999, description='Publication year only. Keep experimental counts in query.')
+    doi: str | None = Field(default=None, max_length=500,
+        pattern=r'(?i)^\s*(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/\S+\s*$',
+        description='Exact DOI, with or without the doi.org prefix.')
+    offset: int = Field(default=0, ge=0, description='Use next_offset with the same query and filters.')
 
 
 class FindDocuments(Request):
@@ -249,7 +255,10 @@ class ToolTraceStore:
 
 
 class LiteratureTools:
-    def __init__(self, retriever, root, trace_store, *, min_score=.35, provenance=None):
+    def __init__(self, retriever, root, trace_store, *, min_score=.35, provenance=None, directory_search=None,
+                 directory_cache=None):
+        self.directory_cache = directory_cache
+        self.directory_search = directory_search
         self.retriever = retriever
         self.root = Path(root)
         self.store = trace_store
@@ -295,6 +304,8 @@ class LiteratureTools:
             record.update(status='failed', error_code=type(error).__name__)
             # Do not persist raw provider exceptions or credentials.
         finally:
+            if isinstance(parsed, ListPapers) and self.directory_search is not None:
+                record['provider_calls'] = dict(embedding=getattr(self.directory_search, 'usage', None))
             if isinstance(parsed, Search):
                 r = self.retriever
                 record['diagnostics'] = {k: getattr(r, k, None) for k in (
@@ -358,7 +369,8 @@ class LiteratureTools:
             return self.list_section_batch(p.document_ids), None
         if isinstance(p, ListPapers):
             from .paper_discovery import list_papers
-            return list_papers(self.root, p.query, p.offset), None
+            return list_papers(self.root, p.query, p.offset, authors=p.authors, year=p.year, doi=p.doi,
+                               semantic_lookup=self.directory_search, result_cache=self.directory_cache), None
         if isinstance(p, FindDocuments):
             if self.catalog is None: raise LookupError('Catalog unavailable')
             rows = {}

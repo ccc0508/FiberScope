@@ -274,7 +274,7 @@ def publish(config, version, parent, job, lock):
             "copy": "原索引复制或一致性检查失败，请检查存储空间和模型配置。",
             "organize": "切块或图表处理失败，请检查 PDF 和解析结果。",
             "verify": "新索引校验失败，原版本仍可用。",
-        }.get(stage, "向量生成失败，请检查千问服务和额度后重试。" if stage in ("text", "rows", "images")
+        }.get(stage, "向量生成失败，请检查千问服务和额度后重试。" if stage in ("text", "rows", "images", "papers")
               else "建索引失败，请检查服务配置、原文与解析包。")
         with connect(config.catalog_path) as db:
             db.execute("""UPDATE index_builds SET status='failed',error=?
@@ -283,6 +283,14 @@ def publish(config, version, parent, job, lock):
         if output.exists():
             shutil.rmtree(output, ignore_errors=True)
     else:
+        # FTS is a derived cache. Its failure must not invalidate a verified publication.
+        try:
+            from literature_rag.application.paper_discovery import discovery_index_health
+            health = discovery_index_health(output, config.catalog_path, rebuild=True)
+            if health['stale']:
+                logger.warning("Directory cache not ready for published snapshot %s", version)
+        except Exception as error:
+            logger.warning("Directory warmup failed for %s (%s)", version, type(error).__name__)
         # Publication is committed. Retention failures must never invalidate the new head.
         try:
             _prune_locked(config)
@@ -315,7 +323,8 @@ def start(config, tasks, digest):
             if not (source / "structure.json").is_file():
                 raise HTTPException(409, "当前文献库缺少结构索引，无法增量发布。")
             version = uuid4().hex
-            job = dict(source=str(source), output=str(folder(config, version) / "library"),
+            job = dict(source=str(source), catalog=str(config.catalog_path),
+                       output=str(folder(config, version) / "library"),
                        folder=str(config.catalog_path.parent / digest), **item)
             db.execute("""INSERT INTO index_builds(version,base,parent,pdf_sha256,status)
                           VALUES(?,?,?,?,'building')""", (version, str(config.library_root), parent, digest))
@@ -381,6 +390,8 @@ def _retire(config, row, baseline, history, apply):
             db.execute("INSERT INTO index_retirements(version) VALUES(?)", (version,))
     if not apply:
         return "retry"
+    from literature_rag.application.paper_discovery import remove_discovery_cache
+    remove_discovery_cache(library, config.catalog_path)
     if library.exists():
         shutil.rmtree(library)
     (root / "progress.json").unlink(missing_ok=True)

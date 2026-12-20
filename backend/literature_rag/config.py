@@ -11,6 +11,9 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+PAPER_DISCOVERY_MIN_SCORE = 0.60
+PAPER_DISCOVERY_RELAXED_SCORE = 0.44
+
 
 class Settings(BaseSettings):
     """Configuration loaded from defaults, environment variables, and ``.env``."""
@@ -23,6 +26,9 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Path(".rag-data")
+    paper_discovery_semantic: bool = True
+    paper_discovery_min_score: float = Field(default=PAPER_DISCOVERY_MIN_SCORE, ge=0, le=1, allow_inf_nan=False)
+    paper_discovery_relaxed_score: float = Field(default=PAPER_DISCOVERY_RELAXED_SCORE, ge=0, le=1, allow_inf_nan=False)
     paper_directory_limit: int = Field(default=20, ge=0)
     chunk_size: int = Field(default=1200, gt=0)
     chunk_overlap: int = Field(default=200, ge=0)
