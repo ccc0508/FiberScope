@@ -47,15 +47,38 @@ def evaluate(library, cases, *, catalog_path=None):
     )
 
 
+def _positive_int(raw):
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError('must be positive')
+    return value
+
+
 def main():
+    if __package__:
+        from .paper_discovery_benchmark import benchmark, synthetic_benchmark
+    else:
+        from paper_discovery_benchmark import benchmark, synthetic_benchmark
+
     parser = argparse.ArgumentParser()
-    parser.add_argument('--library', type=Path, required=True)
+    parser.add_argument('--library', type=Path)
     parser.add_argument('--catalog', type=Path)
     parser.add_argument('--cases', type=Path, default=ROOT / 'data/agent-evaluation/paper-discovery-v1/cases.json')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--repeats', type=_positive_int, default=3, help='Timed passes over warmed queries')
+    parser.add_argument('--synthetic-sizes', type=_positive_int, nargs='+', metavar='N',
+                        help='Also benchmark temporary synthetic libraries, e.g. 20 50 200 1000')
     args = parser.parse_args()
-    cases = json.loads(args.cases.read_text('utf-8'))['cases']
-    result = evaluate(args.library, cases, catalog_path=args.catalog)
+    if not args.library and not args.synthetic_sizes:
+        parser.error('specify --library or --synthetic-sizes')
+    result = {}
+    if args.library:
+        cases = json.loads(args.cases.read_text('utf-8'))['cases']
+        result = evaluate(args.library, cases, catalog_path=args.catalog)
+        result['performance'] = benchmark(args.library, [c['query'] for c in cases], args.repeats,
+                                          catalog_path=args.catalog)
+    if args.synthetic_sizes:
+        result['synthetic'] = [synthetic_benchmark(n, args.repeats) for n in args.synthetic_sizes]
     output = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

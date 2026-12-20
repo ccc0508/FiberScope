@@ -1,6 +1,6 @@
 {
   "version": "paper-discovery-v1",
-  "description": "Active-paper directory discovery cases. Each case has one expected paper ID or an empty expected list for an out-of-scope query.",
+  "description": "Manually judged against the eight active papers in paper-collection-chroma-v1. All listed IDs are relevant. An empty list denotes no match. Ambiguous names and years include every matching identity.",
   "cases": [
     {"id": "PD-001", "query": "Morais Curto 2022 tissue paper", "expected": ["doc_cec3e2f8b5abaa89"]},
     {"id": "PD-002", "query": "Pennells 2022 nanopaper morphology", "expected": ["doc_99f8d919ba6bf8bc"]},
@@ -13,6 +13,26 @@
     {"id": "PD-009", "query": "李嘉庆 纸张三维结构", "expected": ["doc_fc10c27084432887"]},
     {"id": "PD-010", "query": "Li 2020 PFI cellulose", "expected": ["doc_0fcf2a50cfa02d21"]},
     {"id": "PD-011", "query": "doc_0fcf2a50cfa02d21", "expected": ["doc_0fcf2a50cfa02d21"]},
-    {"id": "PD-012", "query": "Li 2029", "expected": []}
+    {"id": "PD-012", "query": "Li 2029", "expected": []},
+    {"id": "PD-013", "query": "Li", "expected": ["doc_0fcf2a50cfa02d21", "doc_347aacf900c9ab36"], "rationale": "Both verified author lists contain the surname Li in Latin script."},
+    {"id": "PD-014", "query": "2022", "expected": ["doc_cec3e2f8b5abaa89", "doc_99f8d919ba6bf8bc"], "rationale": "Publication year shared by Morais and Pennells."},
+    {"id": "PD-015", "query": "2020", "expected": ["doc_0fcf2a50cfa02d21", "doc_fc10c27084432887"], "rationale": "Publication year shared by Kunpeng Li and 李嘉庆."},
+    {"id": "PD-016", "query": "PFI refining", "expected": ["doc_95f63c52fdb78ea6", "doc_0fcf2a50cfa02d21"], "rationale": "Both titles explicitly study PFI refining."},
+    {"id": "PD-017", "query": "machine learning tensile strength", "expected": ["doc_347aacf900c9ab36", "doc_f499d471c51c051a"], "rationale": "Both titles predict or estimate tensile strength with machine learning."},
+    {"id": "PD-018", "query": "fibre kink coarseness", "expected": ["doc_99f8d919ba6bf8bc", "doc_8234f8075c2e184f"], "rationale": "Both abstracts examine kink and coarseness as predictors."},
+    {"id": "PD-019", "query": "XRD crystallite", "expected": ["doc_0fcf2a50cfa02d21"], "rationale": "Abstract links XRD peaks and crystallite size to refining."},
+    {"id": "PD-020", "query": "water retention relative bonded area", "expected": ["doc_347aacf900c9ab36"], "rationale": "Abstract names this pair of predictors."},
+    {"id": "PD-021", "query": "tear index burst index ANN", "expected": ["doc_8234f8075c2e184f"], "rationale": "Abstract models both indices with ANN."},
+    {"id": "PD-022", "query": "fibrillar fines numerical simulations", "expected": ["doc_95f63c52fdb78ea6"], "rationale": "Abstract describes network simulations and fibrillar fines."},
+    {"id": "PD-023", "query": "MorFi Techpap", "expected": ["doc_99f8d919ba6bf8bc"], "rationale": "Abstract identifies the optical analyser and vendor."},
+    {"id": "PD-024", "query": "softness absorption tissue", "expected": ["doc_cec3e2f8b5abaa89"], "rationale": "Abstract identifies both tissue properties."},
+    {"id": "PD-025", "query": "aramid basalt epoxy", "expected": ["doc_f499d471c51c051a"], "rationale": "Abstract lists both reinforcement types and resin."},
+    {"id": "PD-026", "query": "bagasse porosity", "expected": ["doc_fc10c27084432887"], "rationale": "Abstract describes CLSM porosity measurements on blended bagasse pulp."},
+    {"id": "PD-027", "query": "Berenice Heuberger", "expected": ["doc_99f8d919ba6bf8bc"], "rationale": "Verified coauthor Bérénice Heuberger without diacritics."},
+    {"id": "PD-028", "query": "沈文浩 2020", "expected": ["doc_fc10c27084432887"], "rationale": "Verified coauthor and publication year."},
+    {"id": "PD-029", "query": "回收纤维纸页抗张性能预测", "expected": ["doc_347aacf900c9ab36"], "rationale": "Chinese filename of Ming Li et al."},
+    {"id": "PD-030", "query": "Morais 2020", "expected": [], "rationale": "Morais published in 2022. The 2020 papers have different authors."},
+    {"id": "PD-031", "query": "10.1000/nonexistent-paper", "expected": [], "rationale": "No active paper has this DOI."},
+    {"id": "PD-032", "query": "太阳能电池钙钛矿", "expected": [], "rationale": "No perovskite solar cell study in this collection."}
   ]
 }
