@@ -4,6 +4,7 @@ import { BookOpen, Download, FilePlus2, X } from "lucide-vue-next";
 import { apiPath } from "../../urls";
 import { intakeRetryDelay } from "../../pollingBackoff";
 import { downloadBlob, httpJson, type HttpRequestOptions } from "../../http";
+import DiscoveryHealth from "./DiscoveryHealth.vue";
 
 const props = defineProps<{ indexedCount: number }>();
 const emit = defineEmits<{ published: [] }>();
@@ -33,6 +34,7 @@ type Review = Paper & {
 const dialog = ref<HTMLDialogElement>();
 const picker = ref<HTMLInputElement>();
 const catalog = ref<Catalog>();
+const healthRevision = ref(0);
 const selected = ref("");
 const review = ref<Review>();
 const authorLines = ref("");
@@ -114,11 +116,12 @@ async function select(id: string) {
   authorLines.value = loaded.authors.join("\n");
 }
 
-async function refresh() {
+async function refresh(manual = false) {
   const initial = !catalog.value;
   const previous = item.value?.status;
   catalog.value = await request<Catalog>("");
   const nextVersion = catalog.value.version ?? "";
+  if (manual || nextVersion !== lastVersion) healthRevision.value++;
   if (
     (lastVersion !== undefined && nextVersion !== lastVersion) ||
     catalog.value.indexed.length !== props.indexedCount
@@ -187,9 +190,10 @@ async function download() {
     <dialog ref="dialog" class="intake" aria-labelledby="intake-title" @close="reset">
       <header>
         <h2 id="intake-title">管理文献</h2>
-        <button class="button" :disabled="busy" @click="run(refresh)">刷新</button>
+        <button class="button" :disabled="busy" @click="run(() => refresh(true))">刷新</button>
         <button class="button" aria-label="关闭文献管理" @click="dialog?.close()"><X :size="16" /></button>
       </header>
+      <DiscoveryHealth v-if="catalog" :key="healthRevision" :papers="catalog.indexed" />
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <p v-if="!catalog && busy" class="loading" role="status">正在加载文献和导入记录…</p>
       <div v-if="catalog" class="workspace">

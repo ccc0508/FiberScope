@@ -162,6 +162,65 @@ async function testIntroRoute(context) {
   }
 }
 
+async function testDiscoveryHealth(page) {
+  const paper = { id: "doc-1", filename: "PFI_Beating_Cellulose.pdf", title: "PFI 打浆研究" };
+  const health = {
+    version: "v1", status: "pending", active_papers: 1, indexed_papers: 0,
+    missing_count: 1, missing_document_ids: [paper.id], fts5_available: true, stale: true,
+    index_exists: false, unverified_count: 1, missing_abstract_count: 1,
+  };
+  let fail = false;
+  let checks = 0;
+  let items = [{ id: "paper", filename: "failed.pdf", status: "failed", pages: 1 }];
+  await page.route("**/literature/intake", route => fulfillJson(route, {
+    version: health.version, parser_ready: true, indexed: [paper], items,
+  }));
+  await page.route("**/literature/intake/paper/retry", route => {
+    items = [];
+    return fulfillJson(route, {});
+  });
+  await page.route("**/literature/discovery/health", route => {
+    checks++;
+    return fail ? fulfillJson(route, {}, 503) : fulfillJson(route, health);
+  });
+  const open = page.getByRole("button", { name: "管理文献", exact: true });
+  const dialog = page.getByRole("dialog", { name: "管理文献" });
+  const panel = dialog.getByRole("group", { name: "文献目录索引" });
+  const refresh = dialog.getByRole("button", { name: "刷新", exact: true });
+  await open.click();
+  await panel.getByText(/首次按关键词检索/).waitFor();
+  assert.doesNotMatch(await panel.innerText(), /未收录|不同步|需检查/);
+  assert.match(await panel.innerText(), /1 篇无摘要/);
+
+  Object.assign(health, { version: "v2", status: "degraded", index_exists: true });
+  // A changed catalog version refreshes health without a manual refresh.
+  await dialog.getByRole("button", { name: "重试解析" }).click();
+  await panel.getByText("未收录 1 篇").click();
+  await panel.getByText(paper.title).waitFor();
+  health.fts5_available = false;
+  await refresh.click();
+  await panel.getByText(/FTS5 不可用/).waitFor();
+  assert.doesNotMatch(await panel.innerText(), /未收录/);
+  fail = true;
+  await refresh.click();
+  await panel.getByText("暂时无法读取索引状态。").waitFor();
+  assert.ok(await dialog.getByRole("button", { name: "上传 PDF" }).isEnabled());
+  fail = false;
+  Object.assign(health, { status: "ok", indexed_papers: 1, fts5_available: true, stale: false, missing_count: 0, missing_document_ids: [] });
+  await panel.getByRole("button", { name: "重试检查" }).click();
+  await panel.getByText("已索引 1 / 1 篇").waitFor();
+  const close = dialog.getByRole("button", { name: "关闭文献管理" });
+  await close.click();
+  Object.assign(health, { status: "disabled", active_papers: 0, unverified_count: 0, missing_abstract_count: 0 });
+  await open.click();
+  await panel.getByText("未启用").waitFor();
+  health.status = "empty";
+  await refresh.click();
+  await panel.getByText("暂无文献").waitFor();
+  await close.click();
+  assert.equal(checks, 7);
+}
+
 async function testLiteratureRoute(context) {
   const page = await context.newPage();
   const pageErrors = [];
@@ -215,6 +274,7 @@ async function testLiteratureRoute(context) {
     if (rel === "literature/documents") {
       return fulfillJson(route, {
         enabled: true,
+        intake_enabled: true,
         supports_general_questions: false,
         documents: [
           {
@@ -473,6 +533,7 @@ async function testLiteratureRoute(context) {
     await page.getByText("回收站为空。").waitFor();
     await page.getByRole("button", { name: "返回历史" }).click();
     await page.locator(".history-row").filter({ hasText: "打浆机理" }).waitFor();
+    await testDiscoveryHealth(page);
     assert.deepEqual(pageErrors, [], `Uncaught page errors on /literature: ${pageErrors.join("; ")}`);
   } finally {
     releasePost();
