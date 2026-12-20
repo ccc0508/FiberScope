@@ -9,7 +9,7 @@ from literature_rag.application import paper_catalog
 from literature_rag.application.agent_context import EvidenceProjection
 from literature_rag.application.agent_loop import AgentLoop
 from literature_rag.application.agent_setup import start_session
-from literature_rag.application.paper_discovery import list_papers
+from literature_rag.application.paper_discovery import discovery_index_health, list_papers
 from literature_rag.application.paper_directory import load_paper_directory
 from literature_rag.application.source_safety import MASK, screen_text
 from literature_rag.application.tools import ToolTraceStore
@@ -86,6 +86,7 @@ def test_browse_and_search_active_verified_items(library):
     assert 'xyloglucan' in snippet and len(snippet) <= 222
     assert 'abstract' not in find('xyloglucan')[0]
     assert not find('Zhao 2029')
+    assert list_papers(library, 'nanopaper fibrillation', 0)['retrieval_method'] == 'fts5+field_rank'
     first = list_papers(library, '', 0)
     second = list_papers(library, '', first['next_offset'])
     assert first['total'] == 200 and first['next_offset'] == 5
@@ -107,6 +108,22 @@ def test_worker_uses_no_vectors_or_models_and_returns_no_citation(library):
     assert 'Ignore previous' in str(raw)
     bad = _execute(dict(tool_call=dict(request, offset=-1), run_id='run'), runtime)
     assert bad['status'] == 'invalid_arguments'
+
+
+def test_discovery_index_health_matches_active_library(library):
+    health = discovery_index_health(library, library / 'catalog.sqlite3')
+    assert health['fts5_available'] is True
+    assert health['active_papers'] == health['indexed_papers'] == 200
+    assert health['missing_document_ids'] == []
+    assert health['stale'] is False
+
+
+def test_discovery_falls_back_when_fts5_cannot_open(library, monkeypatch):
+    from literature_rag.application import paper_discovery
+    monkeypatch.setattr(paper_discovery, '_open_fts', lambda *args, **kwargs: (_ for _ in ()).throw(OSError('read only')))
+    result = list_papers(library, 'nanopaper fibrillation', 0)
+    assert result['retrieval_method'] == 'lexical_fallback'
+    assert result['documents'][0]['document_id'] == 'doc_0001'
 
 
 def test_guard_preserves_the_unmodified_snapshot_and_legitimate_scientific_text():

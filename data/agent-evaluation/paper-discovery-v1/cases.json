@@ -1,0 +1,14 @@
+{
+  "version": "paper-discovery-v1",
+  "description": "Active-paper directory discovery cases. Each case has one expected paper ID or an empty expected list for an out-of-scope query.",
+  "cases": [
+    {"id": "PD-001", "query": "Morais Curto 2022 tissue paper", "expected": ["doc_cec3e2f8b5abaa89"]},
+    {"id": "PD-002", "query": "Pennells 2022 nanopaper morphology", "expected": ["doc_99f8d919ba6bf8bc"]},
+    {"id": "PD-003", "query": "Li Hu Shao 2023 recycled paper tensile", "expected": ["doc_347aacf900c9ab36"]},
+    {"id": "PD-004", "query": "Uddin fibre quality pulp properties", "expected": ["doc_8234f8075c2e184f"]},
+    {"id": "PD-005", "query": "PFI refining strength stiffness fines", "expected": ["doc_95f63c52fdb78ea6"]},
+    {"id": "PD-006", "query": "CLSM paper three dimensional structure", "expected": ["doc_fc10c27084432887"]},
+    {"id": "PD-007", "query": "Ayaliew fiber reinforced composite tensile", "expected": ["doc_f499d471c51c051a"]},
+    {"id": "PD-008", "query": "graphene battery quantum chemistry", "expected": []}
+  ]
+}
