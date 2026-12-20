@@ -56,28 +56,41 @@ def check_snapshot(root, store, identity, vectors):
             raise ValueError("Invalid source document")
 
 
+def _valid_vectors(vectors, count, dimensions):
+    return (
+        isinstance(vectors, list)
+        and len(vectors) == count
+        and all(
+            isinstance(row, list)
+            and len(row) == dimensions
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in row)
+            and any(row)
+            for row in vectors
+        )
+    )
+
+
 def cached_batch(cache, kind, values, identity, embedder):
     keys = [digest(v) for v in values] if kind == "images" else values
     key = sha256(json.dumps([identity, kind, keys], sort_keys=True).encode()).hexdigest()
     path = cache / (key + ".json")
-    try:
-        data = read(path) if path.exists() else None
-    except (ValueError, UnicodeError):
-        path.unlink(missing_ok=True)
-        data = None
+    data = None
+    if path.exists():
+        try:
+            loaded = read(path)
+            if isinstance(loaded, dict) and _valid_vectors(loaded.get("vectors"), len(values), identity["dimensions"]):
+                data = loaded
+            else:
+                path.unlink(missing_ok=True)
+        except (OSError, ValueError, UnicodeError):
+            path.unlink(missing_ok=True)
     if data is None:
         vectors = embedder.embed_images(values) if kind == "images" else embedder.embed_documents(values)
-    else:
-        vectors = data["vectors"]
-    if len(vectors) != len(values) or any(
-        len(row) != identity["dimensions"] or not all(math.isfinite(x) for x in row) or not any(row)
-        for row in vectors
-    ):
-        path.unlink(missing_ok=True)
-        raise ValueError("Invalid embedding batch")
-    if data is None:
+        if not _valid_vectors(vectors, len(values), identity["dimensions"]):
+            raise ValueError("Invalid embedding batch")
         save(path, dict(vectors=vectors))
-    return vectors
+        return vectors
+    return data["vectors"]
 
 
 def build(source, output, folder, filename, pages, settings, embedder, progress):
@@ -145,17 +158,23 @@ def build(source, output, folder, filename, pages, settings, embedder, progress)
     return summary
 
 
+class EmbeddingConfigError(ValueError):
+    """Raised when required DashScope embedding configuration is missing or incompatible."""
+
+
 def main():
     job = json.load(sys.stdin)
     output = Path(job["output"])
-    settings = Settings(_env_file=ROOT / "backend/.env.literature")
-    if settings.embedding_provider != "dashscope" or not settings.embedding_api_key:
-        raise ValueError("DashScope embedding configuration required")
-    embedder = DashScopeEmbedder(settings.embedding_model, settings.embedding_dimensions,
-                                settings.embedding_api_key.get_secret_value(), settings.embedding_base_url)
 
     def progress(stage, done=0, total=0):
         save(output.parent / "progress.json", dict(stage=stage, done=done, total=total))
+
+    progress("config")
+    settings = Settings(_env_file=ROOT / "backend/.env.literature")
+    if settings.embedding_provider != "dashscope" or not settings.embedding_api_key:
+        raise EmbeddingConfigError("DashScope embedding configuration required")
+    embedder = DashScopeEmbedder(settings.embedding_model, settings.embedding_dimensions,
+                                settings.embedding_api_key.get_secret_value(), settings.embedding_base_url)
 
     build(Path(job["source"]), output, Path(job["folder"]), job["filename"], job["pages"],
           settings, embedder, progress)

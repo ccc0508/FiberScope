@@ -4,6 +4,7 @@ import sys,json,shutil,re,sqlite3
 from hashlib import sha256
 from dataclasses import asdict
 from collections import Counter
+from uuid import uuid4
 import fitz
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'backend'))
 from literature_rag.config import Settings
@@ -25,8 +26,12 @@ CACHE=ROOT/'.rag-data/import-collection-20261105'
 def digest(p):return sha256(Path(p).read_bytes()).hexdigest()
 def read(p):return json.loads(Path(p).read_text(encoding='utf-8'))
 def save(p,x):
-    p=Path(p);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_suffix(p.suffix+'.tmp')
-    tmp.write_text(json.dumps(x,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
+    p=Path(p);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_name(f'{p.name}.{uuid4().hex}.tmp')
+    try:
+        tmp.write_text(json.dumps(x,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 def prepare():
     assert not OUT.exists(),'Preserve existing build; use embed/verify to resume'

@@ -115,7 +115,10 @@ def router(config, check_origin):
     @asynccontextmanager
     async def lifespan(_):
         await run_in_threadpool(initialize, path, config.library_root)
-        yield
+        try:
+            yield
+        finally:
+            await run_in_threadpool(paper_index.close_workers, path)
 
     routes = APIRouter(prefix="/intake", dependencies=[Depends(intake_request)], lifespan=lifespan)
 
@@ -128,15 +131,14 @@ def router(config, check_origin):
                               WHERE status='parsing'""")
         except Timeout:
             pass
-        version = paper_index.current(config)
-        active = active_papers(paper_index.snapshot(config, version).library_root)
+        version, active, latest = paper_index.load_state(config)
         identities = verified_identities(path, active)
         indexed = [dict(id=did, filename=name, **identities.get(did, {})) for did, name, _ in active]
         with connect(path) as db:
             items = [dict(row) for row in db.execute("""
                 SELECT pdf_sha256 AS id,filename,pages,status,error,updated_at
                 FROM intakes ORDER BY updated_at DESC, rowid DESC""")]
-        paper_index.annotate(config, items, active)
+        paper_index.annotate(config, items, active, latest=latest)
         return dict(parser_ready=settings.ready, indexed=indexed, items=items, version=version)
 
     @routes.post("", status_code=202)
@@ -183,7 +185,8 @@ def router(config, check_origin):
                 data["authors"] = json.loads(confirmed["authors"])
         result = dict(id=digest, status=row["status"], **data)
         if row["status"] == "confirmed":
-            paper_index.annotate(config, [result], active_papers(paper_index.snapshot(config).library_root))
+            _, active, latest = paper_index.load_state(config)
+            paper_index.annotate(config, [result], active, latest=latest)
         return result
 
     @routes.get("/{digest}/pdf")

@@ -12,7 +12,7 @@ const labels = {
   indexing: "建索引中", indexed: "已发布", index_failed: "建索引失败",
 };
 const stages: Record<string, string> = {
-  copy: "检查原索引", organize: "组织章节与图表", text: "生成文本向量",
+  config: "检查向量服务配置", copy: "检查原索引", organize: "组织章节与图表", text: "生成文本向量",
   rows: "生成表格行向量", images: "生成图片向量", verify: "校验并发布索引",
 };
 type Item = { id: string; filename: string; pages: number; status: keyof typeof labels; error: string | null;
@@ -24,6 +24,7 @@ type Catalog = {
   parser_ready: boolean;
   indexed: (Partial<Paper> & { id: string; filename: string })[];
   items: Item[];
+  version?: string;
 };
 type Review = Paper & {
   doi: string; abstract: string; preview: string; text_blocks: number; images: number; tables: number;
@@ -42,8 +43,10 @@ const parsing = computed(() => catalog.value?.items.some(row => row.status === "
 const indexing = computed(() => catalog.value?.items.some(row => row.status === "indexing"));
 const pending = computed(() => parsing.value || indexing.value);
 const root = apiPath("literature/intake");
+const postConfirmStatuses = new Set<Item["status"]>(["confirmed", "indexing", "indexed", "index_failed"]);
 let timer: number | undefined;
 let session = new AbortController();
+let lastVersion: string | undefined;
 
 function openManager() {
   session = new AbortController();
@@ -98,21 +101,40 @@ async function run(action: () => Promise<void | "refresh">, retries = 0) {
 }
 
 async function select(id: string) {
+  const same = selected.value === id;
   selected.value = id;
-  review.value = undefined;
-  if (item.value && !["parsing", "failed"].includes(item.value.status)) {
-    review.value = await request<Review>("/" + id);
-    authorLines.value = review.value.authors.join("\n");
+  if (!item.value || ["parsing", "failed"].includes(item.value.status)) {
+    review.value = undefined;
+    return;
   }
+  if (!same) review.value = undefined;
+  const loaded = await request<Review>("/" + id);
+  if (selected.value !== id) return;
+  review.value = loaded;
+  authorLines.value = loaded.authors.join("\n");
 }
 
 async function refresh() {
   const initial = !catalog.value;
   const previous = item.value?.status;
   catalog.value = await request<Catalog>("");
-  if (catalog.value.indexed.length !== props.indexedCount) emit("published");
+  const nextVersion = catalog.value.version ?? "";
+  if (
+    (lastVersion !== undefined && nextVersion !== lastVersion) ||
+    catalog.value.indexed.length !== props.indexedCount
+  ) {
+    emit("published");
+  }
+  lastVersion = nextVersion;
   if (initial) await select(catalog.value.items[0]?.id ?? "");
-  else if (selected.value && (!review.value || previous !== item.value?.status)) await select(selected.value);
+  else if (
+    selected.value &&
+    (!review.value ||
+      (previous !== item.value?.status &&
+        !(previous && item.value?.status && postConfirmStatuses.has(previous) && postConfirmStatuses.has(item.value.status))))
+  ) {
+    await select(selected.value);
+  }
 }
 
 async function upload() {
@@ -187,7 +209,7 @@ async function download() {
             <span class="indexed">可检索</span>问答库 · {{ catalog.indexed.length }} 篇
           </button>
         </aside>
-        <section v-if="item" :key="item.id + item.status">
+        <section v-if="item" :key="item.id">
           <div class="heading">
             <h3>{{ item.filename }} · {{ item.pages }} 页</h3>
             <button class="button" :disabled="busy" @click="run(download)"><Download :size="14" />下载原文</button>

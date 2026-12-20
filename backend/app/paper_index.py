@@ -1,20 +1,39 @@
 """Versioned publication for web QA. Benchmark settings keep their original library."""
+from contextlib import closing
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
 from uuid import uuid4
 
 from fastapi import HTTPException
 from filelock import FileLock, Timeout
 
 from literature_rag.application.paper_catalog import active_papers, connect
+from .agent_answer import _reap_process, terminate_process_tree
 
 ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger(__name__)
+_WORKER_ENV_ALLOWLIST = frozenset({
+    "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+})
+_WORKER_ENV_ALLOWLIST_UPPER = frozenset(k.upper() for k in _WORKER_ENV_ALLOWLIST)
+_WORKER_ENV_PREFIXES = ("RAG_",)
+_WORKERS_LOCK = threading.Lock()
+_ACTIVE_WORKERS: dict[int, tuple[Path, subprocess.Popen]] = {}
 
 
 def current(config):
@@ -44,12 +63,17 @@ def snapshot(config, version=None):
 
 
 def for_document(config, document_id):
-    """A rollback removes search visibility, not the original PDF behind older citations."""
-    if config.intake_enabled and config.catalog_path.is_file():
-        with connect(config.catalog_path) as db:
-            row = db.execute("""SELECT version FROM index_builds WHERE base=?
-                AND status IN ('published','rolled_back') AND 'doc_' || substr(pdf_sha256,1,16)=?
-                ORDER BY rowid DESC LIMIT 1""", (str(config.library_root), document_id)).fetchone()
+    """A rollback or disabled intake removes search visibility, not the original PDF behind older citations."""
+    if config.catalog_path.is_file():
+        try:
+            with closing(sqlite3.connect(config.catalog_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+                row = db.execute("""SELECT version FROM index_builds WHERE base=?
+                    AND status IN ('published','rolled_back') AND 'doc_' || substr(pdf_sha256,1,16)=?
+                    ORDER BY rowid DESC LIMIT 1""", (str(config.library_root), document_id)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            row = None
         if row:
             return snapshot(config, row[0])
     return snapshot(config)
@@ -66,16 +90,49 @@ def progress(config, version):
         return {}
 
 
-def annotate(config, items, active):
+def recover_interrupted(config):
+    if not config.catalog_path.is_file():
+        return
     try:
-        with lock_for(config), connect(config.catalog_path) as db:
-            db.execute("""UPDATE index_builds SET status='failed',error='上次建索引中断，可重新尝试。'
-                          WHERE status='building'""")
+        with lock_for(config):
+            with connect(config.catalog_path) as db:
+                abandoned = [
+                    r[0]
+                    for r in db.execute("SELECT version FROM index_builds WHERE status='building'").fetchall()
+                ]
+                if abandoned:
+                    db.execute("""UPDATE index_builds SET status='failed',error='上次建索引中断，可重新尝试。'
+                                  WHERE status='building'""")
+            for version in abandoned:
+                try:
+                    shutil.rmtree(folder(config, version), ignore_errors=True)
+                except ValueError:
+                    pass
     except Timeout:
         pass
+
+
+def load_state(config):
+    """Recover crashed builds, then read active version and build statuses from one SQLite snapshot."""
+    recover_interrupted(config)
     with connect(config.catalog_path) as db:
-        latest = {r["pdf_sha256"]: r for r in db.execute(
-            "SELECT * FROM index_builds WHERE base=? ORDER BY rowid", (str(config.library_root),))}
+        rows = db.execute(
+            "SELECT * FROM index_builds WHERE base=? ORDER BY rowid", (str(config.library_root),)
+        ).fetchall()
+    published = [r["version"] for r in rows if r["status"] == "published"]
+    version = published[-1] if (config.intake_enabled and published) else ""
+    latest = {r["pdf_sha256"]: r for r in rows}
+    active = active_papers(snapshot(config, version).library_root)
+    return version, active, latest
+
+
+def annotate(config, items, active=None, *, latest=None):
+    if latest is None:
+        _, loaded_active, latest = load_state(config)
+        if active is None:
+            active = loaded_active
+    elif active is None:
+        active = active_papers(snapshot(config).library_root)
     hashes = {digest for _, _, digest in active}
     for item in items:
         if item["status"] != "confirmed":
@@ -91,17 +148,65 @@ def annotate(config, items, active):
             item.update(status="index_failed", error=job["error"])
 
 
+def index_subprocess_env():
+    """Build an explicit allowlisted environment for isolated (-I) index builder subprocesses."""
+    env = {}
+    is_windows = os.name == "nt"
+    for key, value in os.environ.items():
+        probe = key.upper() if is_windows else key
+        allowed = probe in _WORKER_ENV_ALLOWLIST_UPPER if is_windows else key in _WORKER_ENV_ALLOWLIST
+        if allowed or any(probe.startswith(prefix) for prefix in _WORKER_ENV_PREFIXES):
+            env[key] = value
+    env["ANONYMIZED_TELEMETRY"] = "False"
+    return env
+
+
+def close_workers(catalog_path=None):
+    """Terminate active index builder subprocesses (optionally scoped to one catalog)."""
+    target = Path(catalog_path).resolve().parent if catalog_path is not None else None
+    with _WORKERS_LOCK:
+        procs = [
+            proc
+            for root, proc in _ACTIVE_WORKERS.values()
+            if target is None or root == target
+        ]
+    for proc in procs:
+        terminate_process_tree(proc)
+
+
 def run_worker(job):
-    result = subprocess.run(
+    root = Path(job["folder"]).resolve().parent
+    proc = subprocess.Popen(
         [sys.executable, "-I", "-X", "utf8", str(ROOT / "scripts/build_paper_index.py")],
-        input=json.dumps(job).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        cwd=ROOT, timeout=1800,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        cwd=ROOT,
+        env=index_subprocess_env(),
+        start_new_session=os.name != "nt",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    if result.returncode:
+    with _WORKERS_LOCK:
+        _ACTIVE_WORKERS[id(proc)] = (root, proc)
+    try:
+        _, stderr = proc.communicate(input=json.dumps(job).encode(), timeout=1800)
+    except subprocess.TimeoutExpired:
+        terminate_process_tree(proc)
+        _reap_process(proc)
+        logger.warning("Index worker timed out after 1800s")
+        raise RuntimeError("Worker timed out") from None
+    except BaseException:
+        terminate_process_tree(proc)
+        _reap_process(proc)
+        raise
+    finally:
+        with _WORKERS_LOCK:
+            _ACTIVE_WORKERS.pop(id(proc), None)
+    if proc.returncode:
         # Avoid logging provider payloads, file contents or secrets.
-        last = result.stderr.decode("utf8", "replace").strip().splitlines()[-1:]
+        last = (stderr or b"").decode("utf8", "replace").strip().splitlines()[-1:]
         kind = last[0].split(":")[0] if last else ""
-        logger.warning("Index worker exit %s (%s)", result.returncode,
+        logger.warning("Index worker exit %s (%s)", proc.returncode,
                        kind if re.fullmatch(r"[A-Za-z_.]{1,100}", kind) else "unknown")
         raise RuntimeError("Worker failed")
 
@@ -127,6 +232,7 @@ def publish(config, version, parent, job, lock):
         logger.warning("Index build %s failed (%s)", version, type(exc).__name__)
         stage = progress(config, version).get("stage", "")
         message = {
+            "config": "向量服务配置不完整，请检查千问向量模型与密钥配置。",
             "copy": "原索引复制或一致性检查失败，请检查存储空间和模型配置。",
             "organize": "切块或图表处理失败，请检查 PDF 和解析结果。",
             "verify": "新索引校验失败，原版本仍可用。",
@@ -135,7 +241,9 @@ def publish(config, version, parent, job, lock):
         with connect(config.catalog_path) as db:
             db.execute("""UPDATE index_builds SET status='failed',error=?
                           WHERE version=? AND status='building'""", (message, version))
-        shutil.rmtree(output, ignore_errors=True)
+        shutil.rmtree(folder(config, version), ignore_errors=True)
+        if output.exists():
+            shutil.rmtree(output, ignore_errors=True)
     finally:
         lock.release()
 
