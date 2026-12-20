@@ -19,6 +19,10 @@ type Health = {
   index_exists: boolean;
   unverified_count: number;
   missing_abstract_count: number;
+  paper_vector_status: "ok" | "missing" | "stale" | "invalid" | "unavailable";
+  paper_vector_count: number;
+  paper_vector_manifest_count: number;
+  paper_vector_stale: boolean;
 };
 
 const controller = new AbortController();
@@ -57,6 +61,7 @@ onBeforeUnmount(() => controller.abort());
         <span v-else-if="health.active_papers">共 {{ health.active_papers }} 篇</span>
         <span v-if="health.unverified_count">{{ health.unverified_count }} 篇书目信息待核实</span>
         <span v-if="health.missing_abstract_count">{{ health.missing_abstract_count }} 篇无摘要</span>
+        <span>论文向量 {{ health.paper_vector_status === "ok" ? `${health.paper_vector_count} 篇` : health.paper_vector_status === "missing" ? "未生成" : "需检查" }}</span>
       </template>
       <span v-else-if="failed">暂时无法读取索引状态。</span>
       <span v-else>正在检查…</span>

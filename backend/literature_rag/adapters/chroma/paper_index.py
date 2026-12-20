@@ -4,10 +4,35 @@ import json
 from math import dist, hypot, isfinite
 from pathlib import Path
 
-from literature_rag.adapters.chroma.vector_store import _finite_distance, _finite_vector
+from literature_rag.adapters.chroma.vector_store import _finite_distance, _finite_vector, chromadb
 from literature_rag.domain.errors import InfrastructureError
 
 MANIFEST = "paper-vectors.json"
+
+
+def paper_collection_health(root):
+    """Return a safe, read-only summary of the optional paper-level collection."""
+    root = Path(root)
+    path = root / MANIFEST
+    result = dict(status='missing', indexed_papers=0, manifest_papers=0, stale=False)
+    if not path.is_file():
+        return result
+    try:
+        manifest = json.loads(path.read_text('utf8'))
+        name = manifest.get('collection')
+        count = manifest.get('count')
+        if manifest.get('version') != 1 or not isinstance(name, str) or type(count) is not int or count < 0:
+            return dict(result, status='invalid', stale=True)
+        result['manifest_papers'] = count
+        client = chromadb.PersistentClient(str(root / 'chroma'))
+        collection = client.get_collection(name=name, embedding_function=None)
+        indexed = collection.count()
+        result['indexed_papers'] = indexed
+        result['stale'] = indexed != count
+        result['status'] = 'ok' if not result['stale'] else 'stale'
+    except Exception:
+        result.update(status='unavailable', stale=True)
+    return result
 
 
 def paper_text(entry):

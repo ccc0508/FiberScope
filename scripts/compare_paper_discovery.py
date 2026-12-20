@@ -64,7 +64,10 @@ class ScoreTape:
                     if type(usage.get(k)) is int and usage[k] >= 0}
             self.records[key] = dict(result, usage=safe or None, source=getattr(self.lookup, 'source', None),
                                      duration_ms=round((perf_counter() - start) * 1000, 3))
-        return self.records[key]['scores']
+        record = self.records[key]
+        if 'error' in record:
+            raise LookupError('Recorded embedding lookup unavailable')
+        return record['scores']
 
 
 def _run(library, catalog, case, mode, tape):

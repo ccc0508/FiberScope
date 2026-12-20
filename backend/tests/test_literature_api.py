@@ -84,7 +84,8 @@ def test_discovery_health_reports_aggregate_index_state(configured):
         'status': 'ok', 'active_papers': 1, 'indexed_papers': 1,
         'missing_count': 0, 'fts5_available': True, 'stale': False, 'version': '',
         'missing_document_ids': [], 'unverified_count': 1, 'missing_abstract_count': 1,
-        'index_exists': True,
+        'index_exists': True, 'paper_vector_status': 'missing', 'paper_vector_count': 0,
+        'paper_vector_manifest_count': 0, 'paper_vector_stale': False,
     }
 
 
