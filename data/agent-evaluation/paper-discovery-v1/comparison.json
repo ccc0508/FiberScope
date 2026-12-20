@@ -1,0 +1,23 @@
+{
+  "version": "paper-discovery-compare-v1",
+  "description": "Extend cases.json without changing its 32-query baseline. The identity group tests bibliographic lookup. Topic labels refer to the eight original PDFs. An empty expected list requires rejection.",
+  "base_identity_ids": ["PD-001","PD-002","PD-003","PD-004","PD-007","PD-009","PD-010","PD-011","PD-012","PD-013","PD-014","PD-015","PD-027","PD-028","PD-030","PD-031"],
+  "cases": [
+    {"id":"PD-033","group":"identity","query":"Morais 2020 fiber","expected":[],"rationale":"The author and publication year conflict even though another paper mentions fiber."},
+    {"id":"PD-034","group":"identity","query":"Li paper 2022","expected":[],"rationale":"Neither of the two 2022 papers has an author named Li."},
+    {"id":"PD-035","group":"identity","query":"fiber","authors":["Morais"],"year":2020,"expected":[],"rationale":"Structured author and year conflict."},
+    {"id":"PD-036","group":"identity","query":"paper","authors":["Li"],"year":2022,"expected":[],"rationale":"A common subject cannot override explicit filters."},
+    {"id":"PD-037","group":"identity","query":"","authors":["Morais","Curto"],"year":2022,"expected":["doc_cec3e2f8b5abaa89"],"rationale":"Both authors and the year match the verified title page."},
+    {"id":"PD-038","group":"identity","query":"","authors":["Li"],"year":2023,"expected":["doc_347aacf900c9ab36"],"rationale":"The year distinguishes Ming Li from Kunpeng Li."},
+    {"id":"PD-039","group":"identity","query":"","authors":["李嘉庆","沈文浩"],"expected":["doc_fc10c27084432887"],"rationale":"Both authors match the Chinese paper."},
+    {"id":"PD-040","group":"identity","query":"","doi":"10.1000/nonexistent-paper","expected":[],"rationale":"A bibliographic filter cannot be silently dropped when browsing."},
+    {"id":"PD-041","group":"topic","query":"PFI 2000 revolutions","expected":["doc_95f63c52fdb78ea6"],"rationale":"The three refining levels were 0, 1000, and 2000 PFI mill revolutions on page 4. 2000 is a condition, not a year."},
+    {"id":"PD-042","group":"topic","query":"2000 转打浆","expected":["doc_95f63c52fdb78ea6"],"rationale":"Chinese paraphrase of the 2000 PFI revolutions condition on page 4."},
+    {"id":"PD-043","group":"topic","query":"复合材料中玄武岩纤维与环氧树脂的拉伸强度预测","expected":["doc_f499d471c51c051a"],"rationale":"Ayaliew studies basalt fiber and epoxy composite strength."},
+    {"id":"PD-044","group":"topic","query":"柔软度和吸水能力的联合建模","expected":["doc_cec3e2f8b5abaa89"],"rationale":"Morais and Curto model tissue softness and water absorption."},
+    {"id":"PD-045","group":"topic","query":"optical reconstruction of pores in bagasse sheets","expected":["doc_fc10c27084432887"],"rationale":"CLSM establishes the structure of blended bagasse sheets."},
+    {"id":"PD-046","group":"topic","query":"细胞壁晶粒尺寸与氢键网络","expected":["doc_0fcf2a50cfa02d21"],"rationale":"Li et al. study cellulose crystallite size and hydrogen bonding."},
+    {"id":"PD-047","group":"topic","query":"海上风电机组轴承故障诊断","expected":[],"rationale":"No offshore wind turbine bearing study."},
+    {"id":"PD-048","group":"topic","query":"perovskite solar cell photovoltaic efficiency","expected":[],"rationale":"No photovoltaic cell study."}
+  ]
+}

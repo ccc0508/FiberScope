@@ -16,6 +16,8 @@ from app.intake_mineru import read_blocks
 from freeze_qa_baseline import backup_database
 from import_paper_collection import digest, prepare_delta, read, save
 from literature_rag.adapters.chroma.evidence_index import EvidenceIndex
+from literature_rag.adapters.chroma.paper_index import MANIFEST, sync_papers
+from literature_rag.application.paper_discovery import _load_entries
 from literature_rag.adapters.chroma.vector_store import ChromaVectorStore
 from literature_rag.adapters.providers.dashscope import DashScopeEmbedder
 from literature_rag.adapters.sqlite.metadata_store import SqliteMetadataStore
@@ -35,6 +37,8 @@ def copy_snapshot(source, output):
         backup_database(source / name, output / name)
     for name in ("structure.json", "source-pages.json", "table-retrieval.json", "visual-retrieval.json"):
         shutil.copyfile(source / name, output / name)
+    if (source / MANIFEST).is_file():
+        shutil.copyfile(source / MANIFEST, output / MANIFEST)
     for manifest, data in (("table-retrieval.json", "table-row-vectors.json"),
                            ("visual-retrieval.json", "visual-vectors.json")):
         if "vector_store" not in read(source / manifest):
@@ -125,7 +129,16 @@ def cached_batch(cache, kind, values, identity, embedder):
     return data["vectors"]
 
 
-def build(source, output, folder, filename, pages, settings, embedder, progress):
+def index_papers(root, catalog, vectors, embedder, cache, progress):
+    identity = dict(provider=vectors.provider, model=vectors.model, dimensions=vectors.dimensions)
+    entries = _load_entries(root, catalog, with_abstracts=True)
+    manifest = sync_papers(vectors, entries,
+                           lambda texts: cached_batch(cache, "papers", texts, identity, embedder), progress)
+    save(root / MANIFEST, manifest)
+    return manifest
+
+
+def build(source, output, folder, filename, pages, settings, embedder, progress, *, catalog=None):
     identity = dict(provider=settings.embedding_provider, model=settings.embedding_model,
                     dimensions=settings.embedding_dimensions)
     pdf = folder / "paper.pdf"
@@ -178,10 +191,18 @@ def build(source, output, folder, filename, pages, settings, embedder, progress)
         manifest["structure_sha256" if kind == "images" else "source_structure_sha256"] = structure_hash
         save(output / manifest_name, manifest)
 
+    if settings.paper_discovery_semantic:
+        manifest = index_papers(output, catalog, vectors, embedder, cache, progress)
+    else:
+        # Never send a new paper to a stale, copied directory collection.
+        (output / MANIFEST).unlink(missing_ok=True)
+        manifest = None
     progress("verify")
     check_snapshot(output, store, identity, vectors)
     summary = dict(sha256=folder.name, chunks=doc["chunks"], rows=doc["table_rows"],
                    images=len(plan["asset_ids"]), warnings=len(plan["warnings"]))
+    if manifest:
+        summary.update(paper_vectors=manifest["count"], paper_embeddings_added=manifest["embedded"])
     save(output / "verified.json", summary)
     return summary
 
@@ -205,7 +226,7 @@ def main():
                                 settings.embedding_api_key.get_secret_value(), settings.embedding_base_url)
 
     build(Path(job["source"]), output, Path(job["folder"]), job["filename"], job["pages"],
-          settings, embedder, progress)
+          settings, embedder, progress, catalog=job.get('catalog'))
 
 
 if __name__ == "__main__":

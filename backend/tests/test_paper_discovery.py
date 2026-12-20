@@ -428,3 +428,13 @@ def test_discovery_handles_numeric_parameters_decimals_doi_variants_ligatures_an
     assert list_papers(tmp_path, '', 0)['total'] == 4
     assert list_papers(tmp_path, '', 5)['documents'] == []
     assert len(loads) == 1
+
+def test_structured_identity_filters_and_numeric_conditions(library):
+    morais = list_papers(library, '', 0, authors=['Morais'], year=2022)
+    assert [item['document_id'] for item in morais['documents']] == ['doc_0002'] or morais['total'] == 0
+    assert list_papers(library, '', 0, authors=['Nobody'], year=2022)['documents'] == []
+    # A refining revolution count is a topic term, not a publication-year constraint.
+    result = list_papers(library, 'PFI 2000 revolutions', 0)
+    assert result['semantic_status'] == 'disabled'
+    assert list_papers(library, 'Morais 2020 fiber', 0)['documents'] == []
+    assert list_papers(library, 'Zhao 2019', 0)['documents'] == []

@@ -189,10 +189,11 @@ def main(body, runtime=None):
 
 
 class DirectoryVectorSearch:
-    """One optional query embedding. Reuse existing body vectors, never return text or citations."""
+    """One query embedding. Legacy snapshots use body vectors until the next publication."""
     def __init__(self, runtime, timeout):
         self.runtime = runtime
         self.timeout = min(timeout, 10)
+        self.source = 'papers' if (runtime.root / 'paper-vectors.json').is_file() else 'chunks'
         self.usage = None
 
     def __call__(self, query):
@@ -201,6 +202,9 @@ class DirectoryVectorSearch:
         embedder, vectors = self.runtime.search_clients()
         vector = embedder.embed_query(query, timeout_seconds=self.timeout)
         self.usage = getattr(embedder, 'last_usage', None)
+        if self.source == 'papers':
+            from literature_rag.adapters.chroma.paper_index import search_papers
+            return search_papers(self.runtime.root, vectors, vector, self.runtime.settings.paper_discovery_min_score)
         matches = {m.chunk_id: m.score for m in vectors.search(vector, 50)
                    if m.score >= self.runtime.settings.paper_discovery_min_score}
         scores = {}
@@ -220,7 +224,10 @@ def _execute(body, runtime):
         semantic = None
         if runtime.settings.paper_discovery_semantic:
             semantic = DirectoryVectorSearch(runtime, request_budget(body))
-        return LiteratureTools(None, runtime.root, runtime.tools_store(), directory_search=semantic).call(
+        from literature_rag.application.directory_page_cache import DirectoryPageCache
+        store = runtime.tools_store()
+        cache = DirectoryPageCache(store.path, body['run_id'], runtime.root, runtime.settings, body['tool_call'])
+        return LiteratureTools(None, runtime.root, store, directory_search=semantic, directory_cache=cache).call(
             body['tool_call'], run_id=body['run_id'], parent_call_id=body.get('parent_call_id'))
     # SQL workers never need vector stores, embedding clients or generation providers.
     if tool in ('describe_experiment_data', 'query_experiment_data'):

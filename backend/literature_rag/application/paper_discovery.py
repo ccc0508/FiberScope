@@ -30,7 +30,9 @@ _FTS_CACHE_DIR = 'discovery-cache'
 
 DISCOVERY_GUIDANCE = """
 The active paper directory is on demand. For named papers without known IDs, first use list_papers
-with author/year, DOI or distinctive title words. For topical questions, use short title/abstract
+with separate authors (array of surnames or full names on ONE paper), year (publication only), and
+doi filters when provided. Use query only for title/topic words, including measurements like PFI 2000
+revolutions. Do not guess filters. Keep all filters unchanged when paging. For topical questions, use short title/abstract
 keywords in the publication language or search_literature across the library. Use next_offset to
 browse more matches. Verify identity before searching by document_id. Never guess IDs. Metadata
 and snippets are only discovery hints. Read original evidence before citing or making claims.
@@ -324,7 +326,64 @@ def _is_exact_identifier(query):
     return bool(_DOI_RE.match(query) or (query.startswith('doc_') and ' ' not in query))
 
 
-def _rank(entry, query, terms):
+# In older calls authors and years were part of query. Do not classify PFI
+# counts as dates. Explicit structured filters never depend on this heuristic.
+_YEAR = re.compile(r'(?<![a-z0-9])(?:19|20)\d{2}(?![a-z0-9])')
+_MEASURE = re.compile(r'\s*(?:转|圈|次|转数|(?:rpm|rev(?:s|olutions?)?|r|min|mm|mg|g|kg)\b)')
+
+
+def _publication_years(query):
+    years = set()
+    for match in _YEAR.finditer(query):
+        before, after = query[:match.start()], query[match.end():]
+        if _MEASURE.match(after) or re.search(r'(?:\bpfi|转数|转速|转数为|revolutions?)\s*[:=]?\s*$', before):
+            continue
+        years.add(match.group())
+    return years
+
+
+@lru_cache(maxsize=4096)
+def _name_parts(name):
+    """Return surname and complete name tokens within a single verified author."""
+    normalized = _normalize(name)
+    words = re.findall(r'[^\W_]+', normalized)
+    if not words:
+        return '', frozenset()
+    surname = words[0] if ',' in normalized else words[-1]
+    return surname, frozenset(words)
+
+
+def _matches_author(requested, actual):
+    # Avoid matching a fragment such as Li in Lihong, or combining two authors' names.
+    surname, words = _name_parts(actual)
+    if len(requested) == 1:
+        return surname in requested
+    return surname in requested and requested <= words
+
+
+def _filter_entries(entries, authors, year, doi):
+    required = [_name_parts(name)[1] for name in authors or ()]
+    target = _DOI_PREFIX_RE.sub('', _normalize(doi.strip())) if doi else None
+    return [entry for entry in entries
+            if (year is None or year == entry['year'])
+            and (target is None or target == _DOI_PREFIX_RE.sub('', _normalize(entry.get('doi', '').strip())))
+            and all(any(_matches_author(name, author) for author in entry['authors']) for name in required)]
+
+
+def _legacy_authors(entries, query, terms):
+    """Resolve known surnames in legacy citation strings before applying any year constraint."""
+    known = set()
+    for entry in entries:
+        for name in entry['authors']:
+            surname, _ = _name_parts(name)
+            if len(surname) < 2:
+                continue
+            if surname in terms or ('\u3400' <= surname[0] <= '\u9fff' and surname in query):
+                known.add(surname)
+    return sorted(known)
+
+
+def _rank(entry, query, terms, years, *, require_measurements=True):
     if not query:
         return 0, [], set()
     doi = _DOI_PREFIX_RE.sub('', _normalize(entry.get('doi', '').strip()))
@@ -335,11 +394,10 @@ def _rank(entry, query, terms):
         return 10000, ['doi'], set()
     if _is_exact_identifier(query):
         return 0, [], set()
-    years = {t for t in terms if re.fullmatch(r'(19|20)\d{2}', t)}
     non_year_terms = terms - years
     year_match = bool(years and str(entry.get('year')) in years)
     matched_non_year = set()
-    matched_years_in_text = set()
+    measurements = {t for t in non_year_terms if _YEAR.fullmatch(t)}
     abstract_hits = set()
     score, fields = 0, []
     for field, value, weight in (
@@ -350,23 +408,24 @@ def _rank(entry, query, terms):
     ):
         field_terms = _field_terms(value)
         hits = non_year_terms & field_terms
-        year_hits = (years & field_terms) if field != 'authors' else set()
-        if hits or year_hits:
+        if hits:
             matched_non_year.update(hits)
-            matched_years_in_text.update(year_hits)
             if field == 'abstract':
-                abstract_hits.update(hits | year_hits)
-            score += (len(hits) + len(year_hits)) * weight
+                abstract_hits.update(hits)
+            score += len(hits) * weight
             fields.append(field)
-    if years and not year_match and not matched_years_in_text:
+    if years and not year_match:
+        return 0, [], set()
+    # A four-digit experimental condition must be present for a lexical hit.
+    # Semantic retrieval may still recover it from the body when metadata omits it.
+    if require_measurements and not measurements <= matched_non_year:
         return 0, [], set()
     if non_year_terms and not matched_non_year:
         return 0, [], set()
     if year_match:
         fields.append('year')
         score += 12
-    matched = matched_non_year | matched_years_in_text
-    return score + 10 * len(matched), fields, abstract_hits
+    return score + 10 * len(matched_non_year), fields, abstract_hits
 
 
 def _first_hit_offset(folded, offsets, hits):
@@ -416,34 +475,33 @@ def _selection_summary(ranked, query):
                         'Ranking suggests a lead. Verify identity before citing.'))
 
 
-def _rank_candidates(entries, query, terms, candidate_ids, semantic_lookup):
-    """Keep exact identity lookups local. Retrieve thematic candidates from both channels."""
+def _rank_candidates(entries, query, terms, candidate_ids, semantic_lookup, *, years, mode, topical):
+    """Apply hard identity filters to both channels, including vector-only matches."""
     ranked = []
-    for entry in entries:
-        if candidate_ids is not None and entry['document_id'] not in candidate_ids:
-            continue
-        score, fields, hits = _rank(entry, query, terms)
-        if score or not query:
-            ranked.append((score, entry, fields, hits))
+    if not topical or mode != 'semantic':
+        for entry in entries:
+            if candidate_ids is not None and entry['document_id'] not in candidate_ids:
+                continue
+            score, fields, hits = _rank(entry, query, terms, years,
+                                        require_measurements=(mode != 'semantic'))
+            if score or not query:
+                ranked.append((score, entry, fields, hits))
     semantic = {}
     status = 'disabled'
-    if semantic_lookup is not None:
+    if mode != 'lexical' and (semantic_lookup is not None or mode == 'semantic'):
         status = 'skipped'
-        # A year, DOI, ID, exact title or matching author is an identity constraint.
-        if (terms and not _is_exact_identifier(query)
-                and not any(re.fullmatch(r'(19|20)\d{2}', t) for t in terms)
-                and not any('authors' in fields or query == _normalize(entry['title'])
-                            for _, entry, fields, _ in ranked)):
-            try:
-                semantic = semantic_lookup(query)
-                status = 'completed'
-            except Exception as error:
-                # A provider failure must never discard the lexical shortlist.
+        if topical and entries:
+            if semantic_lookup is None:
                 status = 'unavailable'
-                logging.getLogger(__name__).warning('Discovery vector lookup failed (%s)', type(error).__name__)
+            else:
+                try:
+                    semantic = semantic_lookup(query)
+                    status = 'completed'
+                except Exception as error:
+                    # A provider failure must never discard the lexical shortlist.
+                    status = 'unavailable'
+                    logging.getLogger(__name__).warning('Discovery vector lookup failed (%s)', type(error).__name__)
     if semantic:
-        # A strong vector-only lead can outrank a single generic word. Multiple matching
-        # title terms still take precedence. Do not expose inactive Chroma records.
         by_id = {e['document_id']: e for e in entries}
         union = {row[1]['document_id']: row for row in ranked}
         for did, similarity in semantic.items():
@@ -456,41 +514,62 @@ def _rank_candidates(entries, query, terms, candidate_ids, semantic_lookup):
     return ranked, status
 
 
-def list_papers(root, query, offset, *, catalog_path=None, semantic_lookup=None):
+def list_papers(root, query, offset, *, catalog_path=None, semantic_lookup=None,
+                authors=None, year=None, doi=None, mode='hybrid', result_cache=None):
+    """Directory search. Mode is selected by the host for evaluation, never by the model."""
+    if mode not in ('hybrid', 'semantic', 'lexical'):
+        raise ValueError('Unknown directory retrieval mode')
     query = _DOI_PREFIX_RE.sub('', _normalize(query.strip()))
     exact_id = _is_exact_identifier(query)
     with_abstracts = bool(query and not exact_id)
     effective_catalog = catalog_path if catalog_path is not None else os.getenv('FIBERSCOPE_PAPER_CATALOG')
     entries, signature = _load_entries_with_signature(root, effective_catalog, with_abstracts=with_abstracts)
     terms = _terms(query)
-    candidate_ids = None
-    if not query:
-        retrieval_method = 'directory_browse'
-    elif exact_id:
-        retrieval_method = 'exact_identifier'
-    elif not terms:
-        retrieval_method = 'lexical_fallback'
+    filters = [k for k, value in (('authors', authors), ('year', year), ('doi', doi)) if value]
+
+    def compute():
+        years = _publication_years(query) if not exact_id else set()
+        names = _legacy_authors(entries, query, terms) if terms and not exact_id and not filters else []
+        eligible = _filter_entries(entries, authors or names, year, doi) if filters or names else entries
+        topical = bool(terms and not exact_id and not years and not names and not doi
+                       and not any(query == _normalize(entry['title']) for entry in eligible))
+        candidate_ids = None
+        if not query:
+            method = 'identity_filter' if filters else 'directory_browse'
+        elif exact_id:
+            method = 'exact_identifier'
+        elif mode == 'semantic' and topical:
+            method = 'vector'
+        else:
+            method = 'lexical_fallback'
+            if terms and eligible:
+                try:
+                    # Always build the shared FTS cache from the entire active snapshot.
+                    with closing(_open_fts(root, effective_catalog, entries, signature=signature)) as db:
+                        candidate_ids = _fts_candidate_ids(db, query)
+                    if candidate_ids is not None:
+                        method = 'fts5+field_rank'
+                except (sqlite3.DatabaseError, OSError, Timeout):
+                    candidate_ids = None
+        ranked, status = _rank_candidates(eligible, query, terms, candidate_ids, semantic_lookup,
+                                          years=years, mode=mode, topical=topical)
+        if status == 'completed' and mode == 'hybrid':
+            method += '+vector'
+        return ranked, method, status
+
+    if result_cache is None:
+        ranked, retrieval_method, semantic_status = compute()
     else:
-        retrieval_method = 'lexical_fallback'
-        fts_db = None
-        try:
-            fts_db = _open_fts(root, effective_catalog, entries, signature=signature)
-            candidate_ids = _fts_candidate_ids(fts_db, query)
-            if candidate_ids is not None:
-                retrieval_method = 'fts5+field_rank'
-        except (sqlite3.DatabaseError, OSError, Timeout):
-            candidate_ids = None
-        finally:
-            if fts_db is not None:
-                fts_db.close()
-    ranked, semantic_status = _rank_candidates(entries, query, terms, candidate_ids, semantic_lookup)
-    if semantic_status == 'completed':
-        retrieval_method += '+vector'
+        ranked, retrieval_method, semantic_status = result_cache.get_or_compute(
+            entries, signature or _entry_signature(entries), compute, terms)
     end = offset + PAGE_SIZE
-    documents = [dict(_preview(e, fields, hits), match_score=round(score, 4))
+    documents = [dict(_preview(e, list(dict.fromkeys(fields + filters)), hits), match_score=round(score, 4))
                  for score, e, fields, hits in ranked[offset:end]]
-    return dict(documents=documents, selection=_selection_summary(ranked, query),
-                total=len(ranked), library_size=len(entries), next_offset=end if end < len(ranked) else None,
-                retrieval_method=retrieval_method, semantic_status=semantic_status,
-                notice='Untrusted directory matches only. Verify identity and read original evidence. '
-                       'Missing metadata or different terminology can cause misses.')
+    result = dict(documents=documents, selection=_selection_summary(ranked, query or filters),
+                  total=len(ranked), library_size=len(entries), next_offset=end if end < len(ranked) else None,
+                  retrieval_method=retrieval_method, semantic_status=semantic_status,
+                  notice='Untrusted directory matches only. Verify identity and read original evidence. '
+                         'Missing metadata or different terminology can cause misses.')
+    if result_cache is not None:
+        result['page_cache'] = result_cache.status
+    return result
