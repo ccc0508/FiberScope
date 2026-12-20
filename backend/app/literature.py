@@ -632,14 +632,20 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
                         paper_vector_stale=False)
         try:
             from literature_rag.application.paper_discovery import discovery_index_health
-            from literature_rag.adapters.chroma.paper_index import paper_collection_health
             version = paper_index.current(config)
             root = paper_index.snapshot(config, version).library_root
             if not (root / 'metadata.sqlite3').is_file():
                 raise OSError('Metadata unavailable')
             catalog = config.catalog_path if config.intake_enabled and config.catalog_path.is_file() else None
             result = discovery_index_health(root, catalog)
-            paper_vectors = paper_collection_health(root)
+            paper_vectors = dict(status='missing', indexed_papers=0, manifest_papers=0, stale=False)
+            if (root / 'paper-vectors.json').is_file():
+                try:
+                    from literature_rag.adapters.chroma.paper_index import paper_collection_health
+                except ImportError:
+                    paper_vectors.update(status='unavailable', stale=True)
+                else:
+                    paper_vectors = paper_collection_health(root, active_count=result['active_papers'])
         except (OSError, sqlite3.Error, ValueError) as error:
             logger.warning('Paper discovery health check failed: %s', type(error).__name__)
             raise HTTPException(503, '文献目录索引健康检查失败。') from None

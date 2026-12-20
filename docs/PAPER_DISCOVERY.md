@@ -27,7 +27,7 @@ RAG_PAPER_DISCOVERY_MIN_SCORE=0.55
 
 - 如需仅使用本地关键词检索，将 `RAG_PAPER_DISCOVERY_SEMANTIC` 设为 `false`。
 - 开启后，主题查询优先复用快照中的论文级 Chroma 集合。新发布的快照会使用题名、摘要和文件名生成 `paper-vectors.json`，把每篇论文表示为一个向量，避免因正文局部提及而误召回。旧快照没有论文级集合时，兼容使用正文块集合并按论文取最高分。每次符合条件的调用会把查询发给向量服务，可能计费，分页结果会在同次运行内缓存。浏览、精确标识符、含年份形式数字的查询以及已匹配的作者或完整题名跳过向量检索。
-- 取最相近的 50 个正文块，按最低相似度过滤，每篇保留最大值，与字段检索按活动论文 ID 合并。最终得分为字段分加上相似度的 20 倍。向量单独命中的论文也可进入候选。权重和阈值尚需用新增论文校准。
+- 新快照取最相近的至多 50 篇论文。旧快照取最相近的至多 50 个正文块，每篇保留最大相似度。两个版本都按最低相似度过滤，再与字段检索按活动论文 ID 合并。最终得分为字段分加上相似度的 20 倍。向量单独命中的论文也可进入候选。权重和阈值尚需用新增论文校准。
 - 查看工具返回的 `semantic_status` 可区分关闭、跳过、成功和不可用。缺少 Chroma 或向量服务异常时保留字段结果。目录发现不触发正文重排，也不会登记引用。
 - Agent 接收的目录与工具文本副本会屏蔽命中规则的可疑指令，原始证据保持不变。Trace 中的 `directory_guard` 和 `source_guard` 按来源、规则统计屏蔽行数。规则无法保证检测所有变体或图片中的文字。
 
@@ -35,7 +35,7 @@ RAG_PAPER_DISCOVERY_MIN_SCORE=0.55
 
 发布提交后，后台预建新快照的目录缓存。开启向量辅助检索时，发布工作进程同时增量生成论文级向量，未变化论文复用已有向量。向量生成失败会使本次索引发布失败并保留旧版本。预建目录缓存失败不会撤销已验证的论文发布。清理历史快照时移除其目录缓存。首次关键词查询会校验索引签名、文档 ID 集合和行数，缺失或重复时尝试重建。精确 ID 查询和浏览仍可独立使用。
 
-在“管理文献”中查看状态，或访问 `GET /api/v1/literature/discovery/health`。检查只读，返回当前快照版本，隐藏磁盘路径，缺失文档 ID 最多展示 20 个。健康状态只反映目录索引，未验证向量服务或问答质量。
+在“管理文献”中查看状态，或访问 `GET /api/v1/literature/discovery/health`。接口返回当前快照版本，隐藏磁盘路径，缺失文档 ID 最多展示 20 个。主状态反映关键词索引。独立的 `paper_vector_status` 检查论文向量集合配置、清单数、实际向量数和活动论文数。旧快照显示未生成，仍可使用正文块向量。该检查不调用外部服务，也不评估向量内容和问答质量。
 
 | 状态 | 处理方式 |
 | --- | --- |
@@ -43,6 +43,17 @@ RAG_PAPER_DISCOVERY_MIN_SCORE=0.55
 | 待生成 | 发布后稍等再刷新，或发起关键词目录查询触发建索引。 |
 | 需检查 | 检查 SQLite 是否支持 FTS5、缓存目录是否可写及后台日志，再用关键词查询复测。 |
 | 未启用或暂无文献 | 检查文献服务配置或发布首篇论文。 |
+
+## 旧快照迁移
+
+如果需要在下次发布前试用论文级向量，可运行以下命令。目标必须是位于源目录之外的新目录，需预留一份快照的空间。脚本从 `backend/.env.literature` 读取配置，仅为新增或文本变化的论文调用向量服务，可能计费。完成后返回论文数、批次、耗时和服务商提供的 Token 用量。脚本不会切换网站正在使用的快照。
+
+```powershell
+python scripts/migrate_paper_vectors.py `
+  .rag-data/index-versions/paper-collection-chroma-v1 `
+  .rag-data/index-versions/paper-collection-discovery-v1 `
+  --catalog .rag-data/paper-intake/catalog.sqlite3
+```
 
 ## 复现目录评测
 
@@ -55,6 +66,17 @@ python scripts/evaluate_paper_discovery.py `
 ```
 
 独立快照可省略 `--catalog`。只跑模拟库可省略 `--library` 和 `--catalog`。报告含本地路径和查询明细，分享前请检查。脚本只测本地目录，不调用模型、向量或重排服务。
+
+要在相同主题上比较关键词、向量和混合检索，可使用扩展题库。首次加 `--live --record` 才调用向量服务，回放不计费。回放要求书目和题集签名一致。服务失败的题目保留在 `excluded_topics`，不参加三组配对比较。报告中的检索耗时与向量服务耗时分开记录。
+
+```powershell
+$library = ".rag-data/index-versions/paper-collection-discovery-v1"
+$catalog = ".rag-data/paper-intake/catalog.sqlite3"
+python scripts/compare_paper_discovery.py --library $library --catalog $catalog `
+  --live --record tmp/paper-scores.json --output tmp/paper-comparison.json
+python scripts/compare_paper_discovery.py --library $library --catalog $catalog `
+  --replay tmp/paper-scores.json --output tmp/paper-replay.json
+```
 
 同机对照 `c9ffe1e` 和本次改动。八篇论文使用 [32 条目录查询](../data/agent-evaluation/paper-discovery-v1/cases.json)，含 27 条正例（其中 6 条多篇）和 5 条无匹配查询。两版返回的首屏 ID 及顺序完全一致。正例 Top-1 命中 27/27，平均 Recall@5 为 100%，平均 Precision@5 为 76.36%（按实际返回数，最多五项）。无匹配查询均返回空列表。指标仅衡量论文发现，无法据此推断正文召回或最终回答准确率。扩库时应更新相关论文标注及负例。
 

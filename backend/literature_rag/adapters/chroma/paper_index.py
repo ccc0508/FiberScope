@@ -10,8 +10,8 @@ from literature_rag.domain.errors import InfrastructureError
 MANIFEST = "paper-vectors.json"
 
 
-def paper_collection_health(root):
-    """Return a safe, read-only summary of the optional paper-level collection."""
+def paper_collection_health(root, *, active_count=None):
+    """Inspect an existing directory collection without creating a missing database."""
     root = Path(root)
     path = root / MANIFEST
     result = dict(status='missing', indexed_papers=0, manifest_papers=0, stale=False)
@@ -21,14 +21,23 @@ def paper_collection_health(root):
         manifest = json.loads(path.read_text('utf8'))
         name = manifest.get('collection')
         count = manifest.get('count')
-        if manifest.get('version') != 1 or not isinstance(name, str) or type(count) is not int or count < 0:
+        if (manifest.get('version') != 1 or not isinstance(name, str) or not name.startswith('papers_')
+                or type(count) is not int or count < 1):
             return dict(result, status='invalid', stale=True)
         result['manifest_papers'] = count
-        client = chromadb.PersistentClient(str(root / 'chroma'))
-        collection = client.get_collection(name=name, embedding_function=None)
-        indexed = collection.count()
+        if not (root / 'chroma' / 'chroma.sqlite3').is_file():
+            return dict(result, status='unavailable', stale=True)
+        with chromadb.PersistentClient(str(root / 'chroma')) as client:
+            collection = client.get_collection(name=name, embedding_function=None)
+            metadata = collection.metadata or {}
+            fingerprint = metadata.get('fingerprint')
+            if (metadata.get('kind') != 'papers' or metadata.get('version') != 1
+                    or not isinstance(fingerprint, str) or name != 'papers_' + fingerprint[:12]
+                    or collection.configuration['hnsw']['space'] != 'cosine'):
+                return dict(result, status='invalid', stale=True)
+            indexed = collection.count()
         result['indexed_papers'] = indexed
-        result['stale'] = indexed != count
+        result['stale'] = indexed != count or (active_count is not None and indexed != active_count)
         result['status'] = 'ok' if not result['stale'] else 'stale'
     except Exception:
         result.update(status='unavailable', stale=True)

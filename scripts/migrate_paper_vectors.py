@@ -47,26 +47,32 @@ def migrate(source: Path, output: Path, *, catalog: Path | None = None,
                     dimensions=settings.embedding_dimensions)
     started = perf_counter()
     usage = []
+    # Claim this path before entering the cleanup block. A competing process
+    # that creates it first owns it, even if our earlier existence check passed.
+    output.mkdir(parents=True, exist_ok=False)
     try:
         # Copy SQLite through the online backup API so committed WAL pages are
         # included without ever opening the source in write mode.
-        shutil.copytree(source, output, ignore=shutil.ignore_patterns("*.sqlite3", "*-wal", "*-shm", "*.lock"))
+        shutil.copytree(source, output, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("*.sqlite3", "*-wal", "*-shm", "*.lock", MANIFEST))
         backup_database(source / "metadata.sqlite3", output / "metadata.sqlite3")
         backup_database(source / "chroma/chroma.sqlite3", output / "chroma/chroma.sqlite3")
-        store = ChromaVectorStore(output / "chroma", **identity)
         entries = _load_entries(output, catalog, with_abstracts=True)
         if not entries:
-            raise ValueError("source has no active verified papers")
+            raise ValueError("source has no active papers")
+
         def embed(values):
             vectors = embedder.embed_documents(values)
-            if embedder.last_usage:
-                usage.append(embedder.last_usage)
+            usage.append({"usage": embedder.last_usage})
             return vectors
+
         embedder = DashScopeEmbedder(settings.embedding_model, settings.embedding_dimensions,
                                     settings.embedding_api_key.get_secret_value(),
                                     settings.embedding_base_url)
         try:
-            manifest = sync_papers(store, entries, embed, lambda *_: None)
+            store = ChromaVectorStore(output / "chroma", **identity)
+            with store.client:
+                manifest = sync_papers(store, entries, embed, lambda *_: None)
         finally:
             with suppress(Exception):
                 embedder.client.close()

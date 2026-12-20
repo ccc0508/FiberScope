@@ -43,17 +43,46 @@ class FakeEmbedder:
         return [[1.0] + [0.0] * 7 for _ in values]
 
 
-def test_migration_writes_new_snapshot_without_touching_source(tmp_path, monkeypatch):
-    source, catalog = snapshot(tmp_path)
-    settings = SimpleNamespace(embedding_provider='dashscope', embedding_model='qwen3-vl-embedding',
-                               embedding_dimensions=8, embedding_api_key=SecretStr('secret'),
-                               embedding_base_url='https://dashscope.aliyuncs.com/api/v1')
+@pytest.fixture
+def settings(monkeypatch):
     monkeypatch.setattr(migrate_paper_vectors, 'DashScopeEmbedder', FakeEmbedder)
+    return SimpleNamespace(embedding_provider='dashscope', embedding_model='qwen3-vl-embedding',
+                           embedding_dimensions=8, embedding_api_key=SecretStr('secret'),
+                           embedding_base_url='https://dashscope.aliyuncs.com/api/v1')
+
+
+def test_migration_writes_new_snapshot_without_touching_source(tmp_path, settings):
+    source, catalog = snapshot(tmp_path)
     before = (source / 'metadata.sqlite3').read_bytes()
     result = migrate_paper_vectors.migrate(source, tmp_path / 'output', catalog=catalog, settings=settings)
     assert result['status'] == 'ready' and result['papers'] == result['embedded'] == 1
+    assert result['embedding_batches'] == 1
+    assert result['embedding_usage'] == {'input_tokens': 2, 'total_tokens': 2}
     assert (tmp_path / 'output' / 'paper-vectors.json').is_file()
     assert (source / 'metadata.sqlite3').read_bytes() == before
+    reused = migrate_paper_vectors.migrate(tmp_path / 'output', tmp_path / 'reused',
+                                           catalog=catalog, settings=settings)
+    assert reused['embedded'] == reused['embedding_batches'] == 0
+
+
+def test_migration_cleans_up_its_failed_copy_only(tmp_path, settings, monkeypatch):
+    source, catalog = snapshot(tmp_path)
+    output = tmp_path / 'failed'
+
+    def broken(self, values):
+        raise RuntimeError('embedding unavailable')
+
+    monkeypatch.setattr(FakeEmbedder, 'embed_documents', broken)
+    with pytest.raises(RuntimeError, match='embedding unavailable'):
+        migrate_paper_vectors.migrate(source, output, catalog=catalog, settings=settings)
+    assert not output.exists()
+    assert (source / 'metadata.sqlite3').is_file()
+    output.mkdir()
+    marker = output / 'existing.txt'
+    marker.write_text('existing', encoding='utf8')
+    with pytest.raises(FileExistsError):
+        migrate_paper_vectors.migrate(source, output, catalog=catalog, settings=settings)
+    assert marker.read_text('utf8') == 'existing'
 
 
 def test_migration_rejects_nested_destination(tmp_path):
