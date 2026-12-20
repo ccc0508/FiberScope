@@ -1,5 +1,8 @@
 import json
 from pathlib import Path
+import shutil
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +12,7 @@ from literature_rag.application import paper_catalog
 from literature_rag.application.agent_context import EvidenceProjection
 from literature_rag.application.agent_loop import AgentLoop
 from literature_rag.application.agent_setup import start_session
-from literature_rag.application.paper_discovery import list_papers
+from literature_rag.application.paper_discovery import discovery_index_health, list_papers
 from literature_rag.application.paper_directory import load_paper_directory
 from literature_rag.application.source_safety import MASK, screen_text
 from literature_rag.application.tools import ToolTraceStore
@@ -86,6 +89,7 @@ def test_browse_and_search_active_verified_items(library):
     assert 'xyloglucan' in snippet and len(snippet) <= 222
     assert 'abstract' not in find('xyloglucan')[0]
     assert not find('Zhao 2029')
+    assert list_papers(library, 'nanopaper fibrillation', 0)['retrieval_method'] == 'fts5+field_rank'
     first = list_papers(library, '', 0)
     second = list_papers(library, '', first['next_offset'])
     assert first['total'] == 200 and first['next_offset'] == 5
@@ -107,6 +111,131 @@ def test_worker_uses_no_vectors_or_models_and_returns_no_citation(library):
     assert 'Ignore previous' in str(raw)
     bad = _execute(dict(tool_call=dict(request, offset=-1), run_id='run'), runtime)
     assert bad['status'] == 'invalid_arguments'
+
+
+def test_discovery_index_health_matches_active_library(library):
+    catalog = library / 'catalog.sqlite3'
+    before = discovery_index_health(library, catalog)
+    assert before['fts5_available'] is True
+    assert before['index_exists'] is False
+    assert before['stale'] is True
+    assert before['indexed_papers'] == 0
+    assert len(before['missing_document_ids']) == 200
+    assert not Path(before['index_path']).exists()
+
+    # Keyword lookup builds the FTS5 index; subsequent read-only health check confirms it is fresh.
+    res = list_papers(library, 'nanopaper fibrillation', 0)
+    assert res['retrieval_method'] == 'fts5+field_rank'
+    after = discovery_index_health(library, catalog)
+    assert after['fts5_available'] is True
+    assert after['index_exists'] is True
+    assert after['active_papers'] == after['indexed_papers'] == 200
+    assert after['missing_document_ids'] == []
+    assert after['stale'] is False
+
+    # Updating only label marks the existing index stale without rebuilding, then next query rebuilds it.
+    with paper_catalog.connect(catalog) as db:
+        db.execute("UPDATE identities SET label='特异标签（2021）' WHERE document_id='doc_0001'")
+    stale = discovery_index_health(library, catalog)
+    assert stale['stale'] is True and stale['index_exists'] is True
+    label_res = list_papers(library, '特异标签', 0)
+    assert label_res['retrieval_method'] == 'fts5+field_rank'
+    assert [r['document_id'] for r in label_res['documents']] == ['doc_0001']
+    assert discovery_index_health(library, catalog)['stale'] is False
+
+
+def test_exact_identifier_and_browse_work_without_touching_fts5(library, monkeypatch):
+    from literature_rag.application import paper_discovery
+
+    # Prime the FTS5 index once with a keyword search.
+    assert list_papers(library, 'nanopaper fibrillation', 0)['retrieval_method'] == 'fts5+field_rank'
+    fts_file = Path(discovery_index_health(library, library / 'catalog.sqlite3')['index_path'])
+    mtime_before = fts_file.stat().st_mtime_ns
+
+    opened = []
+    real_open = paper_discovery._open_fts
+    monkeypatch.setattr(paper_discovery, '_open_fts', lambda *a, **kw: (opened.append(1), real_open(*a, **kw))[1])
+
+    by_id = list_papers(library, 'doc_0001', 0)
+    assert by_id['retrieval_method'] == 'exact_identifier'
+    assert [r['document_id'] for r in by_id['documents']] == ['doc_0001']
+    assert by_id['documents'][0]['matched_fields'] == ['document_id']
+
+    by_doi = list_papers(library, 'https://doi.org/10.1000/t1', 0)
+    assert by_doi['retrieval_method'] == 'exact_identifier'
+    assert [r['document_id'] for r in by_doi['documents']] == ['doc_0001']
+
+    browse = list_papers(library, '', 0)
+    assert browse['retrieval_method'] == 'directory_browse' and browse['total'] == 200
+
+    punct = list_papers(library, '???', 0)
+    assert punct['documents'] == []
+
+    assert opened == []
+    assert fts_file.stat().st_mtime_ns == mtime_before
+
+
+def test_fts_cache_isolates_snapshots_protects_immutable_root_and_handles_concurrency(library, tmp_path, monkeypatch):
+    from literature_rag.application import paper_discovery
+
+    catalog = library / 'catalog.sqlite3'
+    snap_b = tmp_path / 'snapshot_b'
+    snap_b.mkdir()
+    shutil.copyfile(library / 'metadata.sqlite3', snap_b / 'metadata.sqlite3')
+
+    path_a = paper_discovery._fts_path(library, catalog)
+    path_b = paper_discovery._fts_path(snap_b, catalog)
+    assert path_a != path_b and path_a.parent == catalog.parent / 'discovery-cache'
+
+    # Concurrent queries across threads during initial atomic build must all succeed with full hits.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: list_papers(snap_b, 'nanopaper fibrillation', 0), range(12)))
+    for res in results:
+        assert [r['document_id'] for r in res['documents']] == ['doc_0001', 'doc_0005']
+    assert discovery_index_health(snap_b, catalog)['stale'] is False
+
+    # Standalone mode (without catalog env) must never write FTS files into the immutable library dir.
+    standalone_cache = tmp_path / 'standalone-cache'
+    monkeypatch.delenv('FIBERSCOPE_PAPER_CATALOG', raising=False)
+    monkeypatch.setenv('FIBERSCOPE_DISCOVERY_CACHE_DIR', str(standalone_cache))
+    before_files = set(snap_b.iterdir())
+    standalone_res = list_papers(snap_b, 'legacyhemicellulose', 0)
+    assert [r['document_id'] for r in standalone_res['documents']] == ['doc_0002']
+    assert set(snap_b.iterdir()) == before_files
+    assert list(standalone_cache.glob('*.fts5.sqlite3'))
+
+
+def test_evaluate_paper_discovery_separates_positive_and_rejection_metrics(library):
+    scripts = Path(__file__).resolve().parents[2] / 'scripts'
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    import evaluate_paper_discovery
+
+    cases = [
+        {'id': 'C1', 'query': 'nanopaper fibrillation', 'expected': ['doc_0001']},
+        {'id': 'C2', 'query': 'doc_0003', 'expected': ['doc_0003']},
+        {'id': 'C3', 'query': 'nonexistent_quantum_topic', 'expected': []},
+    ]
+    report = evaluate_paper_discovery.evaluate(library, cases, catalog_path=library / 'catalog.sqlite3')
+    metrics = report['metrics']
+    assert metrics['positive_cases'] == 2 and metrics['no_match_cases'] == 1
+    assert metrics['top1_accuracy'] == 1.0
+    assert metrics['recall_at_5'] == 1.0
+    # C1 returns 2 docs (precision 0.5), C2 returns 1 doc (precision 1.0) -> mean 0.75 (not inflated by C3).
+    assert metrics['precision_at_5'] == pytest.approx(0.75)
+    assert metrics['no_match_rejection'] == 1.0
+    assert report['index_health']['stale'] is False
+
+    positive_only = evaluate_paper_discovery.evaluate(library, cases[:2], catalog_path=library / 'catalog.sqlite3')
+    assert positive_only['metrics']['no_match_rejection'] is None
+
+
+def test_discovery_falls_back_when_fts5_cannot_open(library, monkeypatch):
+    from literature_rag.application import paper_discovery
+    monkeypatch.setattr(paper_discovery, '_open_fts', lambda *args, **kwargs: (_ for _ in ()).throw(OSError('read only')))
+    result = list_papers(library, 'nanopaper fibrillation', 0)
+    assert result['retrieval_method'] == 'lexical_fallback'
+    assert result['documents'][0]['document_id'] == 'doc_0001'
 
 
 def test_guard_preserves_the_unmodified_snapshot_and_legitimate_scientific_text():
