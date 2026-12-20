@@ -12,6 +12,7 @@ from time import perf_counter
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'backend'))
 from literature_rag.application.paper_discovery import list_papers, _load_entries_with_signature
+from literature_rag.config import PAPER_DISCOVERY_MIN_SCORE, PAPER_DISCOVERY_RELAXED_SCORE
 from literature_rag.diagnostics import combined_usage
 
 if __package__:
@@ -38,7 +39,12 @@ def load_cases(folder=DEFAULT_CASES):
 
 class ScoreTape:
     """Call the real lookup once per normalized query. Offline misses fail closed."""
-    def __init__(self, lookup=None, records=None):
+    def __init__(self, lookup=None, records=None, *, config=None):
+        config = config or {}
+        self.threshold = config.get('threshold', PAPER_DISCOVERY_MIN_SCORE)
+        # Older recordings contain only the scores above their original cutoff.
+        self.relaxed_threshold = config.get('relaxed_threshold', self.threshold if 'threshold' in config
+                                            else PAPER_DISCOVERY_RELAXED_SCORE)
         self.lookup = lookup
         self.records = {} if records is None else records
         self.calls = 0
@@ -84,7 +90,8 @@ def _run(library, catalog, case, mode, tape):
     return dict(returned=ids, precision_at_5=hits / max(len(ids), 1) if expected else None,
                 recall_at_5=hits / len(expected) if expected else None, rr_at_5=rr if expected else None,
                 elapsed_ms=elapsed, semantic_status=result['semantic_status'], lookup_keys=tape.keys.copy(),
-                retrieval_method=result['retrieval_method'], selection=result['selection']['status'])
+                retrieval_method=result['retrieval_method'], selection=result['selection']['status'],
+                fallback=result.get('fallback'))
 
 
 def metrics(rows):
@@ -114,7 +121,8 @@ def compare(library, cases, catalog=None, *, lookup=None, replay=None, config=No
                    cases_hash=sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest())
     if replay is not None and replay.get('context') != context:
         raise ValueError('Recording does not match this paper directory and case set')
-    tape = ScoreTape(lookup, replay['records'] if replay is not None else None)
+    config = (replay or {}).get('config', config)
+    tape = ScoreTape(lookup, replay['records'] if replay is not None else None, config=config)
     source = 'live' if lookup is not None else 'replay' if replay is not None else 'local'
     # Warm FTS before either baseline or paired measurement.
     list_papers(library, 'warmup', 0, catalog_path=catalog, mode='lexical')
@@ -136,7 +144,7 @@ def compare(library, cases, catalog=None, *, lookup=None, replay=None, config=No
               all(r['results'][m]['semantic_status'] == 'completed' for m in ('semantic', 'hybrid'))]
     records = list(tape.records.values())
     times = [r['duration_ms'] for r in records]
-    return dict(context=context, source=source, cases=rows, config=(replay or {}).get('config', config),
+    return dict(context=context, source=source, cases=rows, config=config,
                 identity=metrics([r['results']['lexical'] for r in rows if r['case']['group'] == 'identity']),
                 lexical_topics=metrics([r['results']['lexical'] for r in topics]),
                 paired_topics={m: metrics([r['results'][m] for r in paired]) for m in MODES},
@@ -165,7 +173,8 @@ def live_lookup(library):
                 raise ValueError('No embedding API key configured')
             yield DirectoryVectorSearch(runtime, 10), dict(
                 provider=settings.embedding_provider, model=settings.embedding_model,
-                dimensions=settings.embedding_dimensions, threshold=settings.paper_discovery_min_score)
+                dimensions=settings.embedding_dimensions, threshold=settings.paper_discovery_min_score,
+                relaxed_threshold=settings.paper_discovery_relaxed_score, score_scope='raw_shortlist')
         finally:
             runtime.close()
 

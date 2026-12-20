@@ -191,9 +191,12 @@ def main(body, runtime=None):
 class DirectoryVectorSearch:
     """One query embedding. Legacy snapshots use body vectors until the next publication."""
     def __init__(self, runtime, timeout):
+        from literature_rag.config import PAPER_DISCOVERY_RELAXED_SCORE
         self.runtime = runtime
         self.timeout = min(timeout, 10)
         self.source = 'papers' if (runtime.root / 'paper-vectors.json').is_file() else 'chunks'
+        self.threshold = runtime.settings.paper_discovery_min_score
+        self.relaxed_threshold = getattr(runtime.settings, 'paper_discovery_relaxed_score', PAPER_DISCOVERY_RELAXED_SCORE)
         self.usage = None
 
     def __call__(self, query):
@@ -204,9 +207,10 @@ class DirectoryVectorSearch:
         self.usage = getattr(embedder, 'last_usage', None)
         if self.source == 'papers':
             from literature_rag.adapters.chroma.paper_index import search_papers
-            return search_papers(self.runtime.root, vectors, vector, self.runtime.settings.paper_discovery_min_score)
-        matches = {m.chunk_id: m.score for m in vectors.search(vector, 50)
-                   if m.score >= self.runtime.settings.paper_discovery_min_score}
+            # Thresholds apply after identity filtering and lexical lookup. Keep
+            # the same raw shortlist for both passes and offline comparisons.
+            return search_papers(self.runtime.root, vectors, vector, 0.0)
+        matches = {m.chunk_id: m.score for m in vectors.search(vector, 50)}
         scores = {}
         if matches:
             for chunk in self.runtime.metadata.get_chunks(list(matches)):

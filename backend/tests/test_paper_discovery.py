@@ -266,9 +266,55 @@ def test_directory_disambiguation_and_vector_union(library):
     assert next(i for i in result['documents'] if i['document_id'] == 'doc_0003')['matched_fields'] == ['semantic']
 
 
+def test_only_empty_union_uses_one_relaxed_lead_and_reuses_scores(library):
+    queries = []
+    def semantic(q):
+        queries.append(q)
+        return {'doc_0003': .44, 'doc_0002': .59, 'doc_0001': .59, 'doc_0200': .99}
+
+    weak = list_papers(library, 'newterm', 0, semantic_lookup=semantic)
+    assert queries == ['newterm']
+    assert weak['selection']['status'] == 'low_confidence'
+    assert weak['total'] == 1 and not weak['next_offset'] and 'fallback' not in weak
+    assert weak['documents'][0]['document_id'] == 'doc_0001'
+    assert weak['documents'][0]['matched_fields'] == ['semantic_relaxed']
+    # The only eligible paper meets the inclusive floor. A higher scoring other author cannot win.
+    filtered = list_papers(library, 'newterm', 0, authors=['Doe'], year=2023, semantic_lookup=semantic)
+    assert [d['document_id'] for d in filtered['documents']] == ['doc_0003']
+    strong = list_papers(library, 'newterm', 0, semantic_lookup=lambda q: {'doc_0001': .60, 'doc_0002': .59})
+    assert strong['selection']['status'] == 'unique'
+    assert [d['document_id'] for d in strong['documents']] == ['doc_0001']
+    lexical = list_papers(library, 'nanopaper', 0, semantic_lookup=semantic)
+    assert {d['document_id'] for d in lexical['documents']} == {'doc_0001', 'doc_0005'}
+    assert lexical['documents'] == list_papers(library, 'nanopaper', 0, mode='lexical')['documents']
+    pure = list_papers(library, 'newterm', 0, semantic_lookup=semantic, mode='semantic')
+    assert pure['documents'] == [] and 'fallback' not in pure
+
+
+def test_body_search_is_only_a_hint_for_unscoped_topic_miss(library):
+    calls = []
+    def lookup(q):
+        calls.append(q)
+        return {'doc_0002': .43999}
+
+    result = list_papers(library, 'PFI 2000 revolutions', 0, semantic_lookup=lookup)
+    assert result['selection']['status'] == 'no_match' and not result['documents']
+    assert result['fallback']['recommended_tool'] == 'search_literature'
+    assert result['fallback']['scope'] == 'full_library' and result['fallback']['omit_document_id']
+    assert len(calls) == 1
+    for query, filters in (('', {}), ('doc_missing', {}), ('10.1000/missing', {}), ('Zhao 2029', {}),
+                           ('newterm', {'year': 2022}), ('newterm', {'authors': ['Nobody']}),
+                           ('newterm', {'doi': '10.1000/doi'})):
+        assert 'fallback' not in list_papers(library, query, 0, semantic_lookup=lookup, **filters)
+    assert 'fallback' not in list_papers(library, 'nanopaper', 5, semantic_lookup=lookup)
+    assert 'fallback' not in list_papers(library, 'newterm', 0, mode='lexical')
+    assert 'fallback' in list_papers(library, 'newterm', 0)
+
+
 def test_worker_default_semantic_search_uses_one_embedding_and_filters_scores(library, monkeypatch):
     monkeypatch.delenv('RAG_PAPER_DISCOVERY_SEMANTIC', raising=False)
     monkeypatch.delenv('RAG_PAPER_DISCOVERY_MIN_SCORE', raising=False)
+    monkeypatch.delenv('RAG_PAPER_DISCOVERY_RELAXED_SCORE', raising=False)
     calls = []
 
     def embed(text, **kwargs):
@@ -292,6 +338,15 @@ def test_worker_default_semantic_search_uses_one_embedding_and_filters_scores(li
     assert calls == ['unrelatedword'] and raw['citation_records'] == []
     assert [d['document_id'] for d in raw['documents']] == ['doc_0003']
     assert raw['documents'][0]['match_score'] == 16
+    hits[:] = [SimpleNamespace(chunk_id=1, score=.45)]
+    relaxed = _execute(dict(tool_call=dict(request, query='anotherterm'), run_id='run'), runtime)['result']
+    assert relaxed['selection']['status'] == 'low_confidence' and not relaxed['citation_records']
+    hits[:] = [SimpleNamespace(chunk_id=1, score=.43)]
+    empty = _execute(dict(tool_call=dict(request, query='emptyterm'), run_id='run'), runtime)
+    projected = EvidenceProjection().project(empty)['result']
+    assert projected['fallback']['recommended_tool'] == 'search_literature'
+    assert not empty['result']['citation_records'] and not projected['documents']
+    assert calls == ['unrelatedword', 'anotherterm', 'emptyterm']
     runtime.search_clients = lambda: (_ for _ in ()).throw(OSError('private provider detail'))
     raw = _execute(dict(tool_call=dict(request, query='nanopaper'), run_id='run'), runtime)['result']
     assert raw['semantic_status'] == 'unavailable' and raw['documents'][0]['document_id'] == 'doc_0001'

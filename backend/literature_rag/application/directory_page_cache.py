@@ -12,7 +12,7 @@ TTL_SECONDS = 600
 MAX_ROWS = 128
 MAX_BYTES = 256 * 1024
 _SETTINGS = ('embedding_provider', 'embedding_model', 'embedding_dimensions', 'embedding_base_url',
-             'paper_discovery_semantic', 'paper_discovery_min_score')
+             'paper_discovery_semantic', 'paper_discovery_min_score', 'paper_discovery_relaxed_score')
 
 
 class DirectoryPageCache:
@@ -33,7 +33,7 @@ class DirectoryPageCache:
             vectors = (info.st_mtime_ns, info.st_size)
         except FileNotFoundError:
             vectors = None
-        scope = ('v1', str(self.root.resolve()), signature, vectors, self.scope)
+        scope = ('v2', str(self.root.resolve()), signature, vectors, self.scope)
         return sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
 
     def _read(self, key, entries, terms):

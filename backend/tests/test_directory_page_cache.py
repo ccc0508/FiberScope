@@ -14,10 +14,11 @@ import pytest
 from literature_rag.application import directory_page_cache as cache, paper_catalog
 
 
-def _cache(tmp_path, *, run='run', root=None, threshold=.55, **request):
+def _cache(tmp_path, *, run='run', root=None, threshold=.60, relaxed=.44, **request):
     return cache.DirectoryPageCache(
         tmp_path / 'traces.sqlite3', run, root or tmp_path,
-        SimpleNamespace(paper_discovery_min_score=threshold), dict(query='privatewords', **request))
+        SimpleNamespace(paper_discovery_min_score=threshold, paper_discovery_relaxed_score=relaxed),
+        dict(query='privatewords', **request))
 
 
 def _read(item, compute, signature='signature'):
@@ -45,6 +46,7 @@ def test_scope_isolation_and_expiration(tmp_path, monkeypatch):
     check('miss', doi='10.1000/xyz')
     check('miss', root=tmp_path/'snapshot2')
     check('miss', threshold=.7)
+    check('miss', relaxed=.43)
     check('miss', signature='updated catalog')
     check('miss')  # initial row was evicted
     check('hit')

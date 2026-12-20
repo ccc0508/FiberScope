@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from filelock import FileLock, Timeout
 
+from literature_rag.config import PAPER_DISCOVERY_MIN_SCORE, PAPER_DISCOVERY_RELAXED_SCORE
 from .paper_directory import load_paper_directory
 
 PAGE_SIZE = 5
@@ -31,15 +32,23 @@ _FTS_CACHE_DIR = 'discovery-cache'
 DISCOVERY_GUIDANCE = """
 The active paper directory is on demand. For named papers without known IDs, first use list_papers
 with separate authors (array of surnames or full names on ONE paper), year (publication only), and
-doi filters when provided. Use query only for title/topic words, including measurements like PFI 2000
-revolutions. Do not guess filters. Keep all filters unchanged when paging. For topical questions, use short title/abstract
-keywords in the publication language or search_literature across the library. Use next_offset to
+doi filters when provided. Do not guess filters. Keep all filters unchanged when paging. For topic
+discovery, use short title/abstract keywords in the publication language. Use next_offset to
 browse more matches. Verify identity before searching by document_id. Never guess IDs. Metadata
 and snippets are only discovery hints. Read original evidence before citing or making claims.
 If a named paper is ambiguous, narrow by title, co-author, year or DOI. Ask the user to clarify
 when ambiguity remains. Never silently choose the first result. For topical searches compare relevant
 papers. A vector match is a lead, never an author or publication identity check.
-A failed keyword match is not proof of absence. Bind lookups to the relevant literature task.
+Honor a requested directory-first order and exact query: call list_papers and wait for the result.
+Otherwise, for an unnamed paper identified by a measurement, process setting, value or test standard,
+prefer search_literature directly without document_id. For a low_confidence lead, verify the actual
+condition in the original text before relying on it. A directory miss is not proof of absence.
+When fallback recommends a full-library search and the user needs paper evidence, use the same
+task and try search_literature without document_id if budget allows. Keep the critical values and
+units in the query (PFI 2000 revolutions is a condition, not a year). Never drop an identity filter.
+Skip body search for metadata-only requests. If a full-library search already checked this target,
+do not repeat it or enumerate the library to prove absence. If only unrelated passages were found,
+say the search did not find support. Do not claim the entire library lacks it or cite unrelated results.
 """
 
 
@@ -464,6 +473,9 @@ def _selection_summary(ranked, query):
     if not ranked:
         return dict(status='no_match', candidate_ids=[], score_margin=None)
     ids = [item[1]['document_id'] for item in ranked[:3]]
+    if 'semantic_relaxed' in ranked[0][2]:
+        return dict(status='low_confidence', candidate_ids=ids, score_margin=None,
+                    reason='Only a weak vector lead. Verify the requested facts in the original paper.')
     if len(ranked) == 1:
         return dict(status='unique', candidate_ids=ids, score_margin=None)
     margin = ranked[0][0] - ranked[1][0]
@@ -504,11 +516,22 @@ def _rank_candidates(entries, query, terms, candidate_ids, semantic_lookup, *, y
     if semantic:
         by_id = {e['document_id']: e for e in entries}
         union = {row[1]['document_id']: row for row in ranked}
+        threshold = getattr(semantic_lookup, 'threshold', PAPER_DISCOVERY_MIN_SCORE)
+        floor = getattr(semantic_lookup, 'relaxed_threshold', PAPER_DISCOVERY_RELAXED_SCORE)
+        weak = []
         for did, similarity in semantic.items():
             if did not in by_id or not 0 < similarity <= 1:
                 continue
+            if similarity < threshold:
+                if mode == 'hybrid' and similarity >= floor:
+                    weak.append((similarity, did))
+                continue
             lexical, entry, fields, hits = union.get(did, (0, by_id[did], [], set()))
             union[did] = (lexical + 20 * similarity, entry, fields + ['semantic'], hits)
+        # Only relax an entirely empty union, never an empty page or vector branch.
+        if not union and weak:
+            similarity, did = min(weak, key=lambda item: (-item[0], item[1]))
+            union[did] = (20 * similarity, by_id[did], ['semantic_relaxed'], set())
         ranked = list(union.values())
     ranked.sort(key=lambda row: (-row[0], row[1]['document_id']))
     return ranked, status
@@ -526,10 +549,10 @@ def list_papers(root, query, offset, *, catalog_path=None, semantic_lookup=None,
     entries, signature = _load_entries_with_signature(root, effective_catalog, with_abstracts=with_abstracts)
     terms = _terms(query)
     filters = [k for k, value in (('authors', authors), ('year', year), ('doi', doi)) if value]
+    years = _publication_years(query) if not exact_id else set()
+    names = _legacy_authors(entries, query, terms) if terms and not exact_id and not filters else []
 
     def compute():
-        years = _publication_years(query) if not exact_id else set()
-        names = _legacy_authors(entries, query, terms) if terms and not exact_id and not filters else []
         eligible = _filter_entries(entries, authors or names, year, doi) if filters or names else entries
         topical = bool(terms and not exact_id and not years and not names and not doi
                        and not any(query == _normalize(entry['title']) for entry in eligible))
@@ -572,4 +595,10 @@ def list_papers(root, query, offset, *, catalog_path=None, semantic_lookup=None,
                          'Missing metadata or different terminology can cause misses.')
     if result_cache is not None:
         result['page_cache'] = result_cache.status
+    # A routing hint only. The agent owns the next action, budget and evidence registration.
+    if (mode == 'hybrid' and not ranked and offset == 0 and terms and entries
+            and not (filters or exact_id or names or years)):
+        result['fallback'] = dict(recommended_tool='search_literature', scope='full_library',
+                                  reason='No directory match. The requested detail may only appear in the body.',
+                                  omit_document_id=True)
     return result

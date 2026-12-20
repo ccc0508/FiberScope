@@ -52,6 +52,24 @@ def test_cases_have_unique_groups_and_relevance_lists():
     assert all(isinstance(case['expected'], list) for case in cases)
 
 
+def test_replay_uses_recorded_thresholds_without_changing_the_pure_vector_baseline(library):
+    root, catalog = library
+    doc = 'doc_cec3e2f8b5abaa89'
+    cases = [dict(id='topic', group='topic', query='unmatchedword', expected=[doc])]
+    live = compare(root, cases, catalog, lookup=lambda q: {doc: .48},
+                   config={'threshold': .60, 'relaxed_threshold': .44})
+    tape = {k: live[k] for k in ('context', 'config', 'records')}
+    replay = compare(root, cases, catalog, replay=tape)
+    results = replay['cases'][0]['results']
+    assert live['vector']['calls'] == 1 and replay['vector']['calls'] == 0
+    assert results['hybrid']['selection'] == 'low_confidence'
+    assert results['hybrid']['returned'] == [doc]
+    assert results['semantic']['returned'] == []
+    tape['config']['relaxed_threshold'] = .50
+    stricter = compare(root, cases, catalog, replay=tape)['cases'][0]['results']['hybrid']
+    assert not stricter['returned'] and stricter['fallback']['scope'] == 'full_library'
+
+
 def test_score_tape_does_not_export_provider_error_text():
     def broken(_):
         raise RuntimeError('secret provider response')
