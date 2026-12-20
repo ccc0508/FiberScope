@@ -14,7 +14,8 @@ BODY_TABLE_VERSION = 'unified-scientific-table-context-v3'
 
 
 class TableRelations:
-    def __init__(self, manifest: dict, metadata, vectors: dict | None = None):
+    def __init__(self, manifest: dict, metadata, vectors: dict | None = None, *, index=None):
+        self.index = index
         if manifest.get('version') != VERSION:
             raise InfrastructureError('unsupported table evidence manifest')
         self.manifest = manifest
@@ -35,7 +36,8 @@ class TableRelations:
             if sha256(chunks[cid].text.encode()).hexdigest() != checksum or chunks[cid].kind != 'table':
                 raise InfrastructureError('full table differs from sealed row index')
         for row in self.rows:
-            if row['parent_chunk_id'] not in expected:
+            if (row['parent_chunk_id'] not in expected or
+                    row.get('document_id') != chunks[row['parent_chunk_id']].document_id):
                 raise InfrastructureError('row has no sealed full-table parent')
         for link in self.links:
             a, b = chunks[link['source_chunk_id']], chunks[link['target_chunk_id']]
@@ -73,11 +75,16 @@ class TableRelations:
         root = Path(root)
         try:
             manifest = json.loads((root/'table-retrieval.json').read_text(encoding='utf-8'))
+            if manifest['embedding'] != dict(provider=provider, model=model, dimensions=dimensions):
+                raise InfrastructureError('row embedding model mismatch')
+            if 'vector_store' in manifest:
+                from literature_rag.adapters.chroma.evidence_index import EvidenceIndex
+                index = EvidenceIndex(root, 'table_rows', manifest['embedding'], manifest['rows'],
+                                      manifest['vector_store'])
+                return cls(manifest, metadata, index=index)
             payload = (root/'table-row-vectors.json').read_bytes()
             if sha256(payload).hexdigest() != manifest['row_vectors_sha256']:
                 raise InfrastructureError('row embedding checksum mismatch')
-            if manifest['embedding'] != dict(provider=provider, model=model, dimensions=dimensions):
-                raise InfrastructureError('row embedding model mismatch')
             rows = json.loads(payload)['rows']
             vectors = {row['id']: row['vector'] for row in rows}
             if len(vectors) != len(rows):
@@ -98,10 +105,18 @@ class TableRelations:
 
 
 class TableVectorSearch:
-    """Same query embedding; exact cosine for the small row sidecar; max-score parent fusion."""
+    """Search row vectors and fuse by the maximum score per full table."""
     def __init__(self, base, relations: TableRelations):
         self.base, self.relations = base, relations
         self.last_diagnostics = {}
+
+    def _legacy_scores(self, query_embedding, norm, document_ids):
+        for row in self.relations.rows:
+            if document_ids is not None and self.relations.chunks[row['parent_chunk_id']].document_id not in document_ids:
+                continue
+            vector = self.relations.vectors[row['id']]
+            score = max(0.,min(1.,fsum(a*b for a,b in zip(query_embedding,vector,strict=True))/(norm*sqrt(fsum(x*x for x in vector)))))
+            yield row['id'], score
 
     def search(self, query_embedding: Sequence[float], top_k: int, *, document_ids=None):
         if len(query_embedding) != self.relations.manifest['embedding']['dimensions'] or any(type(v) not in (int,float) or not isfinite(v) for v in query_embedding):
@@ -112,17 +127,19 @@ class TableVectorSearch:
         base = self.base.search(query_embedding, top_k, **({'document_ids': document_ids} if document_ids is not None else {}))
         parents = {m.chunk_id:m.score for m in base}
         hits = []
-        for row in self.relations.rows:
-            if document_ids is not None and self.relations.chunks[row['parent_chunk_id']].document_id not in document_ids:
-                continue
-            vector = self.relations.vectors[row['id']]
-            score = max(0.,min(1.,fsum(a*b for a,b in zip(query_embedding,vector,strict=True))/(norm*sqrt(fsum(x*x for x in vector)))))
+        if self.relations.index is not None:
+            scores = self.relations.index.search(query_embedding, top_k, document_ids)
+        else:
+            scores = self._legacy_scores(query_embedding, norm, document_ids)
+        for key, score in scores:
+            row = self.relations.by_id[key]
             cid = row['parent_chunk_id']
             parents[cid] = max(score,parents.get(cid,0.))
             hits.append(dict(row_id=row['id'],parent_chunk_id=cid,score=score))
         # Parent deduplication happens before the top50 limit, so 10 rows cannot consume 10 slots.
         candidates = sorted(parents.items(),key=lambda item:(-item[1],item[0]))[:top_k]
         self.last_diagnostics = dict(enabled=True,version=VERSION,base_candidates=len(base),
+            row_backend='chroma' if self.relations.index is not None else 'json',
             row_candidates=len(hits),parent_candidates=len(candidates),
             fusion='maximum cosine per full-table parent; no reranker',
             row_hits=sorted(hits,key=lambda item:(-item['score'],item['row_id'])),
