@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from literature_rag.config import Settings
 from literature_worker import _execute
 from literature_rag.application import paper_catalog
 from literature_rag.application.agent_context import EvidenceProjection
@@ -98,12 +99,14 @@ def test_browse_and_search_active_verified_items(library):
     assert list_papers(library, '', 200)['documents'] == []
 
 
-def test_worker_uses_no_vectors_or_models_and_returns_no_citation(library):
+def test_worker_semantic_opt_out_uses_no_vectors_or_models_and_returns_no_citation(library, monkeypatch):
+    monkeypatch.setenv('RAG_PAPER_DISCOVERY_SEMANTIC', 'false')
     store = ToolTraceStore(library/'tools.sqlite3')
-    runtime = SimpleNamespace(root=library, tools_store=lambda:store)
+    runtime = SimpleNamespace(root=library, tools_store=lambda:store, settings=Settings(_env_file=None))
     request = dict(tool='list_papers', query='invent', reason='find by abstract')
     raw = _execute(dict(tool_call=request, run_id='run'), runtime)
     assert raw['status'] == 'completed'
+    assert raw['result']['semantic_status'] == 'disabled'
     assert raw['result']['citation_records'] == []
     assert 'Ignore previous' in raw['result']['documents'][0]['abstract_excerpt']
     audit = {}
@@ -263,7 +266,9 @@ def test_directory_disambiguation_and_vector_union(library):
     assert next(i for i in result['documents'] if i['document_id'] == 'doc_0003')['matched_fields'] == ['semantic']
 
 
-def test_worker_semantic_search_uses_one_embedding_and_filters_scores(library):
+def test_worker_default_semantic_search_uses_one_embedding_and_filters_scores(library, monkeypatch):
+    monkeypatch.delenv('RAG_PAPER_DISCOVERY_SEMANTIC', raising=False)
+    monkeypatch.delenv('RAG_PAPER_DISCOVERY_MIN_SCORE', raising=False)
     calls = []
 
     def embed(text, **kwargs):
@@ -274,7 +279,7 @@ def test_worker_semantic_search_uses_one_embedding_and_filters_scores(library):
     hits = [SimpleNamespace(chunk_id=i, score=score) for i, score in enumerate([.3, .6, .8])]
     runtime = SimpleNamespace(
         root=library, tools_store=lambda: store,
-        settings=SimpleNamespace(paper_discovery_semantic=True, paper_discovery_min_score=.55),
+        settings=Settings(_env_file=None),
         metadata=SimpleNamespace(get_chunks=lambda ids: [
             SimpleNamespace(id=i, document_id='doc_0001' if i == 0 else 'doc_0003') for i in ids]),
         search_clients=lambda: (SimpleNamespace(embed_query=embed), SimpleNamespace(search=lambda *_: hits)))

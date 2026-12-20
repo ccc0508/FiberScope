@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Path(".rag-data")
-    paper_discovery_semantic: bool = False
+    paper_discovery_semantic: bool = True
     paper_discovery_min_score: float = Field(default=0.55, ge=0, le=1, allow_inf_nan=False)
     paper_directory_limit: int = Field(default=20, ge=0)
     chunk_size: int = Field(default=1200, gt=0)

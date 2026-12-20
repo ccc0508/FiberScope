@@ -214,11 +214,11 @@ def _execute(body, runtime):
     from time import perf_counter
     worker_started=perf_counter()
     tool = body.get('tool_call', {}).get('tool')
-    # Semantic discovery is server-controlled. The default only needs local metadata.
+    # The server controls semantic discovery. Tool arguments cannot override the setting.
     if tool == 'list_papers':
         from literature_rag.application.tools import LiteratureTools
         semantic = None
-        if getattr(getattr(runtime, 'settings', None), 'paper_discovery_semantic', False):
+        if runtime.settings.paper_discovery_semantic:
             semantic = DirectoryVectorSearch(runtime, request_budget(body))
         return LiteratureTools(None, runtime.root, runtime.tools_store(), directory_search=semantic).call(
             body['tool_call'], run_id=body['run_id'], parent_call_id=body.get('parent_call_id'))
