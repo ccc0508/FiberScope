@@ -2,6 +2,7 @@
 from collections import Counter
 from hashlib import sha256
 from math import dist, hypot, isfinite
+from pathlib import Path
 from struct import pack
 
 from literature_rag.adapters.chroma.vector_store import chromadb, _finite_distance, _finite_vector
@@ -40,12 +41,17 @@ class EvidenceIndex:
     """Open only declared collections. Never create a missing index on a read."""
 
     def __init__(self, root, kind, identity, entries, declaration):
+        root = Path(root).resolve()
         name = _name(kind, identity)
         if declaration != {"backend": "chroma-v1", "collection": name}:
             raise InfrastructureError("Invalid evidence collection declaration")
         self.dimensions = identity["dimensions"]
         self.bindings = {entry["id"]: _binding(entry) for entry in entries}
         self.counts = Counter(entry["document_id"] for entry in entries)
+        self.doc_parents: dict[str, set[str]] = {}
+        for entry in entries:
+            self.doc_parents.setdefault(entry["document_id"], set()).add(entry["parent_chunk_id"])
+        self.total_parents = sum(len(parents) for parents in self.doc_parents.values())
         if len(self.bindings) != len(entries) or not (root / "chroma/chroma.sqlite3").is_file():
             raise InfrastructureError("Duplicate evidence ids or missing Chroma database")
         try:
@@ -113,27 +119,44 @@ class EvidenceIndex:
                     raise InfrastructureError("Invalid stored evidence vector")
 
     def search(self, query, top_k, document_ids):
+        try:
+            normalized_query = _finite_vector(query, self.dimensions, "evidence query")
+        except ValueError as exc:
+            raise InfrastructureError("Invalid evidence query vector") from exc
+        if not any(normalized_query):
+            raise InfrastructureError("Zero evidence query vector")
         allowed = None if document_ids is None else sorted(set(document_ids))
+        allowed_set = None if allowed is None else set(allowed)
         count = len(self.bindings) if allowed is None else sum(self.counts[d] for d in allowed)
         if not count or top_k < 1:
             return []
+        max_parents = (
+            self.total_parents if allowed is None
+            else sum(len(self.doc_parents.get(d, ())) for d in allowed)
+        )
+        target = min(top_k, max_parents)
         limit = min(count, top_k + 1)
         while True:
             try:
                 result = self.collection.query(
-                    query_embeddings=[list(query)], n_results=limit, include=["distances"],
+                    query_embeddings=[normalized_query], n_results=limit, include=["distances"],
                     **({"where": {"document_id": {"$in": allowed}}} if allowed else {}),
                 )
                 hits = [(key, max(0., min(1., 1. - _finite_distance(distance))))
                         for key, distance in zip(result["ids"][0], result["distances"][0], strict=True)]
-                if allowed is not None and any(self.bindings[key]["document_id"] not in allowed for key, _ in hits):
+                if not hits:
+                    raise InfrastructureError("Empty evidence search response")
+                if allowed_set is not None and any(self.bindings[key]["document_id"] not in allowed_set for key, _ in hits):
                     raise InfrastructureError("Evidence outside requested scope")
                 parents = {self.bindings[key]["parent_chunk_id"] for key, score in hits
                            if score > hits[-1][1]}
+            except InfrastructureError:
+                raise
             except Exception as exc:
                 raise InfrastructureError("Evidence vector search failed") from exc
             # Rows for a single table must not exhaust the parent candidate budget.
-            # Include boundary ties so the caller can break them by stable parent ID.
-            if limit == count or len(parents) >= top_k:
+            # Include boundary ties so the caller can break them by stable parent ID,
+            # while stopping early once every distinct parent in scope is strictly covered.
+            if limit == count or len(parents) >= target:
                 return hits
             limit = min(count, 2 * limit)

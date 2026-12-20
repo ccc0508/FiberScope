@@ -116,6 +116,7 @@ def build(source,output,settings,*,resume=False,embedder=None,vector_factory=Non
                     images_indexed=False,version='same-source-reembedding-v1'))
             save(output/'structure.json',structure)
             if table is not None:
+                table.pop('vector_store', None)
                 table.update(embedding=identity,embedding_calls=[],row_vectors_sha256=None)
                 save(output/'table-retrieval.json',table)
             ledger=dict(contract=contract,status='building',calls=[],text_only_index=True,source_unchanged=True)
@@ -166,6 +167,7 @@ def build(source,output,settings,*,resume=False,embedder=None,vector_factory=Non
                     raise ValueError('New vector count, text or dimensions differ from the source')
                 if table is not None:
                     table=json.loads((output/'table-retrieval.json').read_text(encoding='utf-8'))
+                    table.pop('vector_store', None)
                     save(output/'table-row-vectors.json',dict(rows=row_vectors))
                     table.update(row_vectors_sha256=digest(output/'table-row-vectors.json'),
                         embedding_calls=[c for c in ledger['calls'] if c['job'].startswith('rows-')])

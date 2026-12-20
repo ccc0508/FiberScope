@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from statistics import mean
 import sys
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
@@ -33,8 +34,16 @@ def query_vectors(args, ids, identity):
                                     settings.embedding_api_key.get_secret_value(), settings.embedding_base_url)
         values = embedder.embed_documents(questions)
         args.cache.parent.mkdir(parents=True, exist_ok=True)
-        with args.cache.open("x", encoding="utf8") as f:
-            json.dump(dict(signature=signature, vectors=values, usage=embedder.last_usage), f)
+        tmp = args.cache.with_name(f"{args.cache.stem[:32]}.{uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(
+                json.dumps(dict(signature=signature, vectors=values, usage=embedder.last_usage)),
+                encoding="utf8",
+            )
+            tmp.replace(args.cache)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     cache = read(args.cache)
     if cache["signature"] != signature:
         raise ValueError("Queries or model changed. Use a new cache.")
@@ -123,6 +132,7 @@ def main():
     identity = read(args.source / "table-retrieval.json")["embedding"]
     vectors = query_vectors(args, sorted(gold["relevant"]), identity)
     report = compare(args.source.resolve(), args.target.resolve(), vectors, gold["relevant"], identity)
+    args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2), "utf8")
     print(json.dumps(report["summary"], indent=2))
 

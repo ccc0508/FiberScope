@@ -78,6 +78,8 @@ class TableRelations:
             if manifest['embedding'] != dict(provider=provider, model=model, dimensions=dimensions):
                 raise InfrastructureError('row embedding model mismatch')
             if 'vector_store' in manifest:
+                if manifest.get('row_vectors_sha256') is not None:
+                    raise InfrastructureError('conflicting table vector store and json checksum')
                 from literature_rag.adapters.chroma.evidence_index import EvidenceIndex
                 index = EvidenceIndex(root, 'table_rows', manifest['embedding'], manifest['rows'],
                                       manifest['vector_store'])

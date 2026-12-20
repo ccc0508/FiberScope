@@ -1,5 +1,6 @@
 """Offline conversion. A private worker closes Chroma before promoting the new library."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 
 def convert(source, target):
+    os.environ["ANONYMIZED_TELEMETRY"] = "False"
     from build_paper_index import (ChromaVectorStore, SqliteMetadataStore, check_snapshot,
                                    copy_snapshot, migrate_collections, read, save)
     copy_snapshot(source, target)
@@ -36,8 +38,14 @@ def main():
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=target.parent, prefix=".chroma-migration-") as stage:
         output = Path(stage) / "library"
-        subprocess.run([sys.executable, "-I", "-X", "utf8", str(Path(__file__).resolve()),
-                        str(source), str(output), "--worker"], check=True)
+        env = dict(os.environ, ANONYMIZED_TELEMETRY="False")
+        subprocess.run(
+            [sys.executable, "-I", "-X", "utf8", str(Path(__file__).resolve()),
+             str(source), str(output), "--worker"],
+            check=True,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         if target.exists():
             raise FileExistsError(target)
         output.rename(target)

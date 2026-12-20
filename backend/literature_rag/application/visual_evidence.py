@@ -115,6 +115,8 @@ class VisualCatalog:
             if sha256((root/'structure.json').read_bytes()).hexdigest()!=manifest['structure_sha256']:
                 raise ValueError('source organization changed')
             if 'vector_store' in manifest:
+                if manifest.get('vectors_sha256') is not None:
+                    raise InfrastructureError('conflicting visual vector store and json checksum')
                 from literature_rag.adapters.chroma.evidence_index import EvidenceIndex
                 index = EvidenceIndex(root, 'images', manifest['embedding'], manifest['assets'],
                                       manifest['vector_store'])
