@@ -9,6 +9,10 @@
     {"id": "PD-005", "query": "PFI refining strength stiffness fines", "expected": ["doc_95f63c52fdb78ea6"]},
     {"id": "PD-006", "query": "CLSM paper three dimensional structure", "expected": ["doc_fc10c27084432887"]},
     {"id": "PD-007", "query": "Ayaliew fiber reinforced composite tensile", "expected": ["doc_f499d471c51c051a"]},
-    {"id": "PD-008", "query": "graphene battery quantum chemistry", "expected": []}
+    {"id": "PD-008", "query": "graphene battery quantum chemistry", "expected": []},
+    {"id": "PD-009", "query": "李嘉庆 纸张三维结构", "expected": ["doc_fc10c27084432887"]},
+    {"id": "PD-010", "query": "Li 2020 PFI cellulose", "expected": ["doc_0fcf2a50cfa02d21"]},
+    {"id": "PD-011", "query": "doc_0fcf2a50cfa02d21", "expected": ["doc_0fcf2a50cfa02d21"]},
+    {"id": "PD-012", "query": "Li 2029", "expected": []}
   ]
 }
