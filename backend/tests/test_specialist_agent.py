@@ -20,6 +20,34 @@ def result(status='ok',summary='发现 [1]',missing=None):
     return answer(json.dumps(dict(status=status,summary=summary,missing_choices=missing or [],limitations=[]),ensure_ascii=False))
 
 
+def test_large_catalog_not_preloaded_into_planner():
+    a = Fake([route('direct', answer='你好')])
+    papers = [dict(document_id=f'doc_{i}', title=f'private title {i}') for i in range(21)]
+    state = SpecialistCoordinator(a, None, lambda _: None, paper_directory=papers).run('你好', 'r')
+    assert state['status'] == 'completed' and state['routing_catalog'] == []
+    assert 'private title' not in str(a.requests[0][0])
+    assert state['paper_count'] == 21
+
+
+def test_specialist_uses_on_demand_tools_with_an_overridden_limit():
+    a = Fake([route('literature', literature_task='look up a paper'),
+              tool('list_papers', dict(query='fibre', reason='confirm ID')),
+              result('insufficient_evidence', 'No match'), answer('没有匹配结果')])
+    papers = [dict(document_id='doc_1', title='private title')]
+    calls = []
+
+    def execute(req, *_):
+        calls.append(req)
+        return dict(status='completed', result=dict(documents=[]))
+
+    state = SpecialistCoordinator(a, execute, lambda _: None, paper_directory=papers,
+                                  paper_directory_limit=0).run('query', 'r')
+    assert state['status'] == 'completed'
+    assert 'private title' not in str(a.requests[1][0])
+    assert 'list_papers' in a.requests[1][1] and 'find_documents' not in a.requests[1][1]
+    assert [c['tool'] for c in calls] == ['list_papers']
+
+
 def test_direct_has_no_tools_or_children():
     a=Fake([route('direct',answer='你好')])
     r=SpecialistCoordinator(a,lambda *a:1/0,lambda s:None).run('你好','r')
@@ -70,7 +98,7 @@ def test_mixed_refs_and_tools_shared_budget():
     r=SpecialistCoordinator(a,execute,lambda s:None,paper_directory=[]).run('q','root')
     assert r['status']=='completed'
     assert r['budget_usage']['model']==6 and r['budget_usage']['tools']==2
-    assert set(a.requests[3][1])==PAPER_TOOLS-{'find_documents'}
+    assert set(a.requests[3][1])==PAPER_TOOLS-{'find_documents', 'list_papers'}
     assert {e['ref'] for e in r['citation_validation']['available_records']}=={'[1]','[2]'}
 
 

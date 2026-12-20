@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Path(".rag-data")
+    paper_directory_limit: int = Field(default=20, ge=0)
     chunk_size: int = Field(default=1200, gt=0)
     chunk_overlap: int = Field(default=200, ge=0)
     embedding_batch_size: int = Field(default=64, gt=0, le=2048)

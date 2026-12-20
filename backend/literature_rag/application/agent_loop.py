@@ -78,7 +78,7 @@ material, conditions and result. Split compound claims when their evidence diffe
 support a statement. If a requested fact is unavailable, say so; do not fill the gap with speculative detail.'''
 
 REVIEW_VERSION='focused-evidence-review-v1'
-PROMPT += """\nUse find_documents to discover paper IDs by filename/title/author keywords (empty query lists the library).
+PROMPT += """
 Use search_literature with document_id for targeted retrieval within one known paper.
 Filtering occurs before candidate selection. Use read_table with document_id and either the printed
 table_number or a verified chunk_id. A unique number returns the table directly. For multiple matches,
@@ -175,11 +175,14 @@ def tool_groups(calls, *, parallel_search):
 class AgentLoop:
     def __init__(self,adapter,executor,checkpoint,budget=None,clock=monotonic,paper_directory=None,
                  allowed_tools=None,system_prompt=None,review_enabled=True,output_schema=None,completion_check=None,coverage_priority=None,result_validator=None,extend=None,unified_research=False,evidence_judge=None,
-                 parallel_search_executor=None, evidence_supplement_enabled=True, first_turn_intent=False, pause_controller=None):
+                 parallel_search_executor=None, evidence_supplement_enabled=True, first_turn_intent=False, pause_controller=None, paper_directory_limit=20):
         self.adapter,self.executor,self.checkpoint=adapter,executor,checkpoint
         self.budget=budget or AgentBudget();self.clock=clock
         self.paper_directory=deepcopy(paper_directory)
         self.allowed_tools=set(SCHEMAS) if allowed_tools is None else set(allowed_tools)
+        self.directory_on_demand = paper_directory is not None and len(paper_directory) > paper_directory_limit
+        if not self.directory_on_demand:
+            self.allowed_tools.discard('list_papers')
         self.image_input_unavailable = 'view_image' in self.allowed_tools and not getattr(adapter, 'supports_image_input', True)
         if self.image_input_unavailable:
             self.allowed_tools.remove('view_image')

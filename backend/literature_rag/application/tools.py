@@ -55,6 +55,13 @@ class Search(Request):
         description='One exact paper ID. Omit for a full-library search.')
 
 
+class ListPapers(Request):
+    """Find active papers by title, abstract, author, year or DOI. Metadata only, never evidence."""
+    tool: Literal['list_papers']
+    query: str = Field(default='', max_length=500, description='Short keywords in the paper language, or empty to browse.')
+    offset: int = Field(default=0, ge=0, description='Use next_offset from the previous page with the same query.')
+
+
 class FindDocuments(Request):
     tool: Literal['find_documents']
     query: str = Field(default='', max_length=500, description='Filename, title or author keywords; empty lists all papers.')
@@ -177,9 +184,9 @@ class QueryExperiments(Request):
     sql: str = Field(min_length=1, max_length=8000, description='One PostgreSQL SELECT over allowed fiber views; joins and nested/correlated subqueries allowed. Read describe_experiment_data first for real columns, units and row grain.')
 
 
-INPUT = TypeAdapter(Annotated[Search | ListSections | ReadSection | ReadTable | ViewImage | FindFigure | FindDocuments | FindTable | DescribeExperiments | QueryExperiments, Field(discriminator='tool')])
+INPUT = TypeAdapter(Annotated[Search | ListSections | ReadSection | ReadTable | ViewImage | FindFigure | ListPapers | FindDocuments | FindTable | DescribeExperiments | QueryExperiments, Field(discriminator='tool')])
 SCHEMAS = {c.model_fields['tool'].annotation.__args__[0]: c.model_json_schema()
-           for c in (Search, ListSections, ReadSection, ReadTable, ViewImage, FindFigure, FindDocuments, DescribeExperiments, QueryExperiments)}
+           for c in (Search, ListSections, ReadSection, ReadTable, ViewImage, FindFigure, ListPapers, FindDocuments, DescribeExperiments, QueryExperiments)}
 
 
 def encode(x):
@@ -247,7 +254,7 @@ class LiteratureTools:
         self.root = Path(root)
         self.store = trace_store
         self.min_score = min_score
-        self.catalog = retriever.body_context_catalog
+        self.catalog = retriever.body_context_catalog if retriever is not None else None
         self.provenance = provenance or {}
 
     def locator(self, chunk_id):
@@ -349,6 +356,9 @@ class LiteratureTools:
             if p.document_ids is None:
                 return self.section_directory(p.document_id, p.offset), None
             return self.list_section_batch(p.document_ids), None
+        if isinstance(p, ListPapers):
+            from .paper_discovery import list_papers
+            return list_papers(self.root, p.query, p.offset), None
         if isinstance(p, FindDocuments):
             if self.catalog is None: raise LookupError('Catalog unavailable')
             rows = {}

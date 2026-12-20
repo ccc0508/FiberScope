@@ -89,7 +89,10 @@ def _validate_direct_answer_against_library(decision, question, *, paper_directo
         return
     referenced = find_referenced_papers(paper_directory, question)
     if referenced:
-        listed = ', '.join(f'{label} ({doc_id})' for doc_id, label in referenced)
+        from .source_safety import screen_text
+        listed = ', '.join(f'{screen_text(label)[:120]} ({doc_id})' for doc_id, label in referenced[:5])
+        if len(referenced) > 5:
+            listed += f', … ({len(referenced)} matches)'
         raise ValueError(
             f'The user question references library paper(s) [{listed}] and literature tools are available. '
             'type="answer" ends the run with zero tool calls and cannot verify paper content. '
