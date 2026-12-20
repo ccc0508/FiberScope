@@ -17,6 +17,6 @@ python scripts/evaluate_paper_discovery.py `
   --library .rag-data/index-versions/paper-collection-chroma-v1
 ```
 
-脚本只调用本地目录检索，不调用模型、Embedding、向量库或重排服务。它输出 `Top-1`、`Recall@5`、`Precision@5`、库外查询拒答率和 FTS5 索引健康状态。
+脚本只调用本地目录检索，不调用模型、Embedding、向量库或重排服务。它输出 `Top-1`、`Recall@5`、`Precision@5`、库外查询拒答率、FTS5 索引健康状态，以及查询 `P50/P95` 延迟、健康检查耗时和临时副本的冷启动建索引耗时。默认每道题重复 3 次，可用 `--repeats` 调整。
 
-评测题位于 `data/agent-evaluation/paper-discovery-v1/cases.json`。正式扩充文献库后，应加入新论文的身份查询、歧义查询和不存在论文查询，再运行一次目录评测。
+评测题位于 `data/agent-evaluation/paper-discovery-v1/cases.json`，包含作者年份、标题片段、中英文关键词、多候选歧义和库外查询。正式扩充文献库后，应加入新论文的身份查询、歧义查询和不存在论文查询，再运行一次目录评测。冷启动建索引会复制 `metadata.sqlite3` 到临时目录，不会删除或改写活动库。
