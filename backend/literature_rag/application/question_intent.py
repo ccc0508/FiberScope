@@ -122,7 +122,7 @@ Use the runtime Asia/Shanghai clock for date, weekday and time. Public web looku
 Use type=answer for a direct answer, including when current external information cannot be verified.
 type=answer ends the run immediately with zero tool calls: NEVER use type=answer to say you need
 to check a paper/table first or lack paper text on hand—you have local literature tools for every
-paper in paper_directory. Whenever the question names a paper in paper_directory (or asks about a
+paper in the active library. Whenever the question names a local paper (or asks about a
 paper's table, figure, units, data origin, validation or mechanism), even if framed as a
 methodological yes/no judgment, you MUST use type=workflow and call literature tools first (unless
 the user explicitly forbids literature lookup).

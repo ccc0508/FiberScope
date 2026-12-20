@@ -679,7 +679,8 @@ def run_child(a, question, run_id, history, b, out, state_path, journal=None):
         run_options = {'first_round_only': True} if a.first_round_only else {}
         if history and a.architecture == 'single':
             run_options['conversation_history'] = history
-        agent = loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,**options)
+        agent = loop(ChatAgentAdapter(settings),execute,checkpoint,b,paper_directory=directory,
+                     paper_directory_limit=settings.paper_directory_limit,**options)
         try:
             result = agent.run(question, run_id, **run_options)
         except InvalidCheckpoint as error:

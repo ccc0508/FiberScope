@@ -10,7 +10,7 @@ os.environ['ANONYMIZED_TELEMETRY'] = 'False'
 
 
 # Direct reads resolve existing IDs. Only semantic search needs vector clients.
-CATALOG_ONLY_TOOLS = frozenset({'list_sections', 'read_section', 'find_documents', 'find_table'})
+CATALOG_ONLY_TOOLS = frozenset({'list_sections', 'read_section', 'list_papers', 'find_documents', 'find_table'})
 IMAGE_TOOLS = frozenset({'find_figure', 'view_image'})
 REQUEST_TIMEOUT_DEFAULT = 370
 REQUEST_TIMEOUT_MAX = 600  # Matches LiteratureSettings.timeout_seconds (5..600).
@@ -191,8 +191,13 @@ def main(body, runtime=None):
 def _execute(body, runtime):
     from time import perf_counter
     worker_started=perf_counter()
-    # SQL workers never need vector stores, embedding clients or generation providers.
     tool = body.get('tool_call', {}).get('tool')
+    # Discovery reads only active identities and abstract metadata, without loading the body catalog.
+    if tool == 'list_papers':
+        from literature_rag.application.tools import LiteratureTools
+        return LiteratureTools(None, runtime.root, runtime.tools_store()).call(
+            body['tool_call'], run_id=body['run_id'], parent_call_id=body.get('parent_call_id'))
+    # SQL workers never need vector stores, embedding clients or generation providers.
     if tool in ('describe_experiment_data', 'query_experiment_data'):
         from app.experiment_sql import execute
         from literature_rag.application.tools import ToolTraceStore

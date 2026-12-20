@@ -12,7 +12,7 @@ SECTION_TOOLS = frozenset({"list_sections", "read_section"})
 
 EVIDENCE_LOOKUP_TOOLS = {
     "literature": frozenset({
-        "search_literature", "find_documents", "list_sections", "read_section",
+        "search_literature", "list_papers", "find_documents", "list_sections", "read_section",
         "read_table", "find_figure", "view_image",
     }),
     "sql": frozenset({"describe_experiment_data", "query_experiment_data"}),
@@ -36,7 +36,7 @@ class EvidenceSubmission(BaseModel):
 def lookup_signature(request):
     """Compare real tool parameters, including implicit defaults, without the rationale."""
     operation = INPUT.validate_python(request).model_dump(exclude_none=True)
-    if operation["tool"] in {"search_literature", "find_documents"}:
+    if operation["tool"] in {"search_literature", "list_papers", "find_documents"}:
         operation["query"] = " ".join(re.findall(r"[^\W_]+", operation["query"].casefold()))
     if "table_number" in operation:
         operation["table_number"] = operation["table_number"].casefold()

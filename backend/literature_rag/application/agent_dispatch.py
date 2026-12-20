@@ -270,6 +270,8 @@ class ToolRound:
         loop, b, state = s.loop, s.b, s.state
         evidence_retry = s.evidence_retry
         if c.name == 'find_documents' and loop.paper_directory is not None:
+            if loop.directory_on_demand:
+                return blocked('directory_on_demand', 'Use list_papers to look up the active paper IDs.')
             return blocked('directory_already_provided', 'Use the complete paper directory supplied at the start; no directory tool call is needed.')
         if s.gated_section_tools and not evidence_retry and c.name in SECTION_TOOLS:
             return blocked('section_tools_require_supplement',
@@ -520,7 +522,12 @@ class ToolRound:
             s.projection = trial
             s.delivered_refs.update({r['ref']: r for r in records})
             if workflow and 'workflow_task_id' in event:
-                workflow.record(event['workflow_task_id'], c.name, result, request=request)
+                # Never let a masked passage re-enter via a published dependency value.
+                recorded = result
+                if 'source_guard' in compact:
+                    from .source_safety import screen_metadata
+                    recorded = dict(result, result=screen_metadata(result['result']))
+                workflow.record(event['workflow_task_id'], c.name, recorded, request=request)
             if research:
                 if coverage is not None:
                     research.published_requirements.update(item['id'] for item in coverage['items'])

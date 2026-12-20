@@ -69,15 +69,16 @@ def initialize(path: Path, root: Path):
                      item["label"], json.dumps(item["provenance"])))
 
 
-def verified_identities(path, active):
+def verified_identities(path, active, *, for_search=False):
     """A confirmed draft alone must never make a paper visible to the agent."""
     if not path or not Path(path).is_file():
         return legacy_identities()
     result = {}
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        fields = "title,authors,year,label,provenance,pdf_sha256" + (",doi,abstract" if for_search else "")
         for did, _, digest in active:
-            row = db.execute("""SELECT title,authors,year,label,provenance,pdf_sha256
+            row = db.execute(f"""SELECT {fields}
                                 FROM identities WHERE document_id=? AND pdf_sha256=?""",
                              (did, digest)).fetchone()
             if row:

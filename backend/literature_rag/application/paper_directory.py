@@ -445,22 +445,25 @@ def find_referenced_papers(directory, question):
     return hits
 
 
-def load_paper_directory(root, catalog=None):
+def load_paper_directory(root, catalog=None, *, for_search=False):
     root = Path(root)
     rows = active_papers(root)
-    identities = verified_identities(catalog, rows)
+    identities = verified_identities(catalog, rows, for_search=for_search)
     documents = []
     for did, filename, file_hash in rows:
         title = ''
-        if re.fullmatch(r'doc_[a-f0-9]+', did):
+        identity = identities.get(did)
+        verified = identity and identity['pdf_sha256'] == file_hash
+        if not verified and re.fullmatch(r'doc_[a-f0-9]+', did):
             path = root/'imports'/f'{did}.json'
             if path.is_file():
                 info = json.loads(path.read_text('utf-8'))
                 title = ' / '.join(t['title'] for t in info.get('organization', {}).get('document_titles', []))[:1500]
         item = dict(document_id=did, filename=filename, title=title,
                     authors=[], year=None, label='', identity_status='unverified')
-        identity = identities.get(did)
-        if identity and identity['pdf_sha256'] == file_hash:
+        if verified:
+            if for_search:
+                item.update(doi=identity.get('doi', ''), abstract=identity.get('abstract', ''))
             item.update({key: identity[key] for key in ('title', 'authors', 'year', 'label')})
             item.update(identity_status='verified_pdf_metadata', identity_source=identity['provenance'])
         documents.append(item)

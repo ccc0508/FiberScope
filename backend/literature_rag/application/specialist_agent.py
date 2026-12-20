@@ -159,7 +159,7 @@ but not numeric measurements. Never claim a paper absent merely because you did 
 The original user question overrides any planning notes. Do not add unrequested conversions, origin filters,
 negative database assertions, or optional scientific claims. Local means the project data, not pulp origin.'''
 PAPER_COVERAGE='''
-Before spending tools, map each paper_quote to the supplied directory. Cover all requested papers before
+Map each paper_quote using the available paper directory before reading. Cover all requested papers before
 expanding background on one. Prefer direct document+table/figure lookup for named targets; use a targeted
 search for a missing fact instead of sequentially reading unrelated sections. Track missing requirements
 after each result. Reserve remaining tools for uncovered papers/facts. A verified item needs real source
@@ -254,10 +254,11 @@ class BudgetExhausted(RuntimeError):pass
 class SpecialistCoordinator:
     result_driven = False
 
-    def __init__(self,adapter,executor,checkpoint,budget=None,clock=monotonic,paper_directory=None,feedback_enabled=True):
+    def __init__(self,adapter,executor,checkpoint,budget=None,clock=monotonic,paper_directory=None,feedback_enabled=True,paper_directory_limit=20):
         self.adapter=adapter;self.executor=executor;self.checkpoint=checkpoint
         self.budget=budget or AgentBudget(max_model_calls=20,max_tool_calls=12,total_seconds=360)
         self.clock=clock;self.paper_directory=paper_directory
+        self.paper_directory_limit = paper_directory_limit
         self.feedback_enabled=feedback_enabled
 
     def run(self,question,run_id):
@@ -338,7 +339,11 @@ class SpecialistCoordinator:
             finally:save()
         refs={};context=[];projection=EvidenceProjection()
         try:
-            catalog=routing_catalog(self.paper_directory)
+            from .source_safety import screen_metadata
+            on_demand = len(self.paper_directory or []) > self.paper_directory_limit
+            catalog = [] if on_demand else screen_metadata(routing_catalog(self.paper_directory))
+            if on_demand:
+                state.update(directory_policy='on-demand-v1', paper_count=len(self.paper_directory))
             state['routing_catalog']=catalog
             plan_schema = ResultDrivenPlan if self.result_driven else Plan
             router = ROUTER
@@ -347,7 +352,8 @@ class SpecialistCoordinator:
                     'This is one-level routing: specialists cannot delegate. The coordinator may later authorize one bounded follow-up.',
                     'Specialists cannot delegate. The Planner may make at most three specialist calls in total.',
                 ) + ROUTING_RULES
-            router += routing_catalog_prompt(catalog)
+            router += ('\nThe catalog is on demand. Delegate paper discovery and verification to the literature specialist.'
+                       if on_demand else routing_catalog_prompt(catalog))
             d=call('route',[dict(role='system',content=router),dict(role='user',content=question)],{'route_task':plan_schema.model_json_schema()})
             raw=d.text
             if len(d.calls)==1 and d.calls[0].name=='route_task':
@@ -504,6 +510,7 @@ class SpecialistCoordinator:
                         AgentBudget(max_model_calls=quota,max_tool_calls=tool_quota,total_seconds=min(600,seconds),
                             max_search_calls=max(0,b.max_search_calls-counters['search']),
                             reserve_seconds=min(15,seconds/3),max_context_chars=b.max_context_chars,max_output_tokens=b.max_output_tokens),
+                        paper_directory_limit=self.paper_directory_limit,
                         clock=self.clock,paper_directory=self.paper_directory if name=='literature' else None,
                         allowed_tools=allowed,system_prompt=SQL_PROMPT if name=='sql' else PAPER_PROMPT+PAPER_COVERAGE+PAPER_EVIDENCE_CHECKS+EVIDENCE_OUTPUT_RULES+(COVERAGE_PRIORITY_INSTRUCTIONS if priority else ''),review_enabled=False,
                         output_schema=SpecialistResult.model_json_schema(),
