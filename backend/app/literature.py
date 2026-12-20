@@ -622,6 +622,26 @@ def router(config: LiteratureSettings | None = None, allowed_origins: list[str] 
         except sqlite3.Error:
             raise HTTPException(503, '文献库读取失败，请联系管理员。') from None
 
+    @routes.get('/discovery/health')
+    def discovery_health():
+        """Return safe, aggregate health information for the paper directory index."""
+        if not config.enabled:
+            return {'status': 'disabled', 'active_papers': 0, 'indexed_papers': 0}
+        try:
+            from literature_rag.application.paper_discovery import discovery_index_health
+            result = discovery_index_health(config.library_root, config.catalog_path)
+        except (OSError, sqlite3.Error) as error:
+            logger.warning('Paper discovery health check failed: %s', type(error).__name__)
+            raise HTTPException(503, '文献目录索引健康检查失败。') from None
+        return {
+            'status': 'ok' if result['fts5_available'] and not result['stale'] else 'degraded',
+            'active_papers': result['active_papers'],
+            'indexed_papers': result['indexed_papers'],
+            'missing_count': len(result['missing_document_ids']),
+            'fts5_available': result['fts5_available'],
+            'stale': result['stale'],
+        }
+
     @routes.get('/documents/{document_id}/pdf')
     def pdf(document_id: str):
         if not config.enabled:

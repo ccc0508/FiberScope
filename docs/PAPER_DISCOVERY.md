@@ -19,4 +19,6 @@ python scripts/evaluate_paper_discovery.py `
 
 脚本只调用本地目录检索，不调用模型、Embedding、向量库或重排服务。它输出 `Top-1`、`Recall@5`、`Precision@5`、库外查询拒答率和 FTS5 索引健康状态。
 
+服务运行时可以通过 `GET /api/v1/literature/discovery/health` 查看聚合状态。接口只返回活动论文数、已索引数、缺失数量、FTS5 可用性和过期标记，不返回本地索引路径或错误细节。
+
 评测题位于 `data/agent-evaluation/paper-discovery-v1/cases.json`。正式扩充文献库后，应加入新论文的身份查询、歧义查询和不存在论文查询，再运行一次目录评测。

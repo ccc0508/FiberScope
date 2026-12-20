@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -124,6 +125,18 @@ def test_discovery_falls_back_when_fts5_cannot_open(library, monkeypatch):
     result = list_papers(library, 'nanopaper fibrillation', 0)
     assert result['retrieval_method'] == 'lexical_fallback'
     assert result['documents'][0]['document_id'] == 'doc_0001'
+
+
+def test_concurrent_first_queries_share_atomic_fts_build(library):
+    from literature_rag.application import paper_discovery
+    paper_discovery.clear_discovery_cache()
+    index = library / 'catalog.fts5.sqlite3'
+    if index.exists():
+        index.unlink()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: list_papers(library, 'nanopaper fibrillation', 0), range(8)))
+    assert all(r['retrieval_method'] == 'fts5+field_rank' for r in results)
+    assert all(r['documents'][0]['document_id'] == 'doc_0001' for r in results)
 
 
 def test_guard_preserves_the_unmodified_snapshot_and_legitimate_scientific_text():

@@ -67,6 +67,19 @@ def test_documents_and_pdf_do_not_expose_local_paths(configured):
     assert client.get('/api/v1/literature/documents/doc1/pdf').status_code == 404
 
 
+def test_discovery_health_reports_aggregate_index_state(configured):
+    with sqlite3.connect(configured.root / 'metadata.sqlite3') as conn:
+        conn.execute("ALTER TABLE documents ADD COLUMN file_hash TEXT DEFAULT 'fixture-hash'")
+        conn.execute('CREATE TABLE chunks (document_id TEXT)')
+        conn.execute("INSERT INTO chunks VALUES ('doc1')")
+    response = client_for(configured).get('/api/v1/literature/discovery/health')
+    assert response.status_code == 200
+    assert response.json() == {
+        'status': 'ok', 'active_papers': 1, 'indexed_papers': 1,
+        'missing_count': 0, 'fts5_available': True, 'stale': False,
+    }
+
+
 @pytest.mark.parametrize('stored_path', ['papers/paper.pdf', r'papers\paper.pdf'])
 def test_pdf_accepts_portable_imported_paths(configured, stored_path):
     with sqlite3.connect(configured.root / 'metadata.sqlite3') as conn:

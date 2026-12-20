@@ -9,6 +9,8 @@ import re
 import sqlite3
 import threading
 import unicodedata
+from uuid import uuid4
+from filelock import FileLock
 
 from .paper_directory import load_paper_directory
 
@@ -131,31 +133,55 @@ def _open_fts(root, catalog_path, entries):
     path = _fts_path(root, catalog_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     signature = _entry_signature(entries)
-    db = sqlite3.connect(path, timeout=10)
-    db.execute('PRAGMA busy_timeout=10000')
-    try:
-        db.execute('CREATE TABLE IF NOT EXISTS discovery_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-        existing = db.execute('SELECT value FROM discovery_meta WHERE key=?', ('signature',)).fetchone()
-        version = db.execute('SELECT value FROM discovery_meta WHERE key=?', ('version',)).fetchone()
-        if existing and existing[0] == signature and version and version[0] == _FTS_SCHEMA_VERSION:
-            return db
-        db.execute('DROP TABLE IF EXISTS paper_search_fts')
-        db.execute("""CREATE VIRTUAL TABLE paper_search_fts USING fts5(
-            document_id UNINDEXED, title, authors, abstract, filename, year, doi,
-            tokenize='unicode61')""")
-        db.executemany(
-            'INSERT INTO paper_search_fts(document_id,title,authors,abstract,filename,year,doi) VALUES (?,?,?,?,?,?,?)',
-            ((e['document_id'], _fts_terms(e.get('title', '')), _fts_terms(' '.join(e.get('authors') or ()) + ' ' + e.get('label', '')),
-              _fts_terms(e.get('abstract', '')), _fts_terms(e.get('filename', '')), str(e.get('year') or ''),
-              _fts_terms(e.get('doi', ''))) for e in entries),
-        )
-        db.execute('INSERT OR REPLACE INTO discovery_meta(key,value) VALUES(?,?)', ('signature', signature))
-        db.execute('INSERT OR REPLACE INTO discovery_meta(key,value) VALUES(?,?)', ('version', _FTS_SCHEMA_VERSION))
-        db.commit()
-        return db
-    except Exception:
+    lock = FileLock(str(path) + '.lock', timeout=10)
+
+    def current_database():
+        db = sqlite3.connect(path, timeout=10)
+        db.execute('PRAGMA busy_timeout=10000')
+        try:
+            existing = db.execute('SELECT value FROM discovery_meta WHERE key=?', ('signature',)).fetchone()
+            version = db.execute('SELECT value FROM discovery_meta WHERE key=?', ('version',)).fetchone()
+            if existing and existing[0] == signature and version and version[0] == _FTS_SCHEMA_VERSION:
+                return db
+        except sqlite3.DatabaseError:
+            pass
         db.close()
-        raise
+        return None
+
+    current = current_database() if path.is_file() else None
+    if current is not None:
+        return current
+    with lock:
+        current = current_database() if path.is_file() else None
+        if current is not None:
+            return current
+        temporary = path.with_name(f'{path.name}.{uuid4().hex}.tmp')
+        db = sqlite3.connect(temporary, timeout=10)
+        try:
+            db.execute('PRAGMA busy_timeout=10000')
+            db.execute('CREATE TABLE discovery_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            db.execute("""CREATE VIRTUAL TABLE paper_search_fts USING fts5(
+                document_id UNINDEXED, title, authors, abstract, filename, year, doi,
+                tokenize='unicode61')""")
+            db.executemany(
+                'INSERT INTO paper_search_fts(document_id,title,authors,abstract,filename,year,doi) VALUES (?,?,?,?,?,?,?)',
+                ((e['document_id'], _fts_terms(e.get('title', '')), _fts_terms(' '.join(e.get('authors') or ()) + ' ' + e.get('label', '')),
+                  _fts_terms(e.get('abstract', '')), _fts_terms(e.get('filename', '')), str(e.get('year') or ''),
+                  _fts_terms(e.get('doi', ''))) for e in entries),
+            )
+            db.execute('INSERT INTO discovery_meta(key,value) VALUES(?,?)', ('signature', signature))
+            db.execute('INSERT INTO discovery_meta(key,value) VALUES(?,?)', ('version', _FTS_SCHEMA_VERSION))
+            db.commit()
+        except Exception:
+            try:
+                db.close()
+            finally:
+                temporary.unlink(missing_ok=True)
+            raise
+        finally:
+            db.close()
+        os.replace(temporary, path)
+    return sqlite3.connect(path, timeout=10)
 
 
 def _fts_candidate_ids(db, query):
@@ -173,10 +199,16 @@ def _fts_candidate_ids(db, query):
 
 def discovery_index_health(root, catalog_path=None):
     """Report whether the persistent directory index matches the active metadata."""
-    entries = _load_entries(root, catalog_path or os.getenv('FIBERSCOPE_PAPER_CATALOG'), with_abstracts=True)
-    path = _fts_path(root, catalog_path or os.getenv('FIBERSCOPE_PAPER_CATALOG'))
-    result = dict(index_path=str(path), active_papers=len(entries), indexed_papers=0,
+    catalog_path = catalog_path or os.getenv('FIBERSCOPE_PAPER_CATALOG')
+    path = _fts_path(root, catalog_path)
+    result = dict(index_path=str(path), active_papers=0, indexed_papers=0,
                   missing_document_ids=[], stale=False, fts5_available=False)
+    try:
+        entries = _load_entries(root, catalog_path, with_abstracts=True)
+    except (sqlite3.DatabaseError, OSError) as error:
+        result.update(error_code='metadata_unavailable', stale=True)
+        return result
+    result['active_papers'] = len(entries)
     try:
         db = _open_fts(root, catalog_path or os.getenv('FIBERSCOPE_PAPER_CATALOG'), entries)
         result['fts5_available'] = True
