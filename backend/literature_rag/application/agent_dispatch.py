@@ -523,10 +523,11 @@ class ToolRound:
             s.delivered_refs.update({r['ref']: r for r in records})
             if workflow and 'workflow_task_id' in event:
                 # Never let a masked passage re-enter via a published dependency value.
+                recorded = result
                 if 'source_guard' in compact:
                     from .source_safety import screen_metadata
-                    result = dict(result, result=screen_metadata(result['result']))
-                workflow.record(event['workflow_task_id'], c.name, result, request=request)
+                    recorded = dict(result, result=screen_metadata(result['result']))
+                workflow.record(event['workflow_task_id'], c.name, recorded, request=request)
             if research:
                 if coverage is not None:
                     research.published_requirements.update(item['id'] for item in coverage['items'])

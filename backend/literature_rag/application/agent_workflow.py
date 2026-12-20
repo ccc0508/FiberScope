@@ -97,7 +97,8 @@ def _validate_direct_answer_against_library(decision, question, *, paper_directo
             f'The user question references library paper(s) [{listed}] and literature tools are available. '
             'type="answer" ends the run with zero tool calls and cannot verify paper content. '
             'Return type="workflow" with literature task(s) and ready lookup action(s) '
-            '(search_literature, read_table, or find_figure) using the verified document_id(s) before answering.'
+            '(list_papers if needed, or search_literature, read_table, or find_figure) '
+            'using the verified document_id(s) before answering.'
         )
     if _SELF_CONTRADICTORY_LIT_ANSWER_RE.search(decision.text or ''):
         raise ValueError(
